@@ -288,24 +288,49 @@ pub fn type_cmp(a: &Entry, b: &Entry) -> Ordering {
     bytes(a).cmp(bytes(b))
 }
 
+/// The order `sort_entries` puts two entries in.
+pub fn entry_cmp(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
+    if sort.folders_first && a.is_dir != b.is_dir {
+        return b.is_dir.cmp(&a.is_dir);
+    }
+    let o = match sort.key {
+        SortKey::Name => natural_cmp(&a.name, &b.name),
+        SortKey::Modified => a.modified.cmp(&b.modified),
+        SortKey::Type => type_cmp(a, b),
+        SortKey::Size => a.size.cmp(&b.size),
+    }
+    .then_with(|| natural_cmp(&a.name, &b.name));
+    if sort.descending {
+        o.reverse()
+    } else {
+        o
+    }
+}
+
 pub fn sort_entries(v: &mut [Entry], sort: Sort) {
-    v.sort_by(|a, b| {
-        if sort.folders_first && a.is_dir != b.is_dir {
-            return b.is_dir.cmp(&a.is_dir);
-        }
-        let o = match sort.key {
-            SortKey::Name => natural_cmp(&a.name, &b.name),
-            SortKey::Modified => a.modified.cmp(&b.modified),
-            SortKey::Type => type_cmp(a, b),
-            SortKey::Size => a.size.cmp(&b.size),
-        }
-        .then_with(|| natural_cmp(&a.name, &b.name));
-        if sort.descending {
-            o.reverse()
-        } else {
-            o
-        }
-    });
+    v.sort_by(|a, b| entry_cmp(a, b, sort));
+}
+
+/// Merge `new` into the already sorted `old`, as a stable sort of `old`
+/// followed by `new` would order them, without re-sorting `old`: sort the
+/// (small) new batch, binary-search where each lands, then move runs.
+/// `cmp` must be the order `old` is in.
+pub fn merge_sorted(old: Vec<Entry>, mut new: Vec<Entry>, cmp: impl Fn(&Entry, &Entry) -> Ordering) -> Vec<Entry> {
+    new.sort_by(&cmp);
+    if old.is_empty() {
+        return new;
+    }
+    let at: Vec<usize> = new.iter().map(|y| old.partition_point(|x| cmp(x, y) != Ordering::Greater)).collect();
+    let mut out = Vec::with_capacity(old.len() + new.len());
+    let mut rest = old.into_iter();
+    let mut taken = 0;
+    for (y, p) in new.into_iter().zip(at) {
+        out.extend(rest.by_ref().take(p - taken));
+        taken = p;
+        out.push(y);
+    }
+    out.extend(rest);
+    out
 }
 
 /// Does `name` match a search typed by the user? Space-separated words must
