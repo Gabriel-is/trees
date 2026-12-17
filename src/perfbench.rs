@@ -186,6 +186,13 @@ mod tests {
                 list.push(t.elapsed());
                 assert_eq!(v.len(), n);
             }
+            // The portable std::fs::read_dir path, for comparison.
+            let mut list_std = Vec::new();
+            for _ in 0..RUNS {
+                let t = Instant::now();
+                assert_eq!(entries::list_dir_std(&dir).unwrap().len(), n);
+                list_std.push(t.elapsed());
+            }
             // Memory the listing keeps (measured before any tab work, whose
             // big listings are freed on background threads).
             let before = live_bytes();
@@ -210,8 +217,9 @@ mod tests {
                 re_ui.push(open_in_tab(&mut tab, &ctx, &dir, true).ui_max);
             }
             println!(
-                "{n:>7} files: list {}  open {}  ui-block {} (reload {})  heap {:.1} MB ({} B/entry)",
+                "{n:>7} files: list {} (std {})  open {}  ui-block {} (reload {})  heap {:.1} MB ({} B/entry)",
                 ms(median(list)),
+                ms(median(list_std)),
                 ms(median(opens)),
                 ms(median(ui)),
                 ms(median(re_ui)),

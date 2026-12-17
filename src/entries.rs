@@ -159,6 +159,15 @@ fn attrs(name: &str, meta: &std::fs::Metadata) -> (bool, bool) {
 /// Read a folder. Entries that vanish or can't be read mid-listing are
 /// skipped rather than failing the whole folder.
 pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    #[cfg(windows)]
+    if let Some(v) = win_list::list(dir) {
+        return v;
+    }
+    list_dir_std(dir)
+}
+
+/// `list_dir` through `std::fs::read_dir` (every platform; long paths on Windows).
+pub fn list_dir_std(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for de in std::fs::read_dir(dir)? {
         let Ok(de) = de else { continue };
@@ -177,6 +186,108 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
         }
     }
     Ok(out)
+}
+
+/// Windows: one `FindFirstFileExW` pass with `FindExInfoBasic` (no 8.3
+/// short names) and `FIND_FIRST_EX_LARGE_FETCH` (bigger buffers per call),
+/// building each `Entry` straight from `WIN32_FIND_DATAW`: one allocation
+/// for the name and one for the path, no `DirEntry`/`Metadata` in between.
+/// Same entries as `list_dir_std` (`tests::fast_listing_matches_std`).
+#[cfg(windows)]
+mod win_list {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    };
+
+    const ATTR_READONLY: u32 = 0x1;
+    const ATTR_HIDDEN: u32 = 0x2;
+    const ATTR_SYSTEM: u32 = 0x4;
+    const ATTR_DIRECTORY: u32 = 0x10;
+    const ATTR_REPARSE: u32 = 0x400;
+    const TAG_SYMLINK: u32 = 0xA000000C;
+    const TAG_MOUNT_POINT: u32 = 0xA0000003;
+    /// 100 ns intervals between 1601-01-01 (FILETIME) and 1970-01-01.
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+
+    pub fn filetime(lo: u32, hi: u32) -> SystemTime {
+        let t = ((hi as u64) << 32) | lo as u64;
+        if t >= EPOCH_DIFF {
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos((t - EPOCH_DIFF) * 100)
+        } else {
+            SystemTime::UNIX_EPOCH - std::time::Duration::from_nanos((EPOCH_DIFF - t) * 100)
+        }
+    }
+
+    /// None: not handled here (a long path), use `list_dir_std`.
+    pub fn list(dir: &Path) -> Option<std::io::Result<Vec<Entry>>> {
+        let pattern = dir.join("*");
+        if pattern.as_os_str().len() >= 240 {
+            return None;
+        }
+        let wide: Vec<u16> = pattern.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut fd = WIN32_FIND_DATAW::default();
+        // SAFETY: `wide` is NUL-terminated and `fd` outlives the call.
+        let h = match unsafe { FindFirstFileExW(PCWSTR(wide.as_ptr()), FindExInfoBasic, &mut fd as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) } {
+            Ok(h) => h,
+            Err(e) => {
+                // An empty folder has no "*" match: that's not an error.
+                const ERROR_FILE_NOT_FOUND: i32 = 2;
+                if e.code().0 as u32 & 0xFFFF == ERROR_FILE_NOT_FOUND as u32 && dir.is_dir() {
+                    return Some(Ok(Vec::new()));
+                }
+                return Some(Err(std::io::Error::from_raw_os_error((e.code().0 as u32 & 0xFFFF) as i32)));
+            }
+        };
+        let mut out = Vec::new();
+        loop {
+            let n = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+            let wname = &fd.cFileName[..n];
+            if wname != [b'.' as u16] && wname != [b'.' as u16, b'.' as u16] {
+                let name = String::from_utf16_lossy(wname);
+                let a = fd.dwFileAttributes;
+                let is_link = a & ATTR_REPARSE != 0 && matches!(fd.dwReserved0, TAG_SYMLINK | TAG_MOUNT_POINT);
+                let path = if name.contains('\u{FFFD}') {
+                    // Not valid UTF-16: keep the real name in the path.
+                    let os: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(wname);
+                    dir.join(os)
+                } else {
+                    dir.join(&name)
+                };
+                let entry = if is_link {
+                    Entry::from_path(&path).ok()
+                } else {
+                    let is_dir = a & ATTR_DIRECTORY != 0;
+                    let ext = if is_dir { String::new() } else { ext_of(&name) };
+                    Some(Entry {
+                        kind: kind_of(&ext, is_dir),
+                        size: if is_dir { 0 } else { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 },
+                        modified: Some(filetime(fd.ftLastWriteTime.dwLowDateTime, fd.ftLastWriteTime.dwHighDateTime)),
+                        created: Some(filetime(fd.ftCreationTime.dwLowDateTime, fd.ftCreationTime.dwHighDateTime)),
+                        path,
+                        name,
+                        is_dir,
+                        hidden: a & (ATTR_HIDDEN | ATTR_SYSTEM) != 0,
+                        readonly: a & ATTR_READONLY != 0,
+                        is_link: false,
+                        ext,
+                    })
+                };
+                if let Some(e) = entry {
+                    out.push(e);
+                }
+            }
+            // SAFETY: `h` is a live find handle and `fd` is valid to write.
+            if unsafe { FindNextFileW(h, &mut fd) }.is_err() {
+                break;
+            }
+        }
+        // SAFETY: closes the handle opened above, once.
+        let _ = unsafe { FindClose(h) };
+        Some(Ok(out))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -563,6 +674,36 @@ pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Windows fast listing reads exactly what `read_dir` reads.
+    #[cfg(windows)]
+    #[test]
+    fn fast_listing_matches_std() {
+        let dir = std::env::temp_dir().join(format!("trees-fastlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub folder")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("Ünïcode ✓.mkv"), vec![0u8; 70_000]).unwrap();
+        std::fs::write(dir.join("ro.md"), b"x").unwrap();
+        let mut p = std::fs::metadata(dir.join("ro.md")).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(dir.join("ro.md"), p.clone()).unwrap();
+        std::fs::write(dir.join(".hidden"), b"").unwrap();
+        let key = |v: &mut Vec<Entry>| {
+            v.sort_by(|a, b| a.name.cmp(&b.name));
+            v.iter().map(|e| (e.path.clone(), e.name.clone(), e.is_dir, e.size, e.modified, e.created, e.hidden, e.readonly, e.is_link, e.ext.clone(), e.kind)).collect::<Vec<_>>()
+        };
+        let mut fast = list_dir(&dir).unwrap();
+        let mut slow = list_dir_std(&dir).unwrap();
+        assert_eq!(fast.len(), 5);
+        assert_eq!(key(&mut fast), key(&mut slow));
+        let empty = dir.join("sub folder");
+        assert!(list_dir(&empty).unwrap().is_empty(), "an empty folder lists as empty");
+        assert!(list_dir(&dir.join("missing")).is_err());
+        p.set_readonly(false);
+        std::fs::set_permissions(dir.join("ro.md"), p).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The comparator `natural_cmp` replaced, kept to pin the order.
     fn natural_cmp_reference(a: &str, b: &str) -> Ordering {
