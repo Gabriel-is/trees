@@ -1,6 +1,6 @@
 # Performance design: big folders that open instantly
 
-Status: **approved approach, building** for the performance bites below. The
+Status: **bites 1-6 and 8 built (stacked PRs)** for the performance bites below. The
 user-facing features at the end are **awaiting approval**; they're design
 notes only.
 
@@ -82,6 +82,29 @@ What the numbers say:
   keeping the selection.
 - **Search re-sorts everything for every batch**: 100 batches × a full
   natural sort of the growing list.
+
+## After bites 2-6 (same machine, same benchmarks)
+
+Medians from two runs at the tip of the stack. Machine load was not
+controlled; the PC was ~40% busy with other work during some runs.
+
+| | before | after |
+|---|---|---|
+| 100k folder: **ui-block** (window frozen) | 392.1 ms | **1.7 ms** |
+| 100k folder: ui-block on watcher reload | 588.6 ms | 2.3 ms |
+| 100k folder: open | 594.0 ms | 236 ms |
+| 100k folder: list (worker) | 190 ms (std) | 157 ms |
+| 10k folder: open / ui-block | 55.3 / 31.0 ms | 23.9 / 0.2 ms |
+| sort 100k by Name / Type | 483 / 1,492 ms | 98 / 148 ms (now off the UI thread) |
+| search, 100k results: UI total / worst batch | 4,748 / 98.8 ms | 873 / 11.9 ms |
+| extra-column sort, 100k rows, per frame | 56.2 ms | 3.1 ms |
+| heap per listing | 297 B/entry | 297 B/entry (unchanged; bite 7) |
+
+Where trees is still **not** at Rusty Files' bar: a 100k folder opens in
+~0.24 s, not 0.1 s. Reading the folder is ~157 ms of that, and it's mostly
+the file system's own enumeration. Sorting is ~80 ms. The next steps there
+are streaming the first screenful before the sort finishes and a cached
+sort key per entry. Memory is unchanged.
 
 ## Bites, in order
 
