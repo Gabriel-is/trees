@@ -89,6 +89,9 @@ pub struct Tab {
     /// The last folder listing, compactly, for the watcher's "what changed"
     /// and for keeping the selection without hashing every path.
     fingerprint: Option<Arc<Fingerprint>>,
+    /// Search results are in grouped order for this sort (so a new batch
+    /// can be merged in rather than everything re-sorted).
+    merged: Option<Sort>,
     pub selected: HashSet<PathBuf>,
     /// Index into `visible` where a Shift-selection starts.
     pub anchor: Option<usize>,
@@ -229,6 +232,7 @@ impl Tab {
             loading: None,
             sort_hint: Sort::default(),
             fingerprint: None,
+            merged: None,
             selected: HashSet::new(),
             anchor: None,
             focus: None,
@@ -354,17 +358,27 @@ impl Tab {
             }
         }
         if let Some(s) = &mut self.search {
-            let mut got = false;
+            let mut new: Vec<Entry> = Vec::new();
             while let Ok(batch) = s.rx.try_recv() {
-                self.entries.extend(batch);
-                got = true;
+                new.extend(batch);
             }
-            if got {
-                entries::sort_entries(&mut self.entries, sort);
-                if let Some(o) = &s.origin {
-                    // A stable sort keeps the chosen order inside each group.
-                    self.entries.sort_by_key(|e| group_rank(&e.path, o));
-                }
+            if !new.is_empty() {
+                // Results come grouped (this folder, deeper, everywhere
+                // else), each group in the chosen sort.
+                let origin = s.origin.clone();
+                let rank = |e: &Entry| origin.as_deref().map_or(0, |o| group_rank(&e.path, o));
+                let cmp = |a: &Entry, b: &Entry| rank(a).cmp(&rank(b)).then_with(|| entries::entry_cmp(a, b, sort));
+                let old = std::mem::take(&mut self.entries);
+                self.entries = if self.merged == Some(sort) || old.is_empty() {
+                    // Already in order: merge the batch in (linear), don't re-sort.
+                    entries::merge_sorted(old, new, cmp)
+                } else {
+                    let mut all = old;
+                    all.extend(new);
+                    all.sort_by(cmp);
+                    all
+                };
+                self.merged = Some(sort);
                 self.refilter(show_hidden);
                 changed = true;
             }
@@ -422,6 +436,7 @@ impl Tab {
 
     pub fn resort(&mut self, sort: Sort, show_hidden: bool) {
         entries::sort_entries(&mut self.entries, sort);
+        self.merged = None;
         self.refilter(show_hidden);
     }
 
@@ -874,6 +889,53 @@ mod tests {
         let last = t.changes.last().copied().unwrap();
         assert_eq!((last.added, last.removed), (1, 1));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Batches merged into search results give exactly the order the old
+    /// "append everything, sort, then group" gave.
+    #[test]
+    fn search_batches_merge_like_a_full_sort() {
+        use std::sync::atomic::AtomicU64;
+        let origin = PathBuf::from("/o");
+        let mut all = crate::perfbench::fake_entries(3000);
+        for (i, e) in all.iter_mut().enumerate() {
+            e.path = match i % 3 {
+                0 => origin.join(&e.name),
+                1 => origin.join("deep").join(&e.name),
+                _ => PathBuf::from("/elsewhere").join(&e.name),
+            };
+            if i % 7 == 0 {
+                e.name = "same name.txt".into(); // ties must keep arrival order
+                e.size = 5;
+            }
+        }
+        let ctx = egui::Context::default();
+        for sort in [Sort::default(), Sort { key: entries::SortKey::Size, descending: true, folders_first: true }, Sort { key: entries::SortKey::Type, descending: false, folders_first: false }] {
+            let (tx, rx) = channel();
+            let mut t = Tab::new(Location::Computer);
+            t.search = Some(Search {
+                query: "q".into(),
+                rx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                done: Arc::new(AtomicBool::new(false)),
+                scanned: Arc::new(AtomicU64::new(0)),
+                took_ms: Arc::new(AtomicU64::new(0)),
+                capped: Arc::new(AtomicBool::new(false)),
+                library: None,
+                listing: false,
+                origin: Some(origin.clone()),
+            });
+            for chunk in all.chunks(250) {
+                tx.send(chunk.to_vec()).unwrap();
+                t.poll(&ctx, sort, true, 0.0);
+            }
+            let mut want = all.clone();
+            entries::sort_entries(&mut want, sort);
+            want.sort_by_key(|e| group_rank(&e.path, &origin));
+            let got: Vec<&Path> = t.entries.iter().map(|e| e.path.as_path()).collect();
+            let want: Vec<&Path> = want.iter().map(|e| e.path.as_path()).collect();
+            assert_eq!(got, want, "{sort:?}");
+        }
     }
 
     #[test]
