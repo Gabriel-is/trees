@@ -713,12 +713,16 @@ pub fn extra_sort_pass(folders: &mut crate::folderinfo::FolderInfo, t: &mut crat
         v.hash(&mut h);
         h.finish()
     };
-    // Every folder here is asked for, so the order settles.
-    let rows: Vec<Entry> = t.visible.iter().filter_map(|&i| t.entries.get(i)).cloned().collect();
-    let keys: Vec<Option<u64>> = rows.iter().map(|e| extra_key_of(folders, e, col)).collect();
+    // Every folder here is asked for, so the order settles. Rows are read
+    // in place: this runs every frame, so no clones.
+    let keys: Vec<Option<u64>> = t.visible.iter().map(|&i| t.entries.get(i).and_then(|e| extra_key_of(folders, e, col))).collect();
     let now = (fp(&t.visible), folders.arrivals);
     if now == *sorted {
         return;
+    }
+    let rows: Vec<&Entry> = t.visible.iter().filter_map(|&i| t.entries.get(i)).collect();
+    if rows.len() != keys.len() {
+        return; // visible points past entries: wait for the next listing
     }
     let mut order: Vec<usize> = (0..t.visible.len()).collect();
     order.sort_by(|&a, &b| {
@@ -736,6 +740,7 @@ pub fn extra_sort_pass(folders: &mut crate::folderinfo::FolderInfo, t: &mut crat
         }
         .then_with(|| entries::natural_cmp(&rows[a].name, &rows[b].name))
     });
+    drop(rows);
     let focus_path = t.focus.and_then(|f| t.visible_entry(f)).map(|e| e.path.clone());
     t.visible = order.iter().map(|&i| t.visible[i]).collect();
     if let Some(p) = focus_path {
@@ -747,6 +752,26 @@ pub fn extra_sort_pass(folders: &mut crate::folderinfo::FolderInfo, t: &mut crat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_sort_orders_rows_and_keeps_focus() {
+        let mut folders = crate::folderinfo::FolderInfo::new(std::sync::Arc::new(|| {}));
+        let mut t = crate::tab::Tab::new(crate::tab::Location::Computer);
+        t.entries = crate::perfbench::fake_entries(200);
+        t.visible = (0..t.entries.len()).collect();
+        t.focus = Some(7);
+        let focused = t.entries[7].path.clone();
+        let mut sorted = (0, 0);
+        extra_sort_pass(&mut folders, &mut t, ExtraCol::FolderSize, true, true, &mut sorted);
+        let rows: Vec<&Entry> = t.visible.iter().map(|&i| &t.entries[i]).collect();
+        let dirs = rows.iter().take_while(|e| e.is_dir).count();
+        assert_eq!(dirs, rows.iter().filter(|e| e.is_dir).count(), "folders first");
+        assert!(rows[dirs..].windows(2).all(|w| w[0].size >= w[1].size), "files biggest first");
+        assert_eq!(t.visible_entry(t.focus.unwrap()).unwrap().path, focused, "focus follows its row");
+        let before = t.visible.clone();
+        extra_sort_pass(&mut folders, &mut t, ExtraCol::FolderSize, true, true, &mut sorted);
+        assert_eq!(t.visible, before, "an unchanged frame keeps the order");
+    }
 
     /// One steady-state frame of the extra-column sort on a 100k-row folder
     /// listing (one row in fifty a folder): the work done every frame while
