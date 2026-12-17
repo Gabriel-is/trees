@@ -264,26 +264,6 @@ impl App {
         self.save_soon();
     }
 
-    /// A row's value for an extra column (None sorts last).
-    fn extra_key(&mut self, e: &Entry, c: ExtraCol) -> Option<u64> {
-        if !e.is_dir {
-            return match c {
-                ExtraCol::FolderSize => Some(e.size),
-                ExtraCol::Newest => e.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
-                ExtraCol::TypeMix => Some(e.kind as u64),
-                _ => None,
-            };
-        }
-        let s = self.folders.get(&e.path, e.modified)?;
-        Some(match c {
-            ExtraCol::FolderSize => s.bytes,
-            ExtraCol::Items => s.items(),
-            ExtraCol::Subfolders => s.direct_dirs,
-            ExtraCol::Newest => s.newest.max(0) as u64,
-            ExtraCol::TypeMix => s.top_by_size(1).first().map(|t| t.kind as u64).unwrap_or(u64::MAX),
-        })
-    }
-
     /// Keep the details list ordered by an extra column while summaries
     /// arrive. Reorders `visible` (so selection and keys keep working) only
     /// when something changed.
@@ -292,46 +272,9 @@ impl App {
         if self.settings.view != ViewMode::Details {
             return;
         }
-        let fp = |v: &[usize]| {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            v.hash(&mut h);
-            h.finish()
-        };
-        // Every folder here is asked for, so the order settles.
-        let rows: Vec<Entry> = {
-            let t = self.tab_ref();
-            t.visible.iter().filter_map(|&i| t.entries.get(i)).cloned().collect()
-        };
-        let keys: Vec<Option<u64>> = rows.iter().map(|e| self.extra_key(e, col)).collect();
-        let now = (fp(&self.tab_ref().visible), self.folders.arrivals);
-        if now == self.fui.sorted {
-            return;
-        }
         let folders_first = self.settings.sort.folders_first;
         let t = &mut self.tabs[self.active];
-        let mut order: Vec<usize> = (0..t.visible.len()).collect();
-        order.sort_by(|&a, &b| {
-            if folders_first && rows[a].is_dir != rows[b].is_dir {
-                return rows[b].is_dir.cmp(&rows[a].is_dir);
-            }
-            match (keys[a], keys[b]) {
-                (Some(x), Some(y)) => {
-                    let o = x.cmp(&y);
-                    if desc { o.reverse() } else { o }
-                }
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            }
-            .then_with(|| entries::natural_cmp(&rows[a].name, &rows[b].name))
-        });
-        let focus_path = t.focus.and_then(|f| t.visible_entry(f)).map(|e| e.path.clone());
-        t.visible = order.iter().map(|&i| t.visible[i]).collect();
-        if let Some(p) = focus_path {
-            t.focus = t.visible.iter().position(|&i| t.entries[i].path == p);
-        }
-        self.fui.sorted = (fp(&self.tabs[self.active].visible), self.folders.arrivals);
+        extra_sort_pass(&mut self.folders, t, col, desc, folders_first, &mut self.fui.sorted);
     }
 
     /// Paint one extra column's cell for a row.
@@ -737,4 +680,123 @@ impl App {
 pub fn shows_face(e: &Entry) -> bool {
     // An Easter egg theme takes faces away: the joke is the plain folder.
     e.is_dir && !e.is_link && crate::eggs::active().is_none()
+}
+
+/// A row's value for an extra column (None sorts last). Asking also keeps
+/// the folder's summary wanted this frame (`FolderInfo::end_frame`).
+pub fn extra_key_of(folders: &mut crate::folderinfo::FolderInfo, e: &Entry, c: ExtraCol) -> Option<u64> {
+    if !e.is_dir {
+        return match c {
+            ExtraCol::FolderSize => Some(e.size),
+            ExtraCol::Newest => e.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+            ExtraCol::TypeMix => Some(e.kind as u64),
+            _ => None,
+        };
+    }
+    let s = folders.get(&e.path, e.modified)?;
+    Some(match c {
+        ExtraCol::FolderSize => s.bytes,
+        ExtraCol::Items => s.items(),
+        ExtraCol::Subfolders => s.direct_dirs,
+        ExtraCol::Newest => s.newest.max(0) as u64,
+        ExtraCol::TypeMix => s.top_by_size(1).first().map(|t| t.kind as u64).unwrap_or(u64::MAX),
+    })
+}
+
+/// One frame of `App::apply_extra_sort`: every folder row is asked for (so
+/// the order settles), and `visible` is reordered only when the rows or the
+/// arrived summaries changed since `sorted`.
+pub fn extra_sort_pass(folders: &mut crate::folderinfo::FolderInfo, t: &mut crate::tab::Tab, col: ExtraCol, desc: bool, folders_first: bool, sorted: &mut (u64, u64)) {
+    let fp = |v: &[usize]| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    };
+    // Every folder here is asked for, so the order settles. Rows are read
+    // in place: this runs every frame, so no clones.
+    let keys: Vec<Option<u64>> = t.visible.iter().map(|&i| t.entries.get(i).and_then(|e| extra_key_of(folders, e, col))).collect();
+    let now = (fp(&t.visible), folders.arrivals);
+    if now == *sorted {
+        return;
+    }
+    let rows: Vec<&Entry> = t.visible.iter().filter_map(|&i| t.entries.get(i)).collect();
+    if rows.len() != keys.len() {
+        return; // visible points past entries: wait for the next listing
+    }
+    let mut order: Vec<usize> = (0..t.visible.len()).collect();
+    order.sort_by(|&a, &b| {
+        if folders_first && rows[a].is_dir != rows[b].is_dir {
+            return rows[b].is_dir.cmp(&rows[a].is_dir);
+        }
+        match (keys[a], keys[b]) {
+            (Some(x), Some(y)) => {
+                let o = x.cmp(&y);
+                if desc { o.reverse() } else { o }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| entries::natural_cmp(&rows[a].name, &rows[b].name))
+    });
+    drop(rows);
+    let focus_path = t.focus.and_then(|f| t.visible_entry(f)).map(|e| e.path.clone());
+    t.visible = order.iter().map(|&i| t.visible[i]).collect();
+    if let Some(p) = focus_path {
+        t.focus = t.visible.iter().position(|&i| t.entries[i].path == p);
+    }
+    *sorted = (fp(&t.visible), folders.arrivals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_sort_orders_rows_and_keeps_focus() {
+        let mut folders = crate::folderinfo::FolderInfo::new(std::sync::Arc::new(|| {}));
+        let mut t = crate::tab::Tab::new(crate::tab::Location::Computer);
+        t.entries = crate::perfbench::fake_entries(200);
+        t.visible = (0..t.entries.len()).collect();
+        t.focus = Some(7);
+        let focused = t.entries[7].path.clone();
+        let mut sorted = (0, 0);
+        extra_sort_pass(&mut folders, &mut t, ExtraCol::FolderSize, true, true, &mut sorted);
+        let rows: Vec<&Entry> = t.visible.iter().map(|&i| &t.entries[i]).collect();
+        let dirs = rows.iter().take_while(|e| e.is_dir).count();
+        assert_eq!(dirs, rows.iter().filter(|e| e.is_dir).count(), "folders first");
+        assert!(rows[dirs..].windows(2).all(|w| w[0].size >= w[1].size), "files biggest first");
+        assert_eq!(t.visible_entry(t.focus.unwrap()).unwrap().path, focused, "focus follows its row");
+        let before = t.visible.clone();
+        extra_sort_pass(&mut folders, &mut t, ExtraCol::FolderSize, true, true, &mut sorted);
+        assert_eq!(t.visible, before, "an unchanged frame keeps the order");
+    }
+
+    /// One steady-state frame of the extra-column sort on a 100k-row folder
+    /// listing (one row in fifty a folder): the work done every frame while
+    /// an extra column is sorted, even when nothing changed.
+    /// `cargo test --release perfbench_extra_sort -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn perfbench_extra_sort_frame() {
+        let mut folders = crate::folderinfo::FolderInfo::new(std::sync::Arc::new(|| {}));
+        folders.budget = (0, 0);
+        let mut t = crate::tab::Tab::new(crate::tab::Location::Computer);
+        t.entries = crate::perfbench::fake_entries(100_000);
+        t.visible = (0..t.entries.len()).collect();
+        let mut sorted = (0, 0);
+        extra_sort_pass(&mut folders, &mut t, ExtraCol::FolderSize, true, true, &mut sorted);
+        folders.end_frame();
+        let mut times = Vec::new();
+        for _ in 0..30 {
+            folders.poll(|_| None);
+            let s = std::time::Instant::now();
+            extra_sort_pass(&mut folders, &mut t, ExtraCol::FolderSize, true, true, &mut sorted);
+            times.push(s.elapsed());
+            folders.end_frame();
+        }
+        times.sort();
+        println!("extra-column sort, 100k rows, one frame: median {:.2} ms, worst {:.2} ms", times[15].as_secs_f64() * 1e3, times[29].as_secs_f64() * 1e3);
+    }
 }
