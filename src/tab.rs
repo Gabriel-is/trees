@@ -83,7 +83,12 @@ pub struct Tab {
     /// Indices into `entries` that are shown (hidden files and filter applied).
     pub visible: Vec<usize>,
     pub error: Option<String>,
-    pub loading: Option<Receiver<std::io::Result<Vec<Entry>>>>,
+    pub loading: Option<Receiver<std::io::Result<Listing>>>,
+    /// The sort the last `poll` asked for: a reload sorts on its worker with it.
+    sort_hint: Sort,
+    /// The last folder listing, compactly, for the watcher's "what changed"
+    /// and for keeping the selection without hashing every path.
+    fingerprint: Option<Arc<Fingerprint>>,
     pub selected: HashSet<PathBuf>,
     /// Index into `visible` where a Shift-selection starts.
     pub anchor: Option<usize>,
@@ -132,6 +137,85 @@ pub fn diff_listing(old: &[Entry], new: &[Entry]) -> (usize, usize, usize) {
     (added, removed, modified)
 }
 
+/// A folder read on a worker: already sorted, fingerprinted, and diffed
+/// against the listing before it, so the UI thread only swaps it in.
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub sort: Sort,
+    pub fingerprint: Arc<Fingerprint>,
+    /// (added, removed, modified) against the previous listing of this folder.
+    pub diff: Option<(usize, usize, usize)>,
+}
+
+/// What a folder held: (hash of path, modified) per entry, sorted by hash.
+/// About 24 bytes an entry, against ~300 for the entries themselves.
+pub struct Fingerprint {
+    pub dir: PathBuf,
+    items: Vec<(u64, Option<std::time::SystemTime>)>,
+}
+
+pub fn path_hash(p: &Path) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(p.as_os_str().as_encoded_bytes())
+}
+
+impl Fingerprint {
+    pub fn of(dir: &Path, entries: &[Entry]) -> Fingerprint {
+        let mut items: Vec<_> = entries.iter().map(|e| (path_hash(&e.path), e.modified)).collect();
+        items.sort_unstable_by_key(|i| i.0);
+        Fingerprint { dir: dir.to_path_buf(), items }
+    }
+
+    pub fn contains(&self, p: &Path) -> bool {
+        self.items.binary_search_by_key(&path_hash(p), |i| i.0).is_ok()
+    }
+
+    /// (added, removed, modified) going from `self` to `new`: one merge walk.
+    pub fn diff(&self, new: &Fingerprint) -> (usize, usize, usize) {
+        let (a, b) = (&self.items, &new.items);
+        let (mut i, mut j) = (0, 0);
+        let (mut added, mut removed, mut modified) = (0, 0, 0);
+        while i < a.len() || j < b.len() {
+            match (a.get(i), b.get(j)) {
+                (Some(x), Some(y)) if x.0 == y.0 => {
+                    modified += usize::from(x.1 != y.1);
+                    i += 1;
+                    j += 1;
+                }
+                (Some(x), Some(y)) if x.0 < y.0 => {
+                    removed += 1;
+                    i += 1;
+                }
+                (Some(_), None) => {
+                    removed += 1;
+                    i += 1;
+                }
+                _ => {
+                    added += 1;
+                    j += 1;
+                }
+            }
+        }
+        (added, removed, modified)
+    }
+}
+
+/// Read, sort and diff a folder (the worker's half of `Tab::reload`).
+pub fn read_listing(dir: &Path, sort: Sort, prev: Option<&Fingerprint>) -> std::io::Result<Listing> {
+    let mut entries = entries::list_dir(dir)?;
+    entries::sort_entries(&mut entries, sort);
+    let fingerprint = Arc::new(Fingerprint::of(dir, &entries));
+    let diff = prev.filter(|p| p.dir == dir).map(|p| p.diff(&fingerprint));
+    Ok(Listing { entries, sort, fingerprint, diff })
+}
+
+/// Freeing 100k entries takes milliseconds: big listings are dropped on a
+/// short-lived thread instead of the UI thread.
+pub fn drop_off_thread(v: Vec<Entry>) {
+    if v.len() >= 5_000 {
+        std::thread::spawn(move || drop(v));
+    }
+}
+
 impl Tab {
     pub fn new(loc: Location) -> Tab {
         Tab {
@@ -143,6 +227,8 @@ impl Tab {
             visible: Vec::new(),
             error: None,
             loading: None,
+            sort_hint: Sort::default(),
+            fingerprint: None,
             selected: HashSet::new(),
             anchor: None,
             focus: None,
@@ -176,7 +262,8 @@ impl Tab {
     pub fn reload(&mut self, ctx: &egui::Context) {
         self.search = None;
         let Some(dir) = self.loc.folder().map(Path::to_path_buf) else {
-            self.entries.clear();
+            drop_off_thread(std::mem::take(&mut self.entries));
+        self.fingerprint = None;
             self.visible.clear();
             self.error = None;
             self.watcher = None;
@@ -185,8 +272,9 @@ impl Tab {
         let (tx, rx) = channel();
         let c = ctx.clone();
         let d = dir.clone();
+        let (sort, prev) = (self.sort_hint, self.fingerprint.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(entries::list_dir(&d));
+            let _ = tx.send(read_listing(&d, sort, prev.as_deref()));
             c.request_repaint();
         });
         self.loading = Some(rx);
@@ -212,15 +300,19 @@ impl Tab {
     /// (debounced, so a big copy doesn't reload on every file).
     pub fn poll(&mut self, ctx: &egui::Context, sort: Sort, show_hidden: bool, now: f64) -> bool {
         let mut changed = false;
+        self.sort_hint = sort;
         if let Some(rx) = &self.loading {
             if let Ok(res) = rx.try_recv() {
                 self.loading = None;
+                // The worker sorted, fingerprinted and diffed: this is a swap.
                 match res {
-                    Ok(mut v) => {
-                        entries::sort_entries(&mut v, sort);
+                    Ok(l) => {
+                        let mut v = l.entries;
+                        if l.sort != sort {
+                            entries::sort_entries(&mut v, sort); // the sort changed while it read
+                        }
                         // A reload of the same folder (the watcher): note what changed.
-                        if !self.entries.is_empty() && self.search.is_none() {
-                            let (added, removed, modified) = diff_listing(&self.entries, &v);
+                        if let Some((added, removed, modified)) = l.diff.filter(|_| !self.entries.is_empty() && self.search.is_none()) {
                             if added + removed + modified > 0 {
                                 self.changes.push(Change { at: now, added, removed, modified });
                                 if self.changes.len() > 20 {
@@ -228,19 +320,22 @@ impl Tab {
                                 }
                             }
                         }
-                        self.entries = v;
+                        drop_off_thread(std::mem::replace(&mut self.entries, v));
+                        self.fingerprint = Some(l.fingerprint);
                         self.error = None;
                     }
                     Err(e) => {
-                        self.entries.clear();
+                        drop_off_thread(std::mem::take(&mut self.entries));
+                        self.fingerprint = None;
                         self.error = Some(friendly_io(&e));
                     }
                 }
                 self.refilter(show_hidden);
-                let keep: HashSet<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
-                self.selected.retain(|p| keep.contains(p));
+                let fp = self.fingerprint.clone();
+                let keep = |p: &Path| fp.as_ref().is_some_and(|f| f.contains(p));
+                self.selected.retain(|p| keep(p));
                 if !self.select_after_load.is_empty() {
-                    self.selected = self.select_after_load.drain(..).filter(|p| keep.contains(p)).collect();
+                    self.selected = self.select_after_load.drain(..).filter(|p| keep(p)).collect();
                     if let Some(first) = self.visible.iter().position(|&i| self.selected.contains(&self.entries[i].path)) {
                         self.focus = Some(first);
                         self.anchor = Some(first);
@@ -248,7 +343,7 @@ impl Tab {
                     }
                 }
                 if let Some(p) = self.rename_after_load.take() {
-                    if keep.contains(&p) {
+                    if keep(&p) {
                         self.start_rename(&p);
                     }
                 }
@@ -391,7 +486,8 @@ impl Tab {
         self.focus = None;
         self.filter.clear();
         self.rename = None;
-        self.entries.clear();
+        drop_off_thread(std::mem::take(&mut self.entries));
+        self.fingerprint = None;
         self.visible.clear();
         self.changes.clear();
         self.scroll_to = Some(0);
@@ -507,7 +603,8 @@ impl Tab {
     pub fn show_list(&mut self, title: String, list: Vec<Entry>) {
         let (_tx, rx) = channel();
         let n = list.len() as u64;
-        self.entries = list;
+        drop_off_thread(std::mem::replace(&mut self.entries, list));
+        self.fingerprint = None;
         self.search = Some(Search {
             query: title,
             rx,
@@ -533,7 +630,8 @@ impl Tab {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let p = crate::search::start_with(m, scope, roots, tx, cancel.clone(), ctx.clone());
-        self.entries.clear();
+        drop_off_thread(std::mem::take(&mut self.entries));
+        self.fingerprint = None;
         self.visible.clear();
         self.selected.clear();
         self.focus = None;
@@ -548,7 +646,8 @@ impl Tab {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let p = crate::search::start_with(crate::search::Matcher::all_files(), Some(dir.clone()), &[], tx, cancel.clone(), ctx.clone());
-        self.entries.clear();
+        drop_off_thread(std::mem::take(&mut self.entries));
+        self.fingerprint = None;
         self.visible.clear();
         self.selected.clear();
         self.focus = None;
@@ -566,7 +665,8 @@ impl Tab {
         let cancel = Arc::new(AtomicBool::new(false));
         let p = crate::search::start_with(crate::search::Matcher::of_kind(kind), None, roots, tx, cancel.clone(), ctx.clone());
         self.loc = Location::Computer;
-        self.entries.clear();
+        drop_off_thread(std::mem::take(&mut self.entries));
+        self.fingerprint = None;
         self.visible.clear();
         self.selected.clear();
         self.focus = None;
@@ -721,6 +821,59 @@ mod tests {
         assert_eq!(t.focus, Some(2));
         t.type_ahead("c", 5.0);
         assert_eq!(t.focus, Some(3));
+    }
+
+    #[test]
+    fn fingerprint_diff_matches_listing_diff() {
+        let mk = |names: &[(&str, u64)]| -> Vec<Entry> {
+            names
+                .iter()
+                .map(|(n, m)| {
+                    let mut e = crate::perfbench::fake_entries(1).remove(0);
+                    e.path = PathBuf::from(format!("/d/{n}"));
+                    e.name = n.to_string();
+                    e.modified = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(*m));
+                    e
+                })
+                .collect()
+        };
+        let old = mk(&[("a", 1), ("b", 1), ("c", 1), ("d", 1)]);
+        let new = mk(&[("b", 1), ("c", 2), ("e", 1), ("f", 1), ("d", 1)]);
+        let d = Path::new("/d");
+        let (fo, fnew) = (Fingerprint::of(d, &old), Fingerprint::of(d, &new));
+        assert_eq!(fo.diff(&fnew), diff_listing(&old, &new));
+        assert_eq!(fo.diff(&fnew), (2, 1, 1));
+        assert!(fnew.contains(Path::new("/d/e")) && !fnew.contains(Path::new("/d/a")));
+        let big = crate::perfbench::fake_entries(20_000);
+        let mut big2 = big[500..].to_vec();
+        big2[0].modified = None;
+        assert_eq!(Fingerprint::of(d, &big).diff(&Fingerprint::of(d, &big2)), diff_listing(&big, &big2));
+    }
+
+    /// A listing lands without the UI thread sorting it; the worker's sort,
+    /// the watcher diff and the kept selection all still work.
+    #[test]
+    fn reload_sorts_on_the_worker_and_keeps_selection() {
+        let dir = std::env::temp_dir().join(format!("trees-tab-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["ep10.mkv", "ep2.mkv", "ep1.mkv"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut t = Tab::new(Location::Computer);
+        crate::perfbench::open_in_tab(&mut t, &ctx, &dir, false);
+        let names: Vec<&str> = t.visible.iter().map(|&i| t.entries[i].name.as_str()).collect();
+        assert_eq!(names, ["ep1.mkv", "ep2.mkv", "ep10.mkv"]);
+        t.selected.insert(dir.join("ep2.mkv"));
+        t.selected.insert(dir.join("ep1.mkv"));
+        std::fs::remove_file(dir.join("ep1.mkv")).unwrap();
+        std::fs::write(dir.join("ep3.mkv"), b"x").unwrap();
+        crate::perfbench::open_in_tab(&mut t, &ctx, &dir, true);
+        assert_eq!(t.selected.iter().collect::<Vec<_>>(), [&dir.join("ep2.mkv")]);
+        let last = t.changes.last().copied().unwrap();
+        assert_eq!((last.added, last.removed), (1, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -186,6 +186,12 @@ mod tests {
                 list.push(t.elapsed());
                 assert_eq!(v.len(), n);
             }
+            // Memory the listing keeps (measured before any tab work, whose
+            // big listings are freed on background threads).
+            let before = live_bytes();
+            let v = entries::list_dir(&dir).unwrap();
+            let heap = live_bytes() - before;
+            drop(v);
             // A fresh tab opening the folder (first open in this tab).
             let mut opens = Vec::new();
             let mut ui = Vec::new();
@@ -203,11 +209,6 @@ mod tests {
             for _ in 0..RUNS {
                 re_ui.push(open_in_tab(&mut tab, &ctx, &dir, true).ui_max);
             }
-            // Memory the listing keeps.
-            let before = live_bytes();
-            let v = entries::list_dir(&dir).unwrap();
-            let heap = live_bytes() - before;
-            drop(v);
             println!(
                 "{n:>7} files: list {}  open {}  ui-block {} (reload {})  heap {:.1} MB ({} B/entry)",
                 ms(median(list)),
