@@ -25,6 +25,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
+      # Folder-open benchmarks (docs/perf-design.md): reported in the job
+      # summary, never failing the build (hosted runners are noisy).
+      - name: Benchmarks
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $out = cargo test --release perfbench -- --ignored --nocapture --test-threads=1 2>&1 | Out-String
+          $lines = $out -split "`n" | Where-Object { $_ -match 'files:|sort 100k|search 100k|extra-column|Entry is' }
+          "### trees benchmarks (windows-latest, warm cache)`n" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          '```' | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          $lines | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          '```' | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          $lines
       - run: cargo build --release
       - run: scripts/fetch-libmpv.ps1 -Dest dist/trees
         shell: pwsh
