@@ -23,6 +23,7 @@ use crate::thumbs::Thumbs;
 mod folders;
 pub use folders::shows_face;
 mod menubar;
+mod menuprefs;
 mod searchbox;
 mod sharing;
 mod tags;
@@ -35,9 +36,16 @@ pub use tags::LabelQuery;
 /// the menu sits over the old selection.
 pub const MENU_WAIT_FRAMES: u8 = 1;
 
-/// The shell's own (modal) menus; these wait for [`menu_step`].
+/// The shell's own (modal) menus; these wait for [`menu_step`]. trees' own
+/// menu (ContextMenu, BackgroundMenu) is drawn by egui and needs no wait.
 pub fn is_native_menu(a: &Action) -> bool {
-    matches!(a, Action::ContextMenu { .. } | Action::BackgroundMenu { .. })
+    matches!(a, Action::NativeMenu { .. } | Action::BackgroundNative { .. })
+}
+
+/// What a right-click on items opens: the Windows menu when that's the
+/// user's choice or Alt was held (its extended verbs), else trees' own.
+pub fn right_click_opens_native(native_first: bool, extended: bool) -> bool {
+    native_first || extended
 }
 
 /// One frame's step for a waiting native menu: what to open now, and what
@@ -58,8 +66,18 @@ pub enum Action {
     Open(PathBuf),
     OpenNewTab(PathBuf),
     Navigate(Location),
+    /// A right-click on the selection (trees' menu, or the Windows one).
     ContextMenu { extended: bool },
+    /// A right-click on a folder's empty space.
     BackgroundMenu { extended: bool },
+    /// The Windows menu for the selection; `ours` puts trees' items on top.
+    NativeMenu { extended: bool, ours: bool },
+    /// The Windows menu for the folder's empty space.
+    BackgroundNative { extended: bool },
+    /// A Windows menu command pinned to trees' menu.
+    ShellVerb { paths: Vec<PathBuf>, verb: String },
+    /// Files dragged past the window's edge: Windows' drag and drop takes over.
+    DragOut(Vec<PathBuf>),
     Info(PathBuf),
     DropOn { target: PathBuf, paths: Vec<PathBuf>, copy: bool },
     Rename(PathBuf),
@@ -210,6 +228,15 @@ pub struct App {
     pub est_window: Option<Vec<PathBuf>>,
     /// Home-network sharing windows and prompts (app/sharing.rs).
     pub share: sharing::ShareUi,
+    /// How many of the first tabs are pinned (tabstrip.rs).
+    pub tab_pins: usize,
+    /// A drag out to another app just ended: egui still thinks the button is
+    /// down (Windows' drag loop ate the release), so the next frame's input
+    /// gets one. And what went out, so dropping it back on trees isn't a copy.
+    pub drag_release: bool,
+    pub dragged_out: Option<(Vec<PathBuf>, std::time::Instant)>,
+    /// The "Right-click menu" settings window.
+    pub menu_prefs_open: bool,
 }
 
 impl App {
@@ -253,6 +280,7 @@ impl App {
         };
 
         let mut tabs: Vec<Tab> = Vec::new();
+        let mut tab_pins = 0;
         if let Some(p) = start {
             // A one-off launch: don't let closing it replace the saved tabs.
             settings.keep_saved_tabs = true;
@@ -265,8 +293,12 @@ impl App {
                 tabs.push(t);
             }
         } else {
-            for p in settings.tabs.iter().filter(|p| p.is_dir()) {
-                tabs.push(Tab::new(Location::Folder(p.clone())));
+            let saved: Vec<PathBuf> = settings.tabs.iter().filter(|p| p.is_dir()).cloned().collect();
+            // Pinned tabs first, as they were.
+            let (order, pins) = crate::tabstrip::pinned_first(&saved, &settings.pinned_tabs);
+            tab_pins = pins;
+            for i in order {
+                tabs.push(Tab::new(Location::Folder(saved[i].clone())));
             }
         }
         if tabs.is_empty() {
@@ -277,6 +309,13 @@ impl App {
         }
         let cfg = crate::settings::config_dir();
         std::thread::spawn(move || crate::space::history::sample_drives(&cfg));
+        // Explorer's "Open in sift", left over from before the rename.
+        std::thread::spawn(|| {
+            let n = shell::remove_stale_sift_verbs();
+            if n > 0 {
+                eprintln!("trees: removed {n} stale \"Open in sift\" Explorer entries");
+            }
+        });
         let (probe_tx, probe_rx) = channel();
         let (size_tx, size_rx) = channel();
         let (img_tx, img_rx) = channel();
@@ -352,6 +391,10 @@ impl App {
             estimates: HashMap::new(),
             est_window: None,
             share: Default::default(),
+            tab_pins,
+            drag_release: false,
+            dragged_out: None,
+            menu_prefs_open: false,
         };
         // For captures and screenshots: open a view of the start folder
         // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone or search:<text>).
@@ -489,9 +532,7 @@ impl App {
         // Already open in a tab: replace it with the fresh list.
         if let Some(i) = self.tabs.iter().position(|t| t.search.as_ref().is_some_and(|s| s.query == title)) {
             self.tabs.remove(i);
-            if self.active >= self.tabs.len() && !self.tabs.is_empty() {
-                self.active = self.tabs.len() - 1;
-            }
+            (self.active, self.tab_pins) = crate::tabstrip::after_close(self.active, self.tab_pins, i, self.tabs.len());
         }
         self.apply(Action::ShowFiles { title, paths }, ctx);
     }
@@ -739,9 +780,50 @@ impl App {
                 if paths.is_empty() {
                     return;
                 }
+                if right_click_opens_native(self.settings.menu.native_first, extended) && shell::native_menu_ok(&paths) {
+                    self.fallback = None;
+                    self.menu_pending = Some((Action::NativeMenu { extended, ours: true }, MENU_WAIT_FRAMES));
+                    ctx.request_repaint();
+                } else {
+                    self.fallback = Some((Arc::new(paths), ctx.pointer_latest_pos().unwrap_or_default()));
+                }
+            }
+            Action::BackgroundMenu { extended } => {
+                if self.current_dir().is_none() {
+                    return;
+                }
+                if right_click_opens_native(self.settings.menu.native_first, extended) {
+                    self.fallback = None;
+                    self.menu_pending = Some((Action::BackgroundNative { extended }, MENU_WAIT_FRAMES));
+                    ctx.request_repaint();
+                } else {
+                    self.fallback = Some((Arc::new(Vec::new()), ctx.pointer_latest_pos().unwrap_or_default()));
+                }
+            }
+            Action::ShellVerb { paths, verb } => {
+                if let Err(e) = shell::run_verb(self.hwnd, &paths, &verb) {
+                    self.toast(format!("{e:#}"));
+                }
+            }
+            Action::DragOut(paths) => {
+                egui::DragAndDrop::clear_payload(ctx);
+                // Modal until the drop: Windows runs the drag (cursor, drag
+                // image, the target's own copy/move) like Explorer does.
+                if let Err(e) = shell::drag_out(self.hwnd, &paths) {
+                    self.toast(format!("Couldn't drag out: {e:#}"));
+                }
+                self.drag_release = true;
+                self.dragged_out = Some((paths, std::time::Instant::now()));
+                ctx.request_repaint();
+            }
+            Action::NativeMenu { extended, ours } => {
+                let paths = self.tab_ref().selected_paths();
+                if paths.is_empty() {
+                    return;
+                }
                 let devices: Vec<(String, String)> = crate::share::devices().into_iter().map(|d| (d.id, d.name)).collect();
                 let sharing = shell::ShareItems { on: self.settings.share_on, devices: devices.iter().map(|d| d.1.clone()).collect() };
-                match shell::context_menu(self.hwnd, &paths, extended, &sharing) {
+                match shell::context_menu(self.hwnd, &paths, extended, &sharing, ours) {
                     MenuOutcome::ShareLink => self.apply(Action::ShareLink(paths[0].clone()), ctx),
                     MenuOutcome::SendTo(i) => {
                         if let Some((id, _)) = devices.get(i) {
@@ -761,7 +843,7 @@ impl App {
                     MenuOutcome::Unsupported => self.fallback = Some((Arc::new(paths), ctx.pointer_latest_pos().unwrap_or_default())),
                 }
             }
-            Action::BackgroundMenu { extended } => {
+            Action::BackgroundNative { extended } => {
                 let Some(dir) = self.current_dir() else { return };
                 if shell::background_menu(self.hwnd, &dir, extended) == MenuOutcome::Unsupported {
                     self.fallback = Some((Arc::new(Vec::new()), ctx.pointer_latest_pos().unwrap_or_default()));
@@ -1158,105 +1240,175 @@ impl App {
         if self.tabs.len() <= 1 {
             return;
         }
-        self.tabs.remove(i);
-        if self.active >= self.tabs.len() || self.active > i {
-            self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
+        if i >= self.tabs.len() {
+            return;
         }
+        self.tabs.remove(i);
+        (self.active, self.tab_pins) = crate::tabstrip::after_close(self.active, self.tab_pins, i, self.tabs.len());
     }
 
     // ------------------------------------------------------------ chrome
 
+    /// Tabs: click to switch, drag to reorder, middle-click or × to close,
+    /// right-click for close others / duplicate / pin. Pinned tabs sit first,
+    /// icon only, and stay when others are closed.
     fn tab_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::tabstrip;
+        enum Cmd {
+            Activate(usize),
+            Close(usize),
+            CloseOthers(usize),
+            CloseRight(usize),
+            Duplicate(usize),
+            Pin(usize),
+            Move(usize, usize),
+            New,
+        }
         let th = self.theme;
+        let n = self.tabs.len();
+        self.tab_pins = self.tab_pins.min(n);
+        let pins = self.tab_pins;
+        const PIN_W: f32 = 40.0;
+        const GAP: f32 = 4.0;
+        let mut cmd: Option<Cmd> = None;
         ui.horizontal(|ui| {
-            let gap = 4.0;
-            ui.spacing_mut().item_spacing.x = gap;
-            let mut close = None;
-            let mut activate = None;
-            // Tabs shrink to fit; past that the strip scrolls, with arrows and
-            // a list of every tab, and + always stays in view (hunt A A7).
-            let n = self.tabs.len();
-            let plus = 26.0 + gap;
-            let (mut w, mut fit) = crate::textfit::tab_fit(n, ui.available_width() - plus, gap);
-            if fit < n {
-                (w, fit) = crate::textfit::tab_fit(n, ui.available_width() - plus - 3.0 * (24.0 + gap), gap);
-            }
-            let mem = egui::Id::new("tab-strip-first");
-            let (first, seen_active) = ui.data(|d| d.get_temp::<(usize, usize)>(mem)).unwrap_or((0, usize::MAX));
-            // Bring the active tab into view when it changes; otherwise the arrows scroll freely.
-            let mut first = if seen_active != self.active { crate::textfit::tab_window(n, fit, self.active, first) } else { first.min(n.saturating_sub(fit)) };
-            let font = egui::FontId::proportional(12.5);
-            for (i, t) in self.tabs.iter().enumerate().skip(first).take(fit) {
-                let active = i == self.active;
-                let title = t.title();
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-                let bg = if active { th.bg } else if resp.hovered() { th.hover } else { Color32::TRANSPARENT };
-                ui.painter().rect_filled(rect, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, bg);
-                let ir = egui::Rect::from_min_size(rect.min + vec2(10.0, 8.0), vec2(14.0, 14.0));
-                if t.view != TabView::Files {
-                    icons::paint(ui.painter(), ir, Icon::Pie, th.accent);
-                } else {
-                    icons::folder(ui.painter(), ir, th.folder);
-                }
-                let room = w - 30.0 - if self.tabs.len() > 1 { 26.0 } else { 8.0 };
-                let txt = ui.fonts(|f| crate::textfit::elide_keep_letter(&title, room, |s| f.layout_no_wrap(s.to_string(), font.clone(), th.text).size().x));
-                ui.painter().text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, txt, font.clone(), if active { th.text } else { th.text_weak });
-                if self.tabs.len() > 1 && (resp.hovered() || active) {
-                    let xr = egui::Rect::from_center_size(rect.right_center() - vec2(14.0, 0.0), vec2(18.0, 18.0));
-                    let xresp = ui.interact(xr, resp.id.with("x"), Sense::click());
-                    if xresp.hovered() {
-                        ui.painter().rect_filled(xr, CornerRadius::same(5), th.hover);
-                    }
-                    icons::paint(ui.painter(), xr.shrink(4.0), Icon::Close, th.text_weak);
-                    if xresp.clicked() {
-                        close = Some(i);
-                    }
-                }
-                if resp.clicked() {
-                    activate = Some(i);
-                }
-                if resp.middle_clicked() {
-                    close = Some(i);
-                }
-            }
-            if fit < n {
-                if icons::button(ui, Icon::Back, 24.0, false, first > 0, "Earlier tabs").clicked() {
-                    first = first.saturating_sub(1);
-                }
-                if icons::button(ui, Icon::Forward, 24.0, false, first + fit < n, "Later tabs").clicked() {
-                    first = (first + 1).min(n - fit);
-                }
-                let r = icons::button(ui, Icon::List, 24.0, false, true, &format!("All {n} tabs"));
-                let id = ui.make_persistent_id("all-tabs");
-                if r.clicked() {
-                    ui.memory_mut(|m| m.toggle_popup(id));
-                }
-                egui::popup_below_widget(ui, id, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                    ui.set_min_width(240.0);
-                    egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 120.0).show(ui, |ui| {
-                        for (i, t) in self.tabs.iter().enumerate() {
-                            if ui.selectable_label(i == self.active, truncate(&t.title(), 48)).clicked() {
-                                activate = Some(i);
+            ui.spacing_mut().item_spacing.x = GAP;
+            // Everything fits down to 96 px a tab; past that the strip scrolls
+            // and the + stays put (hunt A A7).
+            let room = (ui.available_width() - 34.0).max(100.0);
+            let unpinned = n - pins;
+            let w = tabstrip::tab_width(room - pins as f32 * (PIN_W + GAP) - unpinned as f32 * GAP, unpinned, 96.0, 190.0);
+            let mut edges: Vec<(f32, f32)> = Vec::with_capacity(n);
+            let (mut dragging, mut dropped) = (None, None);
+            egui::ScrollArea::horizontal().id_salt("tab-strip").max_width(room).auto_shrink([true, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    for (i, t) in self.tabs.iter().enumerate() {
+                        let active = i == self.active;
+                        let pinned = i < pins;
+                        let title = t.title();
+                        let tw = if pinned { PIN_W } else { w };
+                        let (rect, resp) = ui.allocate_exact_size(vec2(tw, 30.0), Sense::click_and_drag());
+                        edges.push((rect.left(), rect.right()));
+                        let bg = if active { th.bg } else if resp.hovered() { th.hover } else { Color32::TRANSPARENT };
+                        ui.painter().rect_filled(rect, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, bg);
+                        let ir = if pinned { egui::Rect::from_center_size(rect.center(), vec2(16.0, 16.0)) } else { egui::Rect::from_min_size(rect.min + vec2(10.0, 8.0), vec2(14.0, 14.0)) };
+                        if t.view != TabView::Files {
+                            icons::paint(ui.painter(), ir, Icon::Pie, th.accent);
+                        } else {
+                            icons::folder(ui.painter(), ir, th.folder);
+                        }
+                        // About 7 px a character at 12.5 pt; room for the ×.
+                        let chars = (((tw - 58.0) / 7.0).floor() as usize).max(4);
+                        let cut = !pinned && title.chars().count() > chars;
+                        if !pinned {
+                            ui.painter().text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, truncate(&title, chars), egui::FontId::proportional(12.5), if active { th.text } else { th.text_weak });
+                        }
+                        if n > 1 && !pinned && (resp.hovered() || active) {
+                            let xr = egui::Rect::from_center_size(rect.right_center() - vec2(14.0, 0.0), vec2(18.0, 18.0));
+                            let xresp = ui.interact(xr, resp.id.with("x"), Sense::click());
+                            if xresp.hovered() {
+                                ui.painter().rect_filled(xr, CornerRadius::same(5), th.hover);
+                            }
+                            icons::paint(ui.painter(), xr.shrink(4.0), Icon::Close, th.text_weak);
+                            if xresp.clicked() {
+                                cmd = Some(Cmd::Close(i));
                             }
                         }
-                    });
+                        let resp = if pinned || cut { resp.on_hover_text(if pinned { format!("{title} (pinned)") } else { title.clone() }) } else { resp };
+                        if resp.clicked() && cmd.is_none() {
+                            cmd = Some(Cmd::Activate(i));
+                        }
+                        if resp.middle_clicked() && !pinned {
+                            cmd = Some(Cmd::Close(i));
+                        }
+                        if resp.dragged() {
+                            dragging = Some(i);
+                        }
+                        if resp.drag_stopped() {
+                            dropped = Some(i);
+                        }
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(190.0);
+                            if ui.button("New tab").clicked() {
+                                cmd = Some(Cmd::New);
+                                ui.close_menu();
+                            }
+                            if ui.button("Duplicate").clicked() {
+                                cmd = Some(Cmd::Duplicate(i));
+                                ui.close_menu();
+                            }
+                            if ui.button(if pinned { "Unpin tab" } else { "Pin tab" }).clicked() {
+                                cmd = Some(Cmd::Pin(i));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.add_enabled(n > 1, egui::Button::new("Close tab").shortcut_text("Ctrl+W")).clicked() {
+                                cmd = Some(Cmd::Close(i));
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(!tabstrip::others(n, pins, i).is_empty(), egui::Button::new("Close other tabs")).clicked() {
+                                cmd = Some(Cmd::CloseOthers(i));
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(!tabstrip::to_the_right(n, pins, i).is_empty(), egui::Button::new("Close tabs to the right")).clicked() {
+                                cmd = Some(Cmd::CloseRight(i));
+                                ui.close_menu();
+                            }
+                        });
+                    }
                 });
+            });
+            // Drag to reorder: a line shows where the tab will go.
+            let x = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).map(|p| p.x);
+            if let (Some(from), Some(x)) = (dragging.or(dropped), x) {
+                let to = tabstrip::drop_target(&edges, pins, from, x);
+                if dropped.is_some() {
+                    if to != from {
+                        cmd = Some(Cmd::Move(from, to));
+                    }
+                } else if to != from {
+                    let slot = tabstrip::marker_slot(from, to);
+                    let lx = if slot == 0 { edges[0].0 - GAP * 0.5 } else if slot >= edges.len() { edges[edges.len() - 1].1 + GAP * 0.5 } else { (edges[slot - 1].1 + edges[slot].0) * 0.5 };
+                    let r = ui.min_rect();
+                    ui.painter().line_segment([egui::pos2(lx, r.top() + 3.0), egui::pos2(lx, r.bottom() - 1.0)], Stroke::new(2.0_f32, th.accent));
+                }
             }
-            ui.data_mut(|d| d.insert_temp(mem, (first, self.active)));
             if icons::button(ui, Icon::Plus, 26.0, false, true, "New tab (Ctrl+T)").clicked() {
+                cmd = Some(Cmd::New);
+            }
+        });
+        match cmd {
+            Some(Cmd::Activate(i)) => self.active = i,
+            Some(Cmd::Close(i)) => self.close_tab(i),
+            Some(Cmd::CloseOthers(i)) => {
+                for j in tabstrip::others(n, pins, i) {
+                    self.close_tab(j);
+                }
+            }
+            Some(Cmd::CloseRight(i)) => {
+                for j in tabstrip::to_the_right(n, pins, i) {
+                    self.close_tab(j);
+                }
+            }
+            Some(Cmd::Duplicate(i)) => {
+                let mut t = Tab::new(self.tabs[i].loc.clone());
+                t.reload(ctx);
+                let at = (i + 1).max(self.tab_pins);
+                self.tabs.insert(at, t);
+                self.active = at;
+            }
+            Some(Cmd::Pin(i)) => tabstrip::toggle_pin(&mut self.tabs, &mut self.active, &mut self.tab_pins, i),
+            Some(Cmd::Move(from, to)) => tabstrip::move_tab(&mut self.tabs, &mut self.active, from, to),
+            Some(Cmd::New) => {
                 let loc = self.tab_ref().loc.clone();
                 let mut t = Tab::new(loc);
                 t.reload(ctx);
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
             }
-            if let Some(i) = activate {
-                self.active = i;
-            }
-            if let Some(i) = close {
-                self.close_tab(i);
-            }
-        });
+            None => {}
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1766,6 +1918,7 @@ impl App {
         let ctx = (*self.repaint).clone();
         if replace {
             self.tabs.clear();
+            self.tab_pins = 0;
         }
         let mut first = None;
         for p in g.paths.iter().filter(|p| self.dirs.is_dir(p)) {
@@ -2174,6 +2327,7 @@ impl eframe::App for App {
         self.estimate_window(ctx);
         self.info_card(ctx);
         self.fallback_menu(ctx);
+        self.menu_prefs_window(ctx);
         self.tag_picker(ctx);
         self.dialogs(ctx);
         self.help_windows(ctx);
@@ -2204,7 +2358,10 @@ impl eframe::App for App {
         self.settle_hover(ctx);
         // Files dropped onto the window from other apps: copy them here.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !dropped.is_empty() {
+        // Files dragged out and let go back over trees: that's a cancelled
+        // drag, not a request to copy them next to themselves.
+        let own = self.dragged_out.as_ref().is_some_and(|(out, at)| at.elapsed().as_secs_f32() < 3.0 && dropped.iter().all(|p| out.contains(p)));
+        if !dropped.is_empty() && !own {
             if let Some(dir) = self.current_dir() {
                 self.jobs.push(fileops::start(OpKind::Copy, dropped, Some(dir)));
             }
@@ -2222,7 +2379,22 @@ impl eframe::App for App {
         crate::surface::end_frame(frame.gl().map(|g| &**g));
     }
 
+    /// After a drag out to another app, Windows' drag loop swallowed the
+    /// mouse-up, so egui would think the button is still held (the next click
+    /// would start a drag). Hand it the release before anything else.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if std::mem::take(&mut self.drag_release) {
+            let pos = raw.events.iter().find_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).unwrap_or(egui::Pos2::ZERO);
+            raw.events.insert(0, egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: raw.modifiers });
+            // Then where the pointer is now (outside, usually); later moves in this batch put it back.
+            raw.events.insert(1, egui::Event::PointerGone);
+        }
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.settings.keep_saved_tabs {
+            self.settings.pinned_tabs = self.tabs[..self.tab_pins.min(self.tabs.len())].iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+        }
         self.settings.tabs = self.settings.tabs_on_exit(self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect());
         self.settings.save();
         self.feedback.save();
@@ -2245,9 +2417,23 @@ mod menu_wait_tests {
 
     #[test]
     fn native_menus_wait_other_actions_do_not() {
-        assert!(is_native_menu(&Action::ContextMenu { extended: false }));
-        assert!(is_native_menu(&Action::BackgroundMenu { extended: true }));
+        assert!(is_native_menu(&Action::NativeMenu { extended: false, ours: true }));
+        assert!(is_native_menu(&Action::BackgroundNative { extended: true }));
         assert!(!is_native_menu(&Action::Open(PathBuf::from("a"))));
+        // trees' own menu is drawn by egui: no wait, no modal loop.
+        assert!(!is_native_menu(&Action::ContextMenu { extended: false }));
+        assert!(!is_native_menu(&Action::BackgroundMenu { extended: false }));
+        assert!(!is_native_menu(&Action::DragOut(vec![PathBuf::from("a")])));
+    }
+
+    #[test]
+    fn right_click_opens_trees_menu_unless_asked_for_windows() {
+        // BUGS-wed #6: trees' own (themed) menu is the default.
+        assert!(!right_click_opens_native(false, false));
+        // Alt+right-click: the Windows menu with its extended verbs.
+        assert!(right_click_opens_native(false, true));
+        // The setting brings back the 0.4.0 behaviour.
+        assert!(right_click_opens_native(true, false));
     }
 
     #[test]

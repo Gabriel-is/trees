@@ -78,6 +78,10 @@ pub struct Settings {
     pub share_key: String,
     /// This computer's name on the network; empty = the computer's name.
     pub share_name: String,
+    /// trees' own right-click menu: order, hidden items, pinned Windows verbs (ctxmenu.rs).
+    pub menu: crate::ctxmenu::MenuPrefs,
+    /// Folders of the pinned tabs (they open first, as pinned).
+    pub pinned_tabs: Vec<PathBuf>,
     /// This run was started on one folder ("Open in trees", a shortcut):
     /// closing it keeps the tabs saved from a normal run instead of
     /// replacing them with that one folder. Not saved.
@@ -222,6 +226,8 @@ impl Default for Settings {
             share_on: false,
             share_key: String::new(),
             share_name: String::new(),
+            menu: Default::default(),
+            pinned_tabs: Vec::new(),
             keep_saved_tabs: false,
         }
     }
@@ -631,6 +637,32 @@ mod tests {
         assert!(load_from(&f).1.is_none());
         assert!(load_from(&d.join("nope.json")).1.is_none());
         assert_eq!(backups(&d).len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn menu_choices_load_from_old_files_and_round_trip() {
+        // A 0.4.0 file has no `menu` or `pinned_tabs`.
+        let s: Settings = serde_json::from_str(r#"{"dark": true, "tabs": ["/a"]}"#).unwrap();
+        assert_eq!(s.menu, crate::ctxmenu::MenuPrefs::default());
+        assert!(s.pinned_tabs.is_empty());
+        let mut s = Settings::default();
+        s.menu.move_key(0, 2);
+        s.menu.pin_verb("7-Zip.Extract", "Extract &here");
+        s.menu.native_first = true;
+        s.pinned_tabs = vec!["/a".into()];
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.menu, s.menu);
+        assert_eq!(back.pinned_tabs, s.pinned_tabs);
+        // A newer build's menu field this one can't read keeps everything else.
+        let d = tmp_dir("menu");
+        let f = d.join("settings.json");
+        std::fs::write(&f, r#"{"dark": false, "menu": {"order": ["copy"], "native_first": "sometimes"}, "pinned": ["/p"]}"#).unwrap();
+        let (s, _) = load_from(&f);
+        assert!(!s.dark);
+        assert_eq!(s.pinned, vec![PathBuf::from("/p")]);
+        assert_eq!(s.menu.order, vec!["copy".to_string()]);
+        assert!(!s.menu.native_first);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
