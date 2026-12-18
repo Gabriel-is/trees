@@ -439,6 +439,27 @@ pub fn curve(parent: Rect, child: Rect, vertical: bool) -> [Pos2; 4] {
     }
 }
 
+/// Bend radius of a Curved pipe in the Down layout.
+pub const CURVE_R: f32 = 18.0;
+
+/// Curved style, Down layout: one pipe per child that keeps to the rails
+/// the other styles use (down the parent's trunk, along the bus to the
+/// child's column, down that column's trunk, into the child) with wide
+/// bends. A free curve from parent to child cut across the cards between
+/// them once the root's children spread over several columns.
+pub fn curve_down(parent: Rect, child: Rect) -> Vec<Pos2> {
+    let tx0 = parent.left() + TRUNK_IN;
+    let x = child.left() - INDENT + TRUNK_IN;
+    let cy = child.center().y;
+    let raw = if (x - tx0).abs() < 0.5 {
+        vec![pos2(tx0, parent.bottom()), pos2(tx0, cy), pos2(child.left(), cy)]
+    } else {
+        let bus = parent.bottom() + GAP_V;
+        vec![pos2(tx0, parent.bottom()), pos2(tx0, bus), pos2(x, bus), pos2(x, cy), pos2(child.left(), cy)]
+    };
+    rounded(&raw, CURVE_R)
+}
+
 /// The scale at which `bounds` fits in `view` (never above 1).
 pub fn fit_scale(bounds: Rect, view: Vec2) -> f32 {
     if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
@@ -727,6 +748,36 @@ mod tests {
         // The cap holds.
         let f = flow(&t, &ALL, &FlowOpts { cap: 3, ..opts(false, 8) });
         assert!(f.cards.len() <= 4 && f.capped);
+    }
+
+    #[test]
+    fn curved_down_lines_never_cross_other_cards() {
+        // Hunt A B4: Curved in Down cut across "+K more" and neighbouring cards.
+        let mut kids: Vec<Node> = (0..6).map(|i| dir(&format!("d{i}"), (0..4).map(|k| file(&format!("f{i}-{k}"), 100 + k)).collect())).collect();
+        kids.extend((0..300).map(|i| file(&format!("small{i}"), 3)));
+        let t = dir("root", kids);
+        for width in [300.0, 900.0, 2000.0] {
+            let f = flow(&t, &ALL, &FlowOpts { width, ..opts(true, 4) });
+            assert!(f.cards.iter().any(|c| c.more.is_some()), "a +K more card is part of the test");
+            for (ci, c) in f.cards.iter().enumerate() {
+                let Some(pi) = c.parent else { continue };
+                let pts = curve_down(f.cards[pi].rect, c.rect);
+                assert_eq!(*pts.last().unwrap(), c.rect.left_center());
+                for (oi, o) in f.cards.iter().enumerate() {
+                    if oi == ci || oi == pi {
+                        continue;
+                    }
+                    let inner = o.rect.shrink(1.0);
+                    // Sample each segment finely.
+                    for s in pts.windows(2) {
+                        for k in 0..=10 {
+                            let q = s[0] + (s[1] - s[0]) * (k as f32 / 10.0);
+                            assert!(!inner.contains(q), "width {width}: line to {:?} crosses {:?} at {q:?}", c.names, o.names);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

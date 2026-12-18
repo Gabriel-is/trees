@@ -43,7 +43,14 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// Folders open in tabs when trees closed.
     pub tabs: Vec<PathBuf>,
+    /// Old fixed widths (date, type, size); read once into `details_columns`.
     pub details_cols: [f32; 3],
+    /// Details view columns in order, with widths (header right-click adds
+    /// and removes, drag moves, edges resize). Empty = not set yet: made
+    /// from `details_cols` and `details_extra` on load.
+    pub details_columns: Vec<crate::columns::ColSpec>,
+    /// The hover peek over folders (summary and first items). Off by default.
+    pub folder_peek: bool,
     /// Folder faces: which faces each kind of folder shows, and path rules.
     pub face_decks: crate::faces::Decks,
     /// Extra details columns about folders (header right-click toggles them).
@@ -79,6 +86,25 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Make `details_columns` ready to draw: built from the old settings the
+    /// first time, cleaned up after that.
+    pub fn fix_columns(&mut self) {
+        if self.details_columns.is_empty() {
+            self.details_columns = crate::columns::migrate(self.details_cols, &self.details_extra);
+        } else {
+            crate::columns::normalize(&mut self.details_columns);
+        }
+    }
+
+    /// Keep `details_extra` (what older builds read) in step with the columns.
+    pub fn sync_extra_from_columns(&mut self) {
+        let folder_size = self.details_extra.contains(&ExtraCol::FolderSize);
+        self.details_extra = self.details_columns.iter().filter_map(|s| s.col.extra()).collect();
+        if folder_size {
+            self.details_extra.insert(0, ExtraCol::FolderSize);
+        }
+    }
+
     /// The tabs to remember when trees closes with `open` showing.
     pub fn tabs_on_exit(&self, open: Vec<PathBuf>) -> Vec<PathBuf> {
         if self.keep_saved_tabs {
@@ -182,6 +208,8 @@ impl Default for Settings {
             recent: Vec::new(),
             tabs: Vec::new(),
             details_cols: [170.0, 150.0, 90.0],
+            details_columns: Vec::new(),
+            folder_peek: false,
             face_decks: Default::default(),
             details_extra: vec![ExtraCol::FolderSize],
             extra_sort: None,
@@ -366,7 +394,8 @@ pub fn load_from(path: &Path) -> (Settings, Option<String>) {
 
 impl Settings {
     pub fn load() -> Settings {
-        let (s, problem) = load_from(&config_dir().join("settings.json"));
+        let (mut s, problem) = load_from(&config_dir().join("settings.json"));
+        s.fix_columns();
         if let Some(p) = problem {
             eprintln!("trees: {p}");
             *LOAD_PROBLEM.lock().unwrap() = Some(p);
@@ -480,6 +509,28 @@ mod tests {
         assert_eq!(backups(&d).len(), 2, "older copies are never overwritten");
         assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), text);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn old_settings_get_columns_and_no_peek() {
+        // From a build before movable columns and the peek toggle.
+        let old = r#"{"details_cols": [200.0, 120.0, 80.0], "details_extra": ["FolderSize", "Items"]}"#;
+        let mut s: Settings = serde_json::from_str(old).unwrap();
+        assert!(!s.folder_peek, "the hover peek is off unless turned on (BUGS-wed #3)");
+        s.fix_columns();
+        let cols: Vec<crate::columns::Col> = s.details_columns.iter().map(|c| c.col).collect();
+        use crate::columns::Col;
+        assert_eq!(cols, [Col::Name, Col::Modified, Col::Type, Col::Size, Col::Items]);
+        assert_eq!(s.details_columns[1].width, 200.0);
+        // Hiding Items keeps the folder-sizes tick for older builds.
+        crate::columns::toggle(&mut s.details_columns, Col::Items);
+        s.sync_extra_from_columns();
+        assert_eq!(s.details_extra, vec![ExtraCol::FolderSize]);
+        // A saved order survives a round trip.
+        crate::settings::move_item(&mut s.details_columns, 3, 0);
+        let mut back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        back.fix_columns();
+        assert_eq!(back.details_columns, s.details_columns);
     }
 
     #[test]

@@ -297,6 +297,8 @@ pub enum SortKey {
     Modified,
     Type,
     Size,
+    /// Date created (a details column).
+    Created,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,6 +411,7 @@ pub fn entry_cmp(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
         SortKey::Modified => a.modified.cmp(&b.modified),
         SortKey::Type => type_cmp(a, b),
         SortKey::Size => a.size.cmp(&b.size),
+        SortKey::Created => a.created.cmp(&b.created),
     }
     .then_with(|| natural_cmp(&a.name, &b.name));
     if sort.descending {

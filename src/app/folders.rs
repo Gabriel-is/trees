@@ -229,27 +229,72 @@ impl App {
 
     // ------------------------------------------------------------ details columns
 
-    /// The extra columns that are on, in order (FolderSize has no column).
+    /// The extra (folder) columns that show, in their order.
     pub fn extra_cols(&self) -> Vec<ExtraCol> {
-        ExtraCol::ALL.iter().copied().filter(|c| *c != ExtraCol::FolderSize && self.settings.details_extra.contains(c)).collect()
+        self.settings.details_columns.iter().filter_map(|s| s.col.extra()).collect()
     }
 
-    /// Header right-click: tick columns on and off.
+    /// Header right-click (and View → Details columns): every column,
+    /// ticked when it shows, plus folder sizes and a reset.
     pub fn extra_cols_menu(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Folder columns").strong());
-        for c in ExtraCol::ALL {
-            let mut on = self.settings.details_extra.contains(&c);
-            if ui.checkbox(&mut on, c.label()).changed() {
-                if on {
-                    self.settings.details_extra.push(c);
-                } else {
-                    self.settings.details_extra.retain(|x| *x != c);
-                    if self.settings.extra_sort.is_some_and(|(k, _)| k == c) {
-                        self.settings.extra_sort = None;
-                    }
+        use crate::columns::{self, Col};
+        if self.settings.details_columns.is_empty() {
+            self.settings.fix_columns();
+        }
+        ui.set_min_width(240.0);
+        ui.label(RichText::new("Columns").strong());
+        for c in Col::ALL {
+            let mut on = columns::shows(&self.settings.details_columns, c);
+            let label = if c.extra().is_some() { format!("{} (folders)", c.label()) } else { c.label().to_string() };
+            let r = ui.add_enabled(c != Col::Name, egui::Checkbox::new(&mut on, label));
+            if r.changed() {
+                columns::toggle(&mut self.settings.details_columns, c);
+                if !on && c.extra().is_some() && self.settings.extra_sort.is_some_and(|(k, _)| Some(k) == c.extra()) {
+                    self.settings.extra_sort = None;
                 }
+                self.settings.sync_extra_from_columns();
                 self.save_soon();
             }
+        }
+        ui.separator();
+        let mut fs = self.settings.details_extra.contains(&ExtraCol::FolderSize);
+        if ui.checkbox(&mut fs, "Folder sizes in the Size column").changed() {
+            if fs {
+                self.settings.details_extra.insert(0, ExtraCol::FolderSize);
+            } else {
+                self.settings.details_extra.retain(|x| *x != ExtraCol::FolderSize);
+                if self.settings.extra_sort.is_some_and(|(k, _)| k == ExtraCol::FolderSize) {
+                    self.settings.extra_sort = None;
+                }
+            }
+            self.save_soon();
+        }
+        if ui.button("Reset columns").clicked() {
+            self.settings.details_columns = columns::defaults();
+            self.settings.sync_extra_from_columns();
+            self.save_soon();
+            ui.close_menu();
+        }
+        ui.label(RichText::new("Drag a header to move it. Drag its edge to resize; double-click the edge to fit.").color(self.theme.text_faint).small());
+    }
+
+    /// An extra column's text for a row (None: Type mix, which is drawn).
+    pub fn extra_text(&mut self, e: &Entry, c: ExtraCol) -> Option<String> {
+        if !e.is_dir {
+            return (c == ExtraCol::Newest).then(|| entries::human_time(e.modified));
+        }
+        let Some(s) = self.folders.get(&e.path, e.modified) else { return Some("…".into()) };
+        let plus = if s.partial && !s.from_scan { "+" } else { "" };
+        match c {
+            ExtraCol::Items => Some(format!("{}", folderinfo::group(s.items()))),
+            ExtraCol::Subfolders => Some(format!("{}", folderinfo::group(s.direct_dirs))),
+            ExtraCol::Newest if s.newest > 0 => {
+                let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.newest as u64);
+                Some(format!("{}{plus}", entries::human_time(Some(t))))
+            }
+            ExtraCol::Newest => Some(String::new()),
+            ExtraCol::TypeMix => None,
+            ExtraCol::FolderSize => Some(s.size_label()),
         }
     }
 
@@ -319,9 +364,48 @@ impl App {
 
     // ------------------------------------------------------------ insights panel
 
+    /// The right pane for search results with nothing selected.
+    fn search_insights(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme;
+        let t = self.tab_ref();
+        let Some(s) = t.search.as_ref() else { return };
+        let done = s.done.load(std::sync::atomic::Ordering::Relaxed);
+        let title = match s.library {
+            Some(k) => crate::app::library_title(k).to_string(),
+            None => format!("Results for \"{}\"", s.query),
+        };
+        let (files, folders, bytes) = search_totals(t.visible.iter().filter_map(|&i| t.entries.get(i)));
+        ui.add_space(20.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(truncate(&title, 40)).size(16.0).strong().color(th.text));
+            ui.add_space(4.0);
+            let mut parts = vec![format!("{} file{}", folderinfo::group(files), if files == 1 { "" } else { "s" })];
+            if folders > 0 {
+                parts.push(format!("{} folder{}", folderinfo::group(folders), if folders == 1 { "" } else { "s" }));
+            }
+            parts.push(human_size(bytes));
+            ui.label(RichText::new(parts.join("  ·  ")).color(th.text_weak));
+            ui.add_space(6.0);
+            if !done {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Still searching…").color(th.text_weak));
+                });
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("Select an item to preview it").color(th.text_faint));
+        });
+    }
+
     /// The live picture of the folder you're in (right pane, nothing selected).
     pub fn insights(&mut self, ui: &mut egui::Ui) {
         let th = self.theme;
+        // Search results aren't a folder to look inside (hunt A B12: this
+        // used to say "Looking inside…" forever): sum up the results instead.
+        if self.tab_ref().search.is_some() {
+            self.search_insights(ui);
+            return;
+        }
         let Some(dir) = self.tab_ref().loc.folder().map(Path::to_path_buf) else {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| ui.label(RichText::new("Select an item to preview it").color(th.text_faint)));
@@ -676,6 +760,11 @@ impl App {
     }
 }
 
+/// Search results summed up: (files, folders, bytes of the files).
+pub fn search_totals<'a>(rows: impl Iterator<Item = &'a Entry>) -> (u64, u64, u64) {
+    rows.fold((0, 0, 0), |(f, d, b), e| if e.is_dir { (f, d + 1, b) } else { (f + 1, d, b + e.size) })
+}
+
 /// Small helper so `folder_face` callers can skip the face for links.
 pub fn shows_face(e: &Entry) -> bool {
     // An Easter egg theme takes faces away: the joke is the plain folder.
@@ -752,6 +841,16 @@ pub fn extra_sort_pass(folders: &mut crate::folderinfo::FolderInfo, t: &mut crat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_results_sum_up() {
+        let rows = crate::perfbench::fake_entries(200);
+        let (files, folders, bytes) = search_totals(rows.iter());
+        assert_eq!(files + folders, 200);
+        assert_eq!(folders, rows.iter().filter(|e| e.is_dir).count() as u64);
+        assert_eq!(bytes, rows.iter().filter(|e| !e.is_dir).map(|e| e.size).sum::<u64>());
+        assert_eq!(search_totals([].iter()), (0, 0, 0));
+    }
 
     #[test]
     fn extra_sort_orders_rows_and_keeps_focus() {

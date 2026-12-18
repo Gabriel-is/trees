@@ -96,7 +96,7 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("faceflip", "Shift+wheel over a folder flips through its faces (dots under it show which); Shift+click on the face steps to the next one without selecting"),
         ("facekinds", "A git repo shows its branch, a photo or video folder opens on thumbnails, a code folder on what it is: the first face fits the folder"),
         ("decks", "View → Folder faces…: change a kind's deck (add, remove, reorder), add a rule for this folder (from here down / up / just here), and it sticks after a restart"),
-        ("peek", "Rest the mouse on a folder (thumbnails or details): after a moment its size, type strip and first few items pop up"),
+        ("peek", "Folders show a plain tooltip; turn on View → Folder peek on hover, then rest the mouse on a folder (thumbnails or details): after a moment its size, type strip and first few items pop up"),
         ("cols", "Details view: right-click the header to turn on Items, Subfolders, Newest inside and Type mix; folder sizes fill the Size column; clicking those headers sorts by them"),
         ("insights", "With nothing selected, the right pane shows the folder you're in: size, a type ring (by size / by count), activity, biggest items (click to go there), recent changes"),
         ("insightslive", "Add or delete a file in the open folder from another app: \"Just now\" in the insights updates by itself"),

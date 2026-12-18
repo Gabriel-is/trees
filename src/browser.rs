@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke};
 
 use crate::app::{truncate, Action, App, InfoCard};
-use crate::entries::{self, human_size, Entry, Kind, SortKey};
+use crate::columns::{self, Col};
+use crate::entries::{self, human_size, Entry, Kind};
 use crate::icons::{self, Icon};
 use crate::preview::{self, clock, MediaInfo, Player};
 use crate::settings::{ExtraCol, ViewMode};
@@ -442,8 +443,8 @@ impl App {
             p.galley(pos2(nr.center().x, nr.top()), g, th.text);
         }
         if resp.hovered() && !resp.dragged() && !hovered_video {
-            if e.is_dir {
-                // Folders peek instead of a tooltip.
+            if e.is_dir && self.settings.folder_peek {
+                // Folders peek instead of a tooltip (View → Folder peek on hover).
                 if let Some(at) = ctx.pointer_latest_pos() {
                     self.want_peek(e, at);
                 }
@@ -547,87 +548,121 @@ impl App {
         let th = self.theme;
         self.grid_cols = 1;
         self.apply_extra_sort();
-        let width = ui.available_width() - 6.0;
-        let [w_date, w_type, w_size] = self.settings.details_cols;
-        // Extra folder columns, as many as fit beside a Name at least 200 wide.
-        let mut extra: Vec<ExtraCol> = Vec::new();
-        let mut w_extra = 0.0;
-        for c in self.extra_cols() {
-            if width - w_date - w_type - w_size - 16.0 - w_extra - c.width() >= 200.0 {
-                w_extra += c.width();
-                extra.push(c);
-            }
+        if self.settings.details_columns.is_empty() {
+            self.settings.fix_columns();
         }
-        let w_name = (width - w_date - w_type - w_size - w_extra - 16.0).max(160.0);
+        // Name takes the spare width; too many columns scroll sideways
+        // instead of dropping out (columns.rs).
+        let avail = ui.available_width() - 6.0;
+        let (placed, total) = columns::layout(&self.settings.details_columns, avail);
+        let width = total.max(avail);
         let folder_sizes = self.settings.details_extra.contains(&ExtraCol::FolderSize);
         let extra_sort = self.settings.extra_sort;
-        let cols = [(SortKey::Name, "Name", w_name), (SortKey::Modified, "Date modified", w_date), (SortKey::Type, "Type", w_type), (SortKey::Size, "Size", w_size)];
         let arrow = |d: bool| if d { "↓" } else { "↑" };
-        // Header.
-        let (hr, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
-        let mut x = hr.left();
-        for (i, (key, label, w)) in cols.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(x, hr.top()), vec2(*w, HEADER_H));
-            let resp = ui.interact(r, egui::Id::new(("hdr", i)), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(5), th.hover);
+        let hoff = if total > avail { self.cols.hoff.clamp(0.0, total - avail) } else { 0.0 };
+
+        // Header: follows the list's sideways scroll.
+        let (hr, _) = ui.allocate_exact_size(vec2(avail, HEADER_H), Sense::hover());
+        let hp = ui.painter_at(hr);
+        let x0 = hr.left() - hoff;
+        let cell_rect = |pc: &columns::Placed| Rect::from_min_size(pos2(x0 + pc.x, hr.top()), vec2(pc.w, HEADER_H));
+        let mut moved: Option<(usize, f32)> = None;
+        for (i, pc) in placed.iter().enumerate() {
+            let r = cell_rect(pc);
+            let vis = r.intersect(hr);
+            if vis.width() < 1.0 {
+                continue;
+            }
+            let resp = ui.interact(vis, egui::Id::new(("hdr", pc.col)), Sense::click_and_drag());
+            let dragging_me = self.cols.dragging == Some(i);
+            if resp.hovered() || dragging_me {
+                hp.rect_filled(r, CornerRadius::same(5), th.hover);
             }
             // With folder sizes on, Size sorts by them (folders included).
-            let size_extra = *key == SortKey::Size && folder_sizes;
-            let on = if size_extra { extra_sort.is_some_and(|(c, _)| c == ExtraCol::FolderSize) } else { extra_sort.is_none() && self.settings.sort.key == *key };
-            let desc = if size_extra { extra_sort.is_some_and(|(_, d)| d) } else { self.settings.sort.descending };
-            let text = if on { format!("{label} {}", arrow(desc)) } else { label.to_string() };
-            let align = if *key == SortKey::Size { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-            let tx = if *key == SortKey::Size { r.right() - 10.0 } else { r.left() + 8.0 };
-            ui.painter().text(pos2(tx, r.center().y), align, text, FontId::proportional(12.0), if on { th.text } else { th.text_weak });
+            let size_extra = pc.col == Col::Size && folder_sizes;
+            let (on, desc) = if size_extra {
+                (extra_sort.is_some_and(|(c, _)| c == ExtraCol::FolderSize), extra_sort.is_some_and(|(_, d)| d))
+            } else if let Some(k) = pc.col.sort_key() {
+                (extra_sort.is_none() && self.settings.sort.key == k, self.settings.sort.descending)
+            } else {
+                (extra_sort.is_some_and(|(k, _)| Some(k) == pc.col.extra()), extra_sort.is_some_and(|(_, d)| d))
+            };
+            let label = if on { format!("{} {}", pc.col.label(), arrow(desc)) } else { pc.col.label().to_string() };
+            let align = if pc.col.right_aligned() { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+            fit_text(&hp.with_clip_rect(vis), r, &label, align, 12.0, if on { th.text } else { th.text_weak });
             if resp.clicked() {
                 if size_extra {
                     self.set_extra_sort(ExtraCol::FolderSize);
-                } else {
-                    self.set_sort(*key);
+                } else if let Some(k) = pc.col.sort_key() {
+                    self.set_sort(k);
+                } else if let Some(x) = pc.col.extra() {
+                    self.set_extra_sort(x);
                 }
             }
+            if resp.drag_started() {
+                self.cols.dragging = Some(i);
+            }
+            if resp.drag_stopped() && dragging_me {
+                if let Some(p) = ctx.pointer_latest_pos() {
+                    moved = Some((i, p.x - x0));
+                }
+                self.cols.dragging = None;
+            }
+            let resp = if pc.col.extra().is_some() && !resp.dragged() { resp.on_hover_text("Worked out inside each folder. Click to sort; right-click for columns.") } else { resp };
             resp.context_menu(|ui| self.extra_cols_menu(ui));
-            // Resize handles between columns (not after Name, which flexes).
-            if i > 0 {
-                let hr2 = Rect::from_center_size(pos2(r.left(), r.center().y), vec2(8.0, HEADER_H));
-                let h = ui.interact(hr2, egui::Id::new(("hdr-resize", i)), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-                if h.dragged() {
-                    let d = h.drag_delta().x;
-                    let c = &mut self.settings.details_cols[i - 1];
-                    *c = (*c - d).clamp(60.0, 400.0);
+        }
+        // Edges: drag to resize, double-click to fit (after the cells, so
+        // they're on top of both neighbours).
+        let mut fit_col: Option<usize> = None;
+        for (i, pc) in placed.iter().enumerate() {
+            let r = cell_rect(pc);
+            let er = Rect::from_center_size(pos2(r.right(), hr.center().y), vec2(8.0, HEADER_H)).intersect(hr);
+            if er.width() < 1.0 {
+                continue;
+            }
+            let h = ui.interact(er, egui::Id::new(("hdr-edge", pc.col)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if h.double_clicked() {
+                fit_col = Some(i);
+            } else if h.dragged() {
+                let d = h.drag_delta().x;
+                if d != 0.0 {
+                    columns::resize(&mut self.settings.details_columns, i, pc.w + d);
                     self.save_soon();
                 }
             }
-            x += w;
         }
-        for c in &extra {
-            let r = Rect::from_min_size(pos2(x, hr.top()), vec2(c.width(), HEADER_H));
-            let resp = ui.interact(r, egui::Id::new(("hdr-x", *c as u8)), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(5), th.hover);
+        // A header being dragged: show where it lands.
+        if let Some(i) = self.cols.dragging {
+            if let Some(p) = ctx.pointer_latest_pos() {
+                let t = columns::drop_index(&placed, p.x - x0);
+                if t != i {
+                    let x = if t > i { x0 + placed[t].right() } else { x0 + placed[t].x };
+                    hp.vline(x.clamp(hr.left() + 1.0, hr.right() - 1.0), hr.y_range(), Stroke::new(2.0_f32, th.accent));
+                }
             }
-            let on = extra_sort.is_some_and(|(k, _)| k == *c);
-            let text = if on { format!("{} {}", c.label(), arrow(extra_sort.is_some_and(|(_, d)| d))) } else { c.label().to_string() };
-            let right = matches!(c, ExtraCol::Items | ExtraCol::Subfolders);
-            let (tx, align) = if right { (r.right() - 10.0, Align2::RIGHT_CENTER) } else { (r.left() + 8.0, Align2::LEFT_CENTER) };
-            ui.painter().text(pos2(tx, r.center().y), align, text, FontId::proportional(12.0), if on { th.text } else { th.text_weak });
-            if resp.clicked() {
-                self.set_extra_sort(*c);
+            if !ctx.input(|i| i.pointer.any_down()) {
+                self.cols.dragging = None;
             }
-            resp.on_hover_text("Click to sort. Right-click to choose folder columns.").context_menu(|ui| self.extra_cols_menu(ui));
-            x += c.width();
         }
-        // The empty rest of the header also takes the right-click.
-        if x < hr.right() {
-            let rest = Rect::from_min_max(pos2(x, hr.top()), hr.max);
-            ui.interact(rest, egui::Id::new("hdr-rest"), Sense::click()).context_menu(|ui| self.extra_cols_menu(ui));
+        if let Some((i, x)) = moved {
+            let t = columns::drop_index(&placed, x);
+            if t != i {
+                crate::settings::move_item(&mut self.settings.details_columns, i, t);
+                self.save_soon();
+            }
+        }
+        if let Some(i) = fit_col {
+            let col = placed[i].col;
+            let widest = self.widest_cell(ui, col, folder_sizes);
+            let header = ui.fonts(|f| f.layout_no_wrap(format!("{} ↓", col.label()), FontId::proportional(12.0), th.text).size().x);
+            columns::resize(&mut self.settings.details_columns, i, columns::fit_width(col, widest, header));
+            self.save_soon();
         }
         ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0_f32, th.line));
 
         let n = self.tab_ref().visible.len();
         let total_h = n as f32 * ROW_H + 8.0;
-        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("details", self.active));
+        let mut sa = egui::ScrollArea::both().auto_shrink([false, false]).id_salt(("details", self.active));
         if let Some(vi) = self.tab().scroll_to.take() {
             let y = vi as f32 * ROW_H;
             let (off, vh) = self.scroll;
@@ -640,9 +675,10 @@ impl App {
         let mut popup: Option<(PathBuf, Pos2)> = None;
         let out = sa.show_viewport(ui, |ui, viewport| {
             ui.set_height(total_h);
+            ui.set_width(width);
             let origin = ui.max_rect().min;
             let content = Rect::from_min_size(origin, vec2(width, total_h.max(viewport.height())));
-            let row = |vi: usize| Rect::from_min_size(pos2(0.0, vi as f32 * ROW_H), vec2(w_name + w_date, ROW_H));
+            let row = |vi: usize| Rect::from_min_size(pos2(0.0, vi as f32 * ROW_H), vec2(width, ROW_H));
             let bg = self.background(ui, ctx, content, &|band: Rect| (0..n).filter(|vi| row(*vi).intersects(band)).collect());
             let first = (viewport.min.y / ROW_H).floor().max(0.0) as usize;
             let last = (((viewport.max.y / ROW_H).ceil()) as usize + 1).min(n);
@@ -650,6 +686,7 @@ impl App {
                 let t = self.tab_ref();
                 (first..last).filter_map(|vi| t.visible_entry(vi).map(|e| (vi, e.clone()))).collect()
             };
+            let clip = ui.clip_rect();
             for (vi, e) in items {
                 let r = Rect::from_min_size(origin + vec2(0.0, vi as f32 * ROW_H), vec2(width, ROW_H));
                 let resp = ui.interact(r, egui::Id::new(("row", &e.path)), Sense::click_and_drag());
@@ -664,52 +701,61 @@ impl App {
                 } else if vi % 2 == 1 {
                     p.rect_filled(r, CornerRadius::same(6), th.hover.gamma_multiply(0.35));
                 }
-                let ir = Rect::from_min_size(r.min + vec2(8.0, 5.0), vec2(18.0, 18.0));
-                if e.is_dir {
-                    icons::folder(&p, ir, th.folder);
-                } else if let Some(tex) = (cfg!(windows) || matches!(e.kind, Kind::Image | Kind::Video)).then(|| self.thumbs.get(&e.path, e.modified, e.kind, &e.ext)).flatten() {
-                    let s = tex.size_vec2();
-                    let fr = fit(ir, s.x / s.y.max(1.0));
-                    p.image(tex.id(), fr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                } else {
-                    icons::file(&p, ir, e.kind, &e.ext, th.dark);
-                }
                 let cut = self.clip.as_ref().is_some_and(|(paths, cut)| *cut && paths.contains(&e.path));
-                let col = if e.hidden || cut { th.text_faint } else { th.text };
-                let renaming = self.tab_ref().rename.as_ref().is_some_and(|x| x.path == e.path);
-                if renaming {
-                    self.rename_field(ui, ctx, Rect::from_min_size(r.min + vec2(32.0, 2.0), vec2(w_name - 40.0, ROW_H - 4.0)), e.is_dir);
-                } else {
-                    let name = display_name(&e, self.settings.show_extensions);
-                    let chars = ((w_name - 44.0) / 7.0) as usize;
-                    p.text(r.left_center() + vec2(34.0, 0.0), Align2::LEFT_CENTER, truncate(&name, chars.max(8)), FontId::proportional(13.0), col);
-                }
-                let mut x = r.left() + w_name;
-                p.text(pos2(x + 8.0, r.center().y), Align2::LEFT_CENTER, entries::human_time(e.modified), FontId::proportional(12.5), th.text_weak);
-                x += w_date;
-                let tl = entries::type_label(&e);
-                p.text(pos2(x + 8.0, r.center().y), Align2::LEFT_CENTER, truncate(&tl, (w_type / 7.0) as usize), FontId::proportional(12.5), th.text_weak);
-                x += w_type;
-                if !e.is_dir {
-                    p.text(pos2(x + w_size - 10.0, r.center().y), Align2::RIGHT_CENTER, human_size(e.size), FontId::proportional(12.5), th.text_weak);
-                } else if folder_sizes {
-                    let txt = match self.folders.get(&e.path, e.modified) {
-                        Some(s) => s.size_label(),
-                        None => "…".into(),
-                    };
-                    p.text(pos2(x + w_size - 10.0, r.center().y), Align2::RIGHT_CENTER, txt, FontId::proportional(12.5), th.text_faint);
-                }
-                x += w_size;
-                for c in &extra {
-                    let cr = Rect::from_min_size(pos2(x, r.top()), vec2(c.width(), ROW_H));
-                    self.extra_cell(&p, cr, &e, *c);
-                    x += c.width();
+                for pc in &placed {
+                    let cr = Rect::from_min_size(pos2(r.left() + pc.x, r.top()), vec2(pc.w, ROW_H));
+                    if !cr.intersects(clip) {
+                        continue;
+                    }
+                    let cp = p.with_clip_rect(cr);
+                    match pc.col {
+                        Col::Name => {
+                            let ir = Rect::from_min_size(cr.min + vec2(8.0, 5.0), vec2(18.0, 18.0));
+                            if e.is_dir {
+                                icons::folder(&cp, ir, th.folder);
+                            } else if let Some(tex) = (cfg!(windows) || matches!(e.kind, Kind::Image | Kind::Video)).then(|| self.thumbs.get(&e.path, e.modified, e.kind, &e.ext)).flatten() {
+                                let s = tex.size_vec2();
+                                let fr = fit(ir, s.x / s.y.max(1.0));
+                                cp.image(tex.id(), fr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                            } else {
+                                icons::file(&cp, ir, e.kind, &e.ext, th.dark);
+                            }
+                            let col = if e.hidden || cut { th.text_faint } else { th.text };
+                            let renaming = self.tab_ref().rename.as_ref().is_some_and(|x| x.path == e.path);
+                            if renaming {
+                                self.rename_field(ui, ctx, Rect::from_min_size(cr.min + vec2(32.0, 2.0), vec2((pc.w - 40.0).max(80.0), ROW_H - 4.0)), e.is_dir);
+                            } else {
+                                let name = display_name(&e, self.settings.show_extensions);
+                                let tr = Rect::from_min_max(cr.min + vec2(26.0, 0.0), cr.max);
+                                fit_text(&cp, tr, &name, Align2::LEFT_CENTER, 13.0, col);
+                            }
+                        }
+                        Col::Modified => fit_text(&cp, cr, &entries::human_time(e.modified), Align2::LEFT_CENTER, 12.5, th.text_weak),
+                        Col::Created => fit_text(&cp, cr, &entries::human_time(e.created), Align2::LEFT_CENTER, 12.5, th.text_weak),
+                        Col::Type => fit_text(&cp, cr, &entries::type_label(&e), Align2::LEFT_CENTER, 12.5, th.text_weak),
+                        Col::Size => {
+                            if !e.is_dir {
+                                fit_text(&cp, cr, &human_size(e.size), Align2::RIGHT_CENTER, 12.5, th.text_weak);
+                            } else if folder_sizes {
+                                let txt = match self.folders.get(&e.path, e.modified) {
+                                    Some(s) => s.size_label(),
+                                    None => "…".into(),
+                                };
+                                fit_text(&cp, cr, &txt, Align2::RIGHT_CENTER, 12.5, th.text_faint);
+                            }
+                        }
+                        c => {
+                            if let Some(x) = c.extra() {
+                                self.extra_cell(&cp, cr, &e, x);
+                            }
+                        }
+                    }
                 }
                 if e.kind == Kind::Video && resp.hovered() && self.hover.is_some() {
                     self.hover_wanted = Some(e.path.clone());
                     popup = Some((e.path.clone(), r.left_bottom() + vec2(40.0, 4.0)));
                 }
-                if resp.hovered() && !resp.dragged() && e.is_dir {
+                if resp.hovered() && !resp.dragged() && e.is_dir && self.settings.folder_peek {
                     if let Some(at) = ctx.pointer_latest_pos() {
                         self.want_peek(&e, at);
                     }
@@ -720,10 +766,42 @@ impl App {
             self.background_drop(ctx, &bg);
         });
         self.scroll = (out.state.offset.y, out.inner_rect.height());
+        self.cols.hoff = out.state.offset.x;
         if let Some((p, at)) = popup {
             let at = ctx.pointer_latest_pos().map(|m| pos2(m.x + 18.0, at.y)).unwrap_or(at);
             self.hover_popup(ctx, &p, at);
         }
+    }
+
+    /// The widest cell of a column over the listing (up to a few thousand
+    /// rows), for double-click-to-fit on a header edge.
+    fn widest_cell(&mut self, ui: &egui::Ui, col: Col, folder_sizes: bool) -> f32 {
+        if col == Col::TypeMix {
+            return col.default_width() - 20.0;
+        }
+        let rows: Vec<Entry> = {
+            let t = self.tab_ref();
+            t.visible.iter().take(3000).filter_map(|&i| t.entries.get(i).cloned()).collect()
+        };
+        let mut widest = 0.0f32;
+        for e in &rows {
+            let (text, size, pad) = match col {
+                Col::Name => (display_name(e, self.settings.show_extensions), 13.0, 34.0),
+                Col::Modified => (entries::human_time(e.modified), 12.5, 0.0),
+                Col::Created => (entries::human_time(e.created), 12.5, 0.0),
+                Col::Type => (entries::type_label(e), 12.5, 0.0),
+                Col::Size if !e.is_dir => (human_size(e.size), 12.5, 0.0),
+                Col::Size if folder_sizes => (self.folders.get(&e.path, e.modified).map(|s| s.size_label()).unwrap_or_default(), 12.5, 0.0),
+                Col::Size => continue,
+                c => match c.extra().and_then(|x| self.extra_text(e, x)) {
+                    Some(t) => (t, 12.5, 0.0),
+                    None => continue,
+                },
+            };
+            let w = ui.fonts(|f| f.layout_no_wrap(text, FontId::proportional(size), Color32::WHITE).size().x) + pad;
+            widest = widest.max(w);
+        }
+        widest
     }
 
     /// A floating video preview (details view, largest files list).
@@ -1215,6 +1293,18 @@ fn display_name(e: &Entry, show_ext: bool) -> String {
         Some(i) if i > 0 => e.name[..i].to_string(),
         _ => e.name.clone(),
     }
+}
+
+/// One line of text in a details cell, cut with "…" by width when it
+/// doesn't fit (8 points in from the left, or 10 from the right).
+fn fit_text(p: &egui::Painter, cell: Rect, text: &str, align: Align2, size: f32, color: Color32) {
+    let right = align == Align2::RIGHT_CENTER;
+    let room = (cell.width() - if right { 18.0 } else { 16.0 }).max(8.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let g = p.layout_job(job);
+    let x = if right { cell.right() - 10.0 - g.size().x } else { cell.left() + 8.0 };
+    p.galley(pos2(x, cell.center().y - g.size().y / 2.0), g, color);
 }
 
 fn tooltip_text(e: &Entry, duration: Option<f64>) -> String {

@@ -179,10 +179,15 @@ impl App {
                 if ui.checkbox(&mut ins, "Folder insights (Ctrl+I)").on_hover_text("With nothing selected, the right pane shows what's in the folder you're in").changed() {
                     self.toggle_insights();
                 }
+                let mut peek = self.settings.folder_peek;
+                if ui.checkbox(&mut peek, "Folder peek on hover").on_hover_text("Rest the mouse on a folder to see its size, types and first few items").changed() {
+                    self.settings.folder_peek = peek;
+                    self.save_soon();
+                }
                 if item(ui, true, "Folder faces…", "") {
                     self.fui.decks_open = true;
                 }
-                ui.menu_button("Folder columns (details)", |ui| {
+                ui.menu_button("Details columns", |ui| {
                     self.extra_cols_menu(ui);
                 });
                 let mut hidden = self.settings.show_hidden;
@@ -209,7 +214,7 @@ impl App {
                 }
                 ui.menu_button("Sort by", |ui| {
                     use crate::entries::SortKey;
-                    for (k, label) in [(SortKey::Name, "Name"), (SortKey::Modified, "Date modified"), (SortKey::Type, "Type"), (SortKey::Size, "Size")] {
+                    for (k, label) in [(SortKey::Name, "Name"), (SortKey::Modified, "Date modified"), (SortKey::Type, "Type"), (SortKey::Size, "Size"), (SortKey::Created, "Date created")] {
                         let on = self.settings.sort.key == k;
                         let txt = if on { format!("{label}  {}", if self.settings.sort.descending { "↓" } else { "↑" }) } else { label.to_string() };
                         if ui.selectable_label(on, txt).clicked() {

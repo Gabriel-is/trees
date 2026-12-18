@@ -439,8 +439,14 @@ impl App {
                         }
                         let col = line_col(&mut self.tm.mixes, c);
                         let w = tmap::pipe_width(c.value, root_v, max) * scale;
-                        let pts = tmap::curve(a, b, vertical).map(to_pt);
-                        p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(w, col)));
+                        if vertical {
+                            // Down: keep to the rails so no line cuts across a card.
+                            let pts: Vec<Pos2> = tmap::curve_down(a, b).into_iter().map(to_pt).collect();
+                            p.add(egui::Shape::line(pts, Stroke::new(w, col)));
+                        } else {
+                            let pts = tmap::curve(a, b, vertical).map(to_pt);
+                            p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(w, col)));
+                        }
                     }
                 } else {
                     for w in &wires {

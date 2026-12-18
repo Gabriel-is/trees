@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
@@ -48,9 +48,25 @@ pub struct Thumbs {
     textures: HashMap<Key, Option<TextureHandle>>,
     durations: HashMap<PathBuf, f64>,
     pending: HashSet<Key>,
+    /// Thumbnails that failed: how many tries so far, and when to try again.
+    /// A failure is often passing (COM busy, a file still being written),
+    /// so it gets a few more tries before the drawn icon sticks.
+    failed: HashMap<Key, (u32, Instant)>,
     /// Use order, oldest first, for evicting textures.
     order: VecDeque<Key>,
     pub ffmpeg: Option<PathBuf>,
+}
+
+/// How long to wait before try number `tries + 1` after `tries` failures;
+/// None = stop trying (keep the drawn icon for the session).
+pub fn retry_after(tries: u32) -> Option<Duration> {
+    match tries {
+        0 => Some(Duration::ZERO),
+        1 => Some(Duration::from_secs(1)),
+        2 => Some(Duration::from_secs(4)),
+        3 => Some(Duration::from_secs(15)),
+        _ => None,
+    }
 }
 
 impl Thumbs {
@@ -88,7 +104,7 @@ impl Thumbs {
                 })
                 .expect("spawn thumbnail worker");
         }
-        Thumbs { queue, rx, textures: HashMap::new(), durations: HashMap::new(), pending: HashSet::new(), order: VecDeque::new(), ffmpeg }
+        Thumbs { queue, rx, textures: HashMap::new(), durations: HashMap::new(), pending: HashSet::new(), failed: HashMap::new(), order: VecDeque::new(), ffmpeg }
     }
 
     /// Whether thumbnails can be made for this kind of file at all (others
@@ -112,9 +128,29 @@ impl Thumbs {
             if let Some(s) = d.duration {
                 self.durations.insert(d.key.path.clone(), s);
             }
-            let tex = d.image.map(|img| ctx.load_texture(format!("thumb:{}", d.key.path.display()), img, TextureOptions::LINEAR));
+            let Some(img) = d.image else {
+                // Try again later, a few times (hunt A A10: icons differed run to run).
+                let tries = self.failed.get(&d.key).map_or(0, |f| f.0) + 1;
+                match retry_after(tries) {
+                    Some(wait) => {
+                        self.failed.insert(d.key, (tries, Instant::now() + wait));
+                        ctx.request_repaint_after(wait);
+                    }
+                    None => {
+                        self.failed.remove(&d.key);
+                        self.order.push_back(d.key.clone());
+                        self.textures.insert(d.key, None);
+                    }
+                }
+                continue;
+            };
+            self.failed.remove(&d.key);
+            let tex = ctx.load_texture(format!("thumb:{}", d.key.path.display()), img, TextureOptions::LINEAR);
             self.order.push_back(d.key.clone());
-            self.textures.insert(d.key, tex);
+            self.textures.insert(d.key, Some(tex));
+        }
+        if self.failed.len() > 4 * MAX_TEXTURES {
+            self.failed.clear();
         }
         while self.textures.len() > MAX_TEXTURES {
             let Some(k) = self.order.pop_front() else { break };
@@ -127,6 +163,9 @@ impl Thumbs {
         let key = Key { path: path.to_path_buf(), modified };
         if self.textures.contains_key(&key) {
             return self.textures.get(&key).and_then(|t| t.as_ref());
+        }
+        if self.failed.get(&key).is_some_and(|f| Instant::now() < f.1) {
+            return None;
         }
         if !self.pending.contains(&key) && self.can_make(kind, ext) {
             self.pending.insert(key.clone());
@@ -154,6 +193,20 @@ impl Thumbs {
     /// Forget a file's thumbnail (it changed or was renamed).
     pub fn forget(&mut self, path: &Path) {
         self.textures.retain(|k, _| k.path != path);
+        self.failed.retain(|k, _| k.path != path);
+        self.pending.retain(|k| k.path != path);
+        self.order.retain(|k| k.path != path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn failed_thumbnails_are_retried_then_given_up() {
+        let waits: Vec<_> = (0..6).map(super::retry_after).collect();
+        assert!(waits[1..4].iter().all(Option::is_some), "a few retries");
+        assert!(waits[1] < waits[2] && waits[2] < waits[3], "backing off");
+        assert!(waits[4].is_none() && waits[5].is_none(), "then the drawn icon stays");
     }
 }
 

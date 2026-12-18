@@ -198,6 +198,8 @@ pub struct App {
     /// Folder summaries for faces, peeks, columns and insights (folderinfo.rs).
     pub folders: crate::folderinfo::FolderInfo,
     pub fui: folders::FolderUi,
+    /// The details header: sideways scroll, a header being dragged.
+    pub cols: crate::columns::ColUi,
     /// The search box (app/searchbox.rs).
     pub sui: searchbox::SearchUi,
     /// The tree map (app/treemap.rs).
@@ -342,6 +344,7 @@ impl App {
                 crate::folderinfo::FolderInfo::new(Arc::new(move || c.request_repaint()))
             },
             fui: Default::default(),
+            cols: Default::default(),
             sui: Default::default(),
             tm: Default::default(),
             estimates: HashMap::new(),
@@ -376,6 +379,11 @@ impl App {
         // What the last update did (the helper leaves a note).
         if let Some(o) = crate::update::take_outcome() {
             app.toast(if o.ok { format!("Updated to trees {}", o.version) } else { format!("The update to {} didn't install. {}", o.version, o.message) });
+        }
+        // settings.json had values this build couldn't read: say so once
+        // (longer than a normal toast: it names the backup copy).
+        if let Some(p) = crate::settings::LOAD_PROBLEM.lock().ok().and_then(|mut g| g.take()) {
+            app.toasts.push(Toast { text: p, until: 12.0, undo: false });
         }
         app
     }
@@ -1154,13 +1162,26 @@ impl App {
     fn tab_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let th = self.theme;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            let gap = 4.0;
+            ui.spacing_mut().item_spacing.x = gap;
             let mut close = None;
             let mut activate = None;
-            for (i, t) in self.tabs.iter().enumerate() {
+            // Tabs shrink to fit; past that the strip scrolls, with arrows and
+            // a list of every tab, and + always stays in view (hunt A A7).
+            let n = self.tabs.len();
+            let plus = 26.0 + gap;
+            let (mut w, mut fit) = crate::textfit::tab_fit(n, ui.available_width() - plus, gap);
+            if fit < n {
+                (w, fit) = crate::textfit::tab_fit(n, ui.available_width() - plus - 3.0 * (24.0 + gap), gap);
+            }
+            let mem = egui::Id::new("tab-strip-first");
+            let (first, seen_active) = ui.data(|d| d.get_temp::<(usize, usize)>(mem)).unwrap_or((0, usize::MAX));
+            // Bring the active tab into view when it changes; otherwise the arrows scroll freely.
+            let mut first = if seen_active != self.active { crate::textfit::tab_window(n, fit, self.active, first) } else { first.min(n.saturating_sub(fit)) };
+            let font = egui::FontId::proportional(12.5);
+            for (i, t) in self.tabs.iter().enumerate().skip(first).take(fit) {
                 let active = i == self.active;
                 let title = t.title();
-                let w = 190.0f32;
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
                 let bg = if active { th.bg } else if resp.hovered() { th.hover } else { Color32::TRANSPARENT };
                 ui.painter().rect_filled(rect, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, bg);
@@ -1170,8 +1191,9 @@ impl App {
                 } else {
                     icons::folder(ui.painter(), ir, th.folder);
                 }
-                let txt = truncate(&title, 22);
-                ui.painter().text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, txt, egui::FontId::proportional(12.5), if active { th.text } else { th.text_weak });
+                let room = w - 30.0 - if self.tabs.len() > 1 { 26.0 } else { 8.0 };
+                let txt = ui.fonts(|f| crate::textfit::elide_keep_letter(&title, room, |s| f.layout_no_wrap(s.to_string(), font.clone(), th.text).size().x));
+                ui.painter().text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, txt, font.clone(), if active { th.text } else { th.text_weak });
                 if self.tabs.len() > 1 && (resp.hovered() || active) {
                     let xr = egui::Rect::from_center_size(rect.right_center() - vec2(14.0, 0.0), vec2(18.0, 18.0));
                     let xresp = ui.interact(xr, resp.id.with("x"), Sense::click());
@@ -1190,6 +1212,30 @@ impl App {
                     close = Some(i);
                 }
             }
+            if fit < n {
+                if icons::button(ui, Icon::Back, 24.0, false, first > 0, "Earlier tabs").clicked() {
+                    first = first.saturating_sub(1);
+                }
+                if icons::button(ui, Icon::Forward, 24.0, false, first + fit < n, "Later tabs").clicked() {
+                    first = (first + 1).min(n - fit);
+                }
+                let r = icons::button(ui, Icon::List, 24.0, false, true, &format!("All {n} tabs"));
+                let id = ui.make_persistent_id("all-tabs");
+                if r.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(id));
+                }
+                egui::popup_below_widget(ui, id, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                    ui.set_min_width(240.0);
+                    egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 120.0).show(ui, |ui| {
+                        for (i, t) in self.tabs.iter().enumerate() {
+                            if ui.selectable_label(i == self.active, truncate(&t.title(), 48)).clicked() {
+                                activate = Some(i);
+                            }
+                        }
+                    });
+                });
+            }
+            ui.data_mut(|d| d.insert_temp(mem, (first, self.active)));
             if icons::button(ui, Icon::Plus, 26.0, false, true, "New tab (Ctrl+T)").clicked() {
                 let loc = self.tab_ref().loc.clone();
                 let mut t = Tab::new(loc);
@@ -1227,13 +1273,28 @@ impl App {
                 self.dirs.invalidate();
             }
             ui.add_space(8.0);
-            let right_w = 620.0;
-            let addr_w = (ui.available_width() - right_w).max(200.0);
+            // A narrow window folds the less used buttons into a "more" menu
+            // so nothing is cut off (hunt A A8).
+            let narrow = ui.available_width() < 1000.0;
+            let (right_w, search_w) = if narrow { (300.0, 170.0) } else { (620.0, 240.0) };
+            let addr_w = (ui.available_width() - right_w).max(120.0);
             self.address_bar(ui, ctx, addr_w);
             ui.add_space(8.0);
-            self.search_box(ui, ctx, 240.0);
+            self.search_box(ui, ctx, search_w);
             ui.add_space(6.0);
             let v = self.settings.view;
+            if narrow {
+                if icons::button(ui, Icon::Grid, 30.0, v == ViewMode::Grid, true, "Thumbnails").clicked() {
+                    self.settings.view = ViewMode::Grid;
+                    self.save_soon();
+                }
+                if icons::button(ui, Icon::List, 30.0, v == ViewMode::Details, true, "Details").clicked() {
+                    self.settings.view = ViewMode::Details;
+                    self.save_soon();
+                }
+                self.toolbar_more(ui);
+                return;
+            }
             if icons::button(ui, Icon::Grid, 30.0, v == ViewMode::Grid, true, "Thumbnails").clicked() {
                 self.settings.view = ViewMode::Grid;
                 self.save_soon();
@@ -1274,6 +1335,41 @@ impl App {
         });
     }
 
+    /// The toolbar's "more" menu in a narrow window: the buttons that don't fit.
+    fn toolbar_more(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(RichText::new("…").size(16.0), |ui| {
+            let mut hidden = self.settings.show_hidden;
+            if ui.checkbox(&mut hidden, "Show hidden items").changed() {
+                self.settings.show_hidden = hidden;
+                for t in &mut self.tabs {
+                    t.refilter(hidden);
+                }
+                self.save_soon();
+            }
+            let mut pane = self.settings.preview_pane;
+            if ui.checkbox(&mut pane, "Preview pane").changed() {
+                self.settings.preview_pane = pane;
+                self.save_soon();
+            }
+            if ui.button("What's using space here").clicked() {
+                if self.tab_ref().view == TabView::Space {
+                    self.tab().view = TabView::Files;
+                } else if let Some(d) = self.current_dir().or_else(|| self.drives.first().map(|d| d.mount.clone())) {
+                    self.actions.push(Action::Analyze(d));
+                }
+                ui.close_menu();
+            }
+            if ui.button("Feedback (F1)").clicked() {
+                self.feedback.load();
+                self.feedback.open = !self.feedback.open;
+                ui.close_menu();
+            }
+            ui.label(RichText::new("Themes: View → Theme").color(self.theme.text_faint).small());
+        })
+        .response
+        .on_hover_text("More");
+    }
+
     /// Folder insights on or off (they live in the right pane, so turning
     /// them on shows the pane too).
     pub fn toggle_insights(&mut self) {
@@ -1292,7 +1388,7 @@ impl App {
         } else {
             s.key = k;
             // Dates and sizes read best biggest/newest first.
-            s.descending = matches!(k, crate::entries::SortKey::Modified | crate::entries::SortKey::Size);
+            s.descending = matches!(k, crate::entries::SortKey::Modified | crate::entries::SortKey::Size | crate::entries::SortKey::Created);
         }
         let (s, h) = (self.settings.sort, self.settings.show_hidden);
         for t in &mut self.tabs {
@@ -1511,7 +1607,7 @@ impl App {
                 let on = cur.folder() == Some(&d.mount);
                 let used = 1.0 - d.free as f32 / d.total.max(1) as f32;
                 let r = side_item(ui, &th, Icon::Drive, &d.label, on, Some(used));
-                let r = r.on_hover_text(format!("{} free of {}", human_size(d.free), human_size(d.total)));
+                let r = r.on_hover_text(format!("{}\n{} free of {}", d.label, human_size(d.free), human_size(d.total)));
                 self.side_item_actions(&r, &d.mount);
             }
             ui.add_space(8.0);
@@ -1939,7 +2035,11 @@ fn side_item(ui: &mut egui::Ui, th: &Theme, icon: Icon, label: &str, on: bool, b
     }
     let ir = egui::Rect::from_min_size(rect.min + vec2(8.0, 6.0), vec2(16.0, 16.0));
     icons::paint(ui.painter(), ir, icon, if on { th.accent } else { th.text_weak });
-    ui.painter().text(egui::pos2(rect.left() + 32.0, rect.top() + 14.0), egui::Align2::LEFT_CENTER, truncate(label, 24), egui::FontId::proportional(13.0), th.text);
+    // Use the whole width before cutting, and keep a drive's "(X:)" (BUGS-wed #2).
+    let font = egui::FontId::proportional(13.0);
+    let room = rect.width() - 32.0 - 6.0;
+    let shown = ui.fonts(|f| crate::textfit::elide_keep_letter(label, room, |s| f.layout_no_wrap(s.to_string(), font.clone(), th.text).size().x));
+    ui.painter().text(egui::pos2(rect.left() + 32.0, rect.top() + 14.0), egui::Align2::LEFT_CENTER, shown, font, th.text);
     if let Some(f) = bar {
         let br = egui::Rect::from_min_size(egui::pos2(rect.left() + 32.0, rect.top() + 26.0), vec2(rect.width() - 44.0, 5.0));
         ui.painter().rect_filled(br, CornerRadius::same(3), th.line);
@@ -2013,14 +2113,20 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(12, 4)).stroke(Stroke::new(1.0_f32, th.line))).show(ctx, |ui| {
             self.status_bar(ui);
         });
+        // In a small window the side panels give way to the file list (hunt
+        // A A8); a width squeezed that way isn't saved, so it comes back.
+        let screen_w = ctx.screen_rect().width();
+        let side_max = (screen_w * 0.24).clamp(150.0, 360.0);
+        let pane_max = (screen_w * 0.32).clamp(240.0, 640.0);
         let side = egui::SidePanel::left("sidebar")
             .resizable(true)
             .default_width(self.settings.sidebar_width)
-            .width_range(150.0..=360.0)
+            .width_range(150.0..=side_max)
             .frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin::symmetric(8, 4)))
             .show(ctx, |ui| self.sidebar(ui));
         let sw = side.response.rect.width();
-        if (sw - self.settings.sidebar_width).abs() > 1.0 {
+        let squeezed = |w: f32, max: f32, full: f32, saved: f32| max < full && w >= max - 1.0 && saved > w;
+        if (sw - self.settings.sidebar_width).abs() > 1.0 && !squeezed(sw, side_max, 360.0, self.settings.sidebar_width) {
             self.settings.sidebar_width = sw;
             self.save_soon();
         }
@@ -2029,11 +2135,11 @@ impl eframe::App for App {
             let pane = egui::SidePanel::right("pane")
                 .resizable(true)
                 .default_width(self.settings.pane_width)
-                .width_range(240.0..=640.0)
+                .width_range(240.0..=pane_max)
                 .frame(egui::Frame::new().fill(th.panel).inner_margin(egui::Margin::same(14)))
                 .show(ctx, |ui| self.preview_pane(ui, ctx));
             let pw = pane.response.rect.width();
-            if (pw - self.settings.pane_width).abs() > 1.0 {
+            if (pw - self.settings.pane_width).abs() > 1.0 && !squeezed(pw, pane_max, 640.0, self.settings.pane_width) {
                 self.settings.pane_width = pw;
                 self.save_soon();
             }
