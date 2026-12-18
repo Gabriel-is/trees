@@ -19,6 +19,8 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 pub const KNOWN_VERSION: i64 = 1;
 const CHUNK: u64 = 64 * 1024;
+/// How stale `path_cache.seen` may get before a cache hit refreshes it (seconds).
+const SEEN_EVERY: i64 = 24 * 3600;
 
 /// `TOBE_SHARED_DIR`, else `%LOCALAPPDATA%\toBe\shared` (macOS: Application Support).
 pub fn shared_dir() -> PathBuf {
@@ -238,6 +240,13 @@ impl Labels {
         self.read_only
     }
 
+    /// How long a statement waits for scrub's write lock before failing with BUSY.
+    pub fn set_busy_timeout(&self, ms: u64) -> Result<()> {
+        self.conn.busy_timeout(std::time::Duration::from_millis(ms))?;
+        Ok(())
+    }
+
+
     /// Files and folders on disk now carrying tag `id` (folders are tagged by path).
     pub fn files_with_tag(&self, id: i64) -> Vec<PathBuf> {
         let mut v = self.existing_files(&self.hashes_with_tag(id).unwrap_or_default());
@@ -289,13 +298,17 @@ impl Labels {
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
         let key = norm_path(path);
-        let cached: Option<String> = self
+        let cached: Option<(String, i64)> = self
             .conn
-            .query_row("SELECT h FROM path_cache WHERE path=?1 AND size=?2 AND mtime=?3", params![key, size, mtime], |r| r.get(0))
+            .query_row("SELECT h, seen FROM path_cache WHERE path=?1 AND size=?2 AND mtime=?3", params![key, size, mtime], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        if let Some(h) = cached {
-            if !self.read_only {
-                let _ = self.conn.execute("UPDATE path_cache SET seen=?2 WHERE path=?1", params![key, unix_s()]);
+        if let Some((h, seen)) = cached {
+            // `seen` only feeds scrub's cache pruning, so a day's precision is
+            // plenty: a cache hit stays a pure read (no write lock to wait for
+            // while scrub is writing) unless the row is more than a day old.
+            let now = unix_s();
+            if !self.read_only && now - seen > SEEN_EVERY {
+                let _ = self.conn.execute("UPDATE path_cache SET seen=?2 WHERE path=?1", params![key, now]);
             }
             return Ok(h);
         }

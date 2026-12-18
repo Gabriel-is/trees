@@ -30,6 +30,10 @@ mod treemap;
 pub use tags::LabelQuery;
 
 pub enum Action {
+    /// From trees' own right-click menu: an action over the menu's items,
+    /// built only when clicked (a menu over 50k results doesn't clone them
+    /// all every frame it's open). Resolved in `fallback_menu`.
+    MenuPaths(fn(Vec<PathBuf>) -> Action),
     Open(PathBuf),
     OpenNewTab(PathBuf),
     Navigate(Location),
@@ -153,9 +157,15 @@ pub struct App {
     pub scrub: Option<PathBuf>,
     pub now: f64,
     pub grid_cols: usize,
-    pub fallback: Option<(Vec<PathBuf>, egui::Pos2)>,
+    pub fallback: Option<(Arc<Vec<PathBuf>>, egui::Pos2)>,
     /// Tags, favourites and people shared with scrub (app/tags.rs).
     pub labels: tags::LabelsUi,
+    /// Folder-exists answers for the sidebar, checked off the UI thread (dircache.rs).
+    pub dirs: crate::dircache::DirCache,
+    /// A drive list being read on a worker (volume info can stall on a sleeping disk).
+    drives_rx: Option<Receiver<Vec<shell::Drive>>>,
+    /// When the crash.log state line was last refreshed.
+    crash_state_at: f64,
     pub scroll: (f32, f32),
     pub feedback: crate::feedback::FeedbackUi,
     pub help: menubar::HelpWindows,
@@ -289,6 +299,12 @@ impl App {
             grid_cols: 1,
             fallback: None,
             labels: Default::default(),
+            dirs: {
+                let c = cc.egui_ctx.clone();
+                crate::dircache::DirCache::new(move || c.request_repaint())
+            },
+            drives_rx: None,
+            crash_state_at: -1.0,
             scroll: (0.0, 0.0),
             feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("TREES_OPEN_FEEDBACK").is_some(); f },
             help: Default::default(),
@@ -391,13 +407,71 @@ impl App {
         self.folder_sizes.get(path).copied().flatten()
     }
 
+    /// One line for crash.log: what's on screen (no file names beyond the tab's).
+    fn crash_state(&self) -> String {
+        let t = self.tab_ref();
+        let search = t.search.as_ref().map(|s| {
+            let o = std::sync::atomic::Ordering::Relaxed;
+            format!(", search '{}' ({}, {} looked at{})", s.query, if s.done.load(o) { "done" } else { "running" }, s.scanned.load(o), if s.capped.load(o) { ", capped" } else { "" })
+        });
+        format!(
+            "tab {}/{} '{}', view {:?}, {} items ({} shown, {} selected){}{}{}",
+            self.active + 1,
+            self.tabs.len(),
+            t.title(),
+            t.view,
+            t.entries.len(),
+            t.visible.len(),
+            t.selected.len(),
+            search.unwrap_or_default(),
+            if self.fallback.is_some() { ", trees menu open" } else { "" },
+            if self.labels.picker.is_some() { ", tag picker open" } else { "" },
+        )
+    }
+
+    /// Re-read the drive list on a worker; `poll` takes the answer.
+    fn refresh_drives(&mut self) {
+        if self.drives_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = (*self.repaint).clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(shell::drives());
+            ctx.request_repaint();
+        });
+        self.drives_rx = Some(rx);
+    }
+
+    /// A tag / person / favourites tab, once the labels worker found its files.
+    fn show_label_files(&mut self, title: String, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        if paths.is_empty() {
+            self.toast(format!("{title}: none of its files are on this PC right now."));
+            return;
+        }
+        // Already open in a tab: replace it with the fresh list.
+        if let Some(i) = self.tabs.iter().position(|t| t.search.as_ref().is_some_and(|s| s.query == title)) {
+            self.tabs.remove(i);
+            if self.active >= self.tabs.len() && !self.tabs.is_empty() {
+                self.active = self.tabs.len() - 1;
+            }
+        }
+        self.apply(Action::ShowFiles { title, paths }, ctx);
+    }
+
     fn current_dir(&self) -> Option<PathBuf> {
         self.tab_ref().loc.folder().map(Path::to_path_buf)
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.thumbs.poll(ctx);
-        self.labels.poll(self.now);
+        self.labels.poll(ctx);
+        for ev in std::mem::take(&mut self.labels.events) {
+            match ev {
+                tags::LabelEvent::Files { title, paths } => self.show_label_files(title, paths, ctx),
+                tags::LabelEvent::Error(e) => self.toast(e),
+            }
+        }
         self.poll_update(ctx);
         let (sort, hidden, now) = (self.settings.sort, self.settings.show_hidden, self.now);
         for t in &mut self.tabs {
@@ -458,9 +532,22 @@ impl App {
             }
             self.space.mark_stale();
         }
-        if self.now - self.drives_at > 5.0 {
+        if self.now - self.drives_at > 5.0 && self.drives_rx.is_none() {
             self.drives_at = self.now;
-            self.drives = shell::drives();
+            self.refresh_drives();
+        }
+        if let Some(rx) = &self.drives_rx {
+            match rx.try_recv() {
+                Ok(d) => {
+                    if d.iter().map(|d| &d.mount).ne(self.drives.iter().map(|d| &d.mount)) {
+                        self.dirs.invalidate();
+                    }
+                    self.drives = d;
+                    self.drives_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.drives_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         self.space.poll(ctx);
         self.toasts.retain(|t| t.until > now);
@@ -577,7 +664,13 @@ impl App {
 
     fn apply(&mut self, a: Action, ctx: &egui::Context) {
         match a {
+            Action::MenuPaths(_) => {} // resolved by fallback_menu before it gets here
             Action::Open(p) => {
+                // A pin on a server that's asleep: don't wait out the SMB timeout here.
+                if self.dirs.known(&p) == Some(false) {
+                    self.toast(format!("{} isn't there right now (drive unplugged or server asleep?).", p.display()));
+                    return;
+                }
                 if p.is_dir() {
                     self.tab().view = TabView::Files;
                     self.tab().go(Location::Folder(p.clone()), ctx);
@@ -627,13 +720,13 @@ impl App {
                     MenuOutcome::Analyze => self.apply(Action::Analyze(paths[0].clone()), ctx),
                     MenuOutcome::Compress => self.apply(Action::Compress(paths), ctx),
                     MenuOutcome::Done(_) | MenuOutcome::Cancelled => {}
-                    MenuOutcome::Unsupported => self.fallback = Some((paths, ctx.pointer_latest_pos().unwrap_or_default())),
+                    MenuOutcome::Unsupported => self.fallback = Some((Arc::new(paths), ctx.pointer_latest_pos().unwrap_or_default())),
                 }
             }
             Action::BackgroundMenu { extended } => {
                 let Some(dir) = self.current_dir() else { return };
                 if shell::background_menu(self.hwnd, &dir, extended) == MenuOutcome::Unsupported {
-                    self.fallback = Some((Vec::new(), ctx.pointer_latest_pos().unwrap_or_default()));
+                    self.fallback = Some((Arc::new(Vec::new()), ctx.pointer_latest_pos().unwrap_or_default()));
                 }
             }
             Action::Info(p) => {
@@ -814,19 +907,10 @@ impl App {
                     LabelQuery::Person(_, n) => format!("Person: {n}"),
                     LabelQuery::Favorites => "Favourites".to_string(),
                 };
-                // Already open in a tab: go there and refresh it.
-                let paths = self.labels.files_for(&q);
-                if paths.is_empty() {
-                    self.toast(format!("{title}: none of its files are on this PC right now."));
-                    return;
+                // Looked up on the labels worker; the tab opens in show_label_files.
+                if let Err(e) = self.labels.show_files(q, title) {
+                    self.toast(e);
                 }
-                if let Some(i) = self.tabs.iter().position(|t| t.search.as_ref().is_some_and(|s| s.query == title)) {
-                    self.tabs.remove(i);
-                    if self.active >= self.tabs.len() && !self.tabs.is_empty() {
-                        self.active = self.tabs.len() - 1;
-                    }
-                }
-                self.apply(Action::ShowFiles { title, paths }, ctx);
             }
             Action::TagPicker { paths, pos } => {
                 let pos = pos.or_else(|| ctx.pointer_latest_pos()).unwrap_or(egui::pos2(300.0, 200.0));
@@ -1112,7 +1196,8 @@ impl App {
             }
             if icons::button(ui, Icon::Refresh, 30.0, false, true, "Refresh (F5)").clicked() {
                 self.tab().reload(ctx);
-                self.drives = shell::drives();
+                self.refresh_drives();
+                self.dirs.invalidate();
             }
             ui.add_space(8.0);
             let right_w = 620.0;
@@ -1319,7 +1404,7 @@ impl App {
                 (Icon::Videos, "Videos", dirs::video_dir()),
             ];
             for (icon, label, p) in places {
-                let Some(p) = p.filter(|p| p.is_dir()) else { continue };
+                let Some(p) = p.filter(|p| self.dirs.is_dir(p)) else { continue };
                 let on = cur.folder() == Some(&p);
                 let r = side_item(ui, &th, icon, label, on, None);
                 self.side_item_actions(&r, &p);
@@ -1341,7 +1426,7 @@ impl App {
                 let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
                 let on = cur.folder() == Some(&p);
                 let r = side_item(ui, &th, Icon::Star, &label, on, None);
-                let r = if p.is_dir() { r } else { r.on_hover_text("This folder isn't there right now (drive unplugged?)") };
+                let r = if self.dirs.is_dir(&p) { r } else { r.on_hover_text("This folder isn't there right now (drive unplugged?)") };
                 if r.drag_started() {
                     r.dnd_set_drag_payload(SideDrag(i));
                 }
@@ -1551,7 +1636,7 @@ impl App {
             self.tabs.clear();
         }
         let mut first = None;
-        for p in g.paths.iter().filter(|p| p.is_dir()) {
+        for p in g.paths.iter().filter(|p| self.dirs.is_dir(p)) {
             if let Some(i) = self.tabs.iter().position(|t| t.loc.folder() == Some(p.as_path())) {
                 first.get_or_insert(i);
                 continue;
@@ -1603,14 +1688,12 @@ impl App {
         ui.horizontal(|ui| {
             let t = &self.tabs[self.active];
             let n = t.visible.len();
-            let sel = t.selected_entries();
+            let sel = t.selection_stats();
             let mut parts = vec![format!("{n} item{}", if n == 1 { "" } else { "s" })];
-            if !sel.is_empty() {
-                let bytes: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-                let files = sel.iter().filter(|e| !e.is_dir).count();
-                let mut s = format!("{} selected", sel.len());
-                if files > 0 {
-                    s.push_str(&format!("  ·  {}", human_size(bytes)));
+            if sel.count > 0 {
+                let mut s = format!("{} selected", sel.count);
+                if sel.files > 0 {
+                    s.push_str(&format!("  ·  {}", human_size(sel.bytes)));
                 }
                 parts.push(s);
             }
@@ -1861,7 +1944,13 @@ pub fn modal(ctx: &egui::Context, th: &Theme, id: &str, add: impl FnOnce(&mut eg
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // The watchdog notes a frame that runs past 5 s (crashlog.rs).
+        let _frame = crate::crashlog::Frame::begin();
         self.now = ctx.input(|i| i.time);
+        if self.now - self.crash_state_at > 0.5 {
+            self.crash_state_at = self.now;
+            crate::crashlog::set_state(self.crash_state());
+        }
         if self.hwnd == 0 {
             self.hwnd = App::hwnd_from(frame);
         }

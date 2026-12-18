@@ -12,6 +12,8 @@ mod app;
 mod browser;
 mod claude;
 mod compress;
+mod crashlog;
+mod dircache;
 mod eggs;
 mod entries;
 mod faces;
@@ -56,6 +58,8 @@ fn main() -> eframe::Result<()> {
         mcp::serve();
         return Ok(());
     }
+    // crash.log in the config folder: panics and UI stalls (BUGS-wed #8).
+    crashlog::install(&settings::config_dir());
     // `trees <folder>` opens that folder; a file opens its folder with it selected.
     // Real case, absolute, and without the `\\?\` prefix canonicalize adds on
     // Windows (it used to show in the address bar).

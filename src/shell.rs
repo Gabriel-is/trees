@@ -175,12 +175,45 @@ pub struct ShareItems {
     pub devices: Vec<String>,
 }
 
-/// The shell's right-click menu for these items (all in one folder) at the
-/// mouse. `extended` adds the Shift+right-click extras.
+/// More items than this get trees' own menu: the shell builds an ID list and
+/// a data object per item and runs every extension's handler over all of them
+/// on the UI thread (Ctrl+A on 100k search results froze the app, BUGS-wed #8).
+pub const NATIVE_MENU_MAX: usize = 500;
+
+/// All of `paths` sit directly in the same folder (letter case ignored on Windows).
+pub fn same_folder(paths: &[PathBuf]) -> bool {
+    let key = |p: &PathBuf| {
+        let s = p.parent().map(|d| d.to_string_lossy().trim_end_matches(['\\', '/']).to_string()).unwrap_or_default();
+        if cfg!(windows) { s.replace('/', "\\").to_lowercase() } else { s }
+    };
+    let mut it = paths.iter().map(key);
+    match it.next() {
+        Some(first) => it.all(|k| k == first),
+        None => true,
+    }
+}
+
+/// Whether the shell's own menu can show these items correctly and cheaply.
+/// The shell menu is built from one parent folder: items from several folders
+/// (a search) would be resolved inside the first one's folder, so its verbs
+/// (Copy, Send to, 7-Zip, shredders...) would act on the wrong files.
+pub fn native_menu_ok(paths: &[PathBuf]) -> bool {
+    !paths.is_empty() && paths.len() <= NATIVE_MENU_MAX && same_folder(paths)
+}
+
+/// The shell's right-click menu for these items at the mouse, or
+/// `Unsupported` (use trees' own menu) when they span folders or are too many.
+/// `extended` adds the Shift+right-click extras.
 pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool, share: &ShareItems) -> MenuOutcome {
+    if !native_menu_ok(paths) {
+        return MenuOutcome::Unsupported;
+    }
     #[cfg(windows)]
     {
-        win::context_menu(hwnd, paths, None, extended, share)
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Building);
+        let out = win::context_menu(hwnd, paths, None, extended, share);
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
+        out
     }
     #[cfg(not(windows))]
     {
@@ -193,7 +226,10 @@ pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool, share: &Shar
 pub fn background_menu(hwnd: isize, dir: &Path, extended: bool) -> MenuOutcome {
     #[cfg(windows)]
     {
-        win::context_menu(hwnd, &[], Some(dir), extended, &ShareItems::default())
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Building);
+        let out = win::context_menu(hwnd, &[], Some(dir), extended, &ShareItems::default());
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
+        out
     }
     #[cfg(not(windows))]
     {
@@ -519,7 +555,9 @@ mod win {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(hwnd);
+            crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Open);
             let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0 as u32;
+            crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Invoking);
             if subclassed {
                 let _ = RemoveWindowSubclass(hwnd, Some(subclass), 0x51F7);
             }

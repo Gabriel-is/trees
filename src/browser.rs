@@ -147,7 +147,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
                 for (icon, label, p) in folders {
-                    let Some(p) = p.filter(|p| p.is_dir()) else { continue };
+                    let Some(p) = p.filter(|p| self.dirs.is_dir(p)) else { continue };
                     let (rect, resp) = ui.allocate_exact_size(vec2(180.0, 52.0), Sense::click());
                     ui.painter().rect_filled(rect, CornerRadius::same(10), if resp.hovered() { th.hover } else { th.card });
                     icons::paint(ui.painter(), Rect::from_min_size(rect.min + vec2(14.0, 14.0), vec2(24.0, 24.0)), icon, th.accent);
@@ -769,19 +769,20 @@ impl App {
                 self.image_preview = Some((p, tex));
             }
         }
-        let sel: Vec<Entry> = self.tab_ref().selected_entries().into_iter().cloned().collect();
-        if sel.len() != 1 || sel[0].kind != Kind::Video {
+        // Counts come cached from the tab; only a single selection is cloned.
+        let stats = self.tab_ref().selection_stats();
+        let one: Option<Entry> = self.tab_ref().single_selected().cloned();
+        if one.as_ref().is_none_or(|e| e.kind != Kind::Video) {
             if let Some(p) = &mut self.pane_player {
                 p.stop();
             }
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match sel.len() {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match stats.count {
             0 if self.settings.insights => self.insights(ui),
             0 => self.pane_folder(ui),
-            1 => self.pane_entry(ui, ctx, &sel[0]),
+            1 if one.is_some() => self.pane_entry(ui, ctx, one.as_ref().unwrap()),
             n => {
-                let files: Vec<&Entry> = sel.iter().filter(|e| !e.is_dir).collect();
-                let bytes: u64 = files.iter().map(|e| e.size).sum();
+                let (nfiles, bytes) = (stats.files, stats.bytes);
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(90.0, 80.0), Sense::hover());
@@ -789,10 +790,10 @@ impl App {
                     icons::file(ui.painter(), Rect::from_center_size(r.center(), vec2(48.0, 60.0)), Kind::Document, "", th.dark);
                     ui.add_space(8.0);
                     ui.label(RichText::new(format!("{n} items selected")).size(16.0).strong());
-                    let dirs = n - files.len();
+                    let dirs = n - nfiles;
                     let mut s = String::new();
-                    if !files.is_empty() {
-                        s = format!("{} file{} · {}", files.len(), if files.len() == 1 { "" } else { "s" }, human_size(bytes));
+                    if nfiles > 0 {
+                        s = format!("{} file{} · {}", nfiles, if nfiles == 1 { "" } else { "s" }, human_size(bytes));
                     }
                     if dirs > 0 {
                         if !s.is_empty() {
@@ -1111,8 +1112,10 @@ impl App {
                 let mut item = |ui: &mut egui::Ui, label: &str, shortcut: &str, a: Option<Action>| {
                     let enabled = a.is_some();
                     if ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut).frame(false)).clicked() {
-                        if let Some(a) = a {
-                            self.actions.push(a);
+                        match a {
+                            Some(Action::MenuPaths(f)) => self.actions.push(f(paths.to_vec())),
+                            Some(a) => self.actions.push(a),
+                            None => {}
                         }
                         close = true;
                     }
@@ -1129,15 +1132,15 @@ impl App {
                 } else {
                     let first = paths[0].clone();
                     item(ui, "Open", "Enter", Some(Action::Open(first.clone())));
-                    item(ui, "Ask Claude about this", "", Some(Action::AskClaude(paths.clone())));
-                    item(ui, "Tags…", "", Some(Action::TagPicker { paths: paths.clone(), pos: None }));
+                    item(ui, "Ask Claude about this", "", Some(Action::MenuPaths(Action::AskClaude)));
+                    item(ui, "Tags…", "", Some(Action::MenuPaths(|paths| Action::TagPicker { paths, pos: None })));
                     if first.is_dir() && paths.len() == 1 {
                         ui.separator();
                         item(ui, "Tree map", "", Some(Action::TreeMap(first.clone())));
                         item(ui, "Open whole subtree", "", Some(Action::Subtree(first.clone())));
                         item(ui, "Analyze (what's using space)", "", Some(Action::Analyze(first.clone())));
                     }
-                    item(ui, "Compression estimate", "", Some(Action::Compress(paths.clone())));
+                    item(ui, "Compression estimate", "", Some(Action::MenuPaths(Action::Compress)));
                     if paths.len() == 1 && !first.is_dir() {
                         ui.separator();
                         item(ui, "Copy share link", "", Some(Action::ShareLink(first.clone())));
@@ -1165,11 +1168,11 @@ impl App {
                     ui.separator();
                     item(ui, "Cut", "Ctrl+X", Some(Action::Cut));
                     item(ui, "Copy", "Ctrl+C", Some(Action::Copy));
-                    item(ui, "Copy path", "Ctrl+Shift+C", Some(Action::CopyPath(paths.clone())));
+                    item(ui, "Copy path", "Ctrl+Shift+C", Some(Action::MenuPaths(Action::CopyPath)));
                     ui.separator();
                     item(ui, "Rename", "F2", Some(Action::Rename(first.clone())));
-                    item(ui, "Move to trash", "Del", Some(Action::Recycle(paths.clone())));
-                    item(ui, "Delete permanently", "Shift+Del", Some(Action::DeleteForever(paths.clone())));
+                    item(ui, "Move to trash", "Del", Some(Action::MenuPaths(Action::Recycle)));
+                    item(ui, "Delete permanently", "Shift+Del", Some(Action::MenuPaths(Action::DeleteForever)));
                     ui.separator();
                     item(ui, "Info", "Shift+right-click", Some(Action::Info(first)));
                 }

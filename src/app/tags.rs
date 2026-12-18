@@ -2,18 +2,24 @@
 //! screen: the sidebar's Tags and People sections, the tag picker (right-click
 //! → Tags…), and the chips under a file in the preview pane.
 //!
-//! scrub writes to the same `labels.db`, so the sidebar re-reads it whenever
-//! `labels.db.changed` moves (checked every 2 s, a single stat).
+//! scrub writes to the same `labels.db`. Every db query and every file hash runs
+//! on one worker thread ([`worker`]): scrub can hold the write lock for seconds
+//! and a hash read can wake a sleeping drive, so the UI thread only sends jobs and
+//! drains replies. The worker re-reads the lists whenever `labels.db.changed`
+//! moves (checked every 2 s, a single stat).
 
 use super::*;
 use crate::labels::{self, Labels, Tag};
-use std::time::SystemTime;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, SystemTime};
 
 /// What the selected file carries, cached until the selection or the store changes.
+#[derive(Clone)]
 pub struct SelLabels {
     path: PathBuf,
     modified: Option<SystemTime>,
-    stamp: Option<SystemTime>,
+    /// The store generation this was read at (see `LabelsUi::gen`).
+    gen: u64,
     pub tags: Vec<Tag>,
     pub people: Vec<String>,
     pub favorite: bool,
@@ -33,86 +39,316 @@ pub struct Picker {
 
 #[derive(Default)]
 pub struct LabelsUi {
-    pub db: Option<Labels>,
+    /// A worker is running (the store may still fail to open; see `error`).
+    started: bool,
+    jobs: Option<Sender<Job>>,
+    replies: Option<Receiver<Reply>>,
+    /// The store opened (`Some(read_only)`), not yet / failed (`None`).
+    open: Option<bool>,
     pub error: Option<String>,
     pub tags: Vec<(Tag, usize)>,
     pub people: Vec<(i64, String, usize)>,
-    stamp: Option<SystemTime>,
-    next_check: f64,
-    opened: bool,
+    pub favs: usize,
+    /// Bumped by every list reload, so cached chips know they're stale.
+    gen: u64,
     pub sel: Option<SelLabels>,
+    /// The selection lookup in flight: (path, modified, gen).
+    sel_asked: Option<(PathBuf, Option<SystemTime>, u64)>,
     pub picker: Option<Picker>,
+    /// A picker is being built on the worker (hashing the chosen files).
+    picker_pending: bool,
+    /// Done work the App acts on (open a tab of files, show a toast).
+    pub events: Vec<LabelEvent>,
+    /// Read-only connection for typed label searches (see `files_for`).
+    ui_db: Option<Labels>,
 }
 
+#[derive(Clone, Debug)]
 pub enum LabelQuery {
     Tag(i64, String),
     Person(i64, String),
     Favorites,
 }
 
+pub enum LabelEvent {
+    Files { title: String, paths: Vec<PathBuf> },
+    Error(String),
+}
+
+enum Job {
+    Sel { path: PathBuf, modified: Option<SystemTime>, is_dir: bool, gen: u64 },
+    Picker { paths: Vec<PathBuf>, pos: egui::Pos2 },
+    Files { q: LabelQuery, title: String },
+    /// Tag/untag picker items (hash known) or loose paths (hashed here).
+    Tag { items: Vec<(PathBuf, Option<String>)>, tag: i64, on: bool },
+    TagPaths { paths: Vec<PathBuf>, tag: i64, on: bool },
+    Fav { hashes: Vec<String>, on: bool },
+    NewTag { name: String, items: Vec<(PathBuf, Option<String>)> },
+}
+
+enum Reply {
+    Opened(Result<bool, String>),
+    Lists { tags: Vec<(Tag, usize)>, people: Vec<(i64, String, usize)>, favs: usize },
+    Sel(SelLabels),
+    Picker(Result<Picker, String>),
+    Files { title: String, paths: Vec<PathBuf> },
+    NewTag(i64),
+    Error(String),
+}
+
 fn changed_stamp() -> Option<SystemTime> {
     std::fs::metadata(labels::changed_path()).and_then(|m| m.modified()).ok()
 }
 
-impl LabelsUi {
-    /// Open the store on first use and re-read the lists when scrub (or we) changed it.
-    pub fn poll(&mut self, now: f64) {
-        if !self.opened {
-            self.opened = true;
-            match Labels::open() {
-                Ok(db) => self.db = Some(db),
-                Err(e) => self.error = Some(format!("{e:#}")),
+/// What a file (by content) or folder (by path) carries.
+fn lookup(db: &Labels, path: &Path, is_dir: bool) -> (Vec<Tag>, Vec<String>, bool) {
+    if is_dir {
+        return (db.path_tags_of(path).unwrap_or_default(), Vec::new(), false);
+    }
+    match db.hash_for(path) {
+        Ok(h) => (db.tags_of(&h).unwrap_or_default(), db.people_in(&h).unwrap_or_default(), db.is_favorite(&h).unwrap_or(false)),
+        Err(_) => (Vec::new(), Vec::new(), false),
+    }
+}
+
+fn build_picker(db: &Labels, paths: &[PathBuf], pos: egui::Pos2) -> Result<Picker, String> {
+    if db.read_only() {
+        return Err("A newer scrub changed the labels store's format; update trees to edit tags.".into());
+    }
+    let mut items = Vec::new();
+    let mut have: HashMap<i64, usize> = HashMap::new();
+    let mut favs = 0;
+    for p in paths {
+        let (h, tags) = if p.is_dir() {
+            (None, db.path_tags_of(p).unwrap_or_default())
+        } else {
+            let h = db.hash_for(p).map_err(|e| format!("Couldn't read {}: {e:#}", p.display()))?;
+            if db.is_favorite(&h).unwrap_or(false) {
+                favs += 1;
             }
-            self.reload();
-            self.next_check = now + 2.0;
+            let t = db.tags_of(&h).unwrap_or_default();
+            (Some(h), t)
+        };
+        for t in tags {
+            *have.entry(t.id).or_default() += 1;
+        }
+        items.push((p.clone(), h));
+    }
+    Ok(Picker { pos, items, have, favs, new_name: String::new(), focus_new: true })
+}
+
+fn tag_items(db: &Labels, items: &[(PathBuf, Option<String>)], tag: i64, on: bool) -> Result<(), String> {
+    for (p, h) in items {
+        let r = match h {
+            Some(h) => db.set_tag(h, tag, on),
+            None => db.set_path_tag(p, tag, on),
+        };
+        r.map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(())
+}
+
+/// Keep only the newest selection lookup: older ones are for files the user
+/// already moved past, and each can cost a hash read.
+fn coalesce(jobs: Vec<Job>) -> Vec<Job> {
+    let last_sel = jobs.iter().rposition(|j| matches!(j, Job::Sel { .. }));
+    jobs.into_iter().enumerate().filter(|(i, j)| !matches!(j, Job::Sel { .. }) || Some(*i) == last_sel).map(|(_, j)| j).collect()
+}
+
+/// The labels worker: owns the db connection, answers jobs, re-reads the lists
+/// when the store changes. Exits when the UI side is dropped.
+fn worker(open: impl FnOnce() -> anyhow::Result<Labels>, stamp: impl Fn() -> Option<SystemTime>, jobs: Receiver<Job>, out: Sender<Reply>, wake: impl Fn()) {
+    let send = |r: Reply| {
+        let ok = out.send(r).is_ok();
+        wake();
+        ok
+    };
+    let db = match open() {
+        Ok(db) => {
+            send(Reply::Opened(Ok(db.read_only())));
+            db
+        }
+        Err(e) => {
+            send(Reply::Opened(Err(format!("{e:#}"))));
+            // Keep answering so the UI's jobs don't pile up; nothing to look up.
+            while jobs.recv().is_ok() {}
             return;
         }
-        if now < self.next_check {
-            return;
-        }
-        self.next_check = now + 2.0;
-        if changed_stamp() != self.stamp {
-            self.reload();
-        }
+    };
+    let lists = |db: &Labels| Reply::Lists { tags: db.tag_counts().unwrap_or_default(), people: db.people_counts().unwrap_or_default(), favs: db.favorite_count().unwrap_or(0) };
+    let mut last = stamp();
+    if !send(lists(&db)) {
+        return;
     }
-
-    fn reload(&mut self) {
-        self.stamp = changed_stamp();
-        let Some(db) = &self.db else { return };
-        self.tags = db.tag_counts().unwrap_or_default();
-        self.people = db.people_counts().unwrap_or_default();
-        // Selected-file chips refresh on next look.
-        if let Some(s) = &mut self.sel {
-            s.stamp = None;
-        }
-    }
-
-    /// Tags and people for `e`, read once per selection (and again when the store changes).
-    pub fn for_entry(&mut self, e: &Entry) -> Option<&SelLabels> {
-        let db = self.db.as_ref()?;
-        let fresh = self.sel.as_ref().is_some_and(|s| s.path == e.path && s.modified == e.modified && s.stamp.is_some() && s.stamp == self.stamp);
-        if !fresh {
-            let (tags, people, favorite) = if e.is_dir {
-                (db.path_tags_of(&e.path).unwrap_or_default(), Vec::new(), false)
-            } else {
-                match db.hash_for(&e.path) {
-                    Ok(h) => (db.tags_of(&h).unwrap_or_default(), db.people_in(&h).unwrap_or_default(), db.is_favorite(&h).unwrap_or(false)),
-                    Err(_) => (Vec::new(), Vec::new(), false),
+    loop {
+        let first = match jobs.recv_timeout(Duration::from_secs(2)) {
+            Ok(j) => Some(j),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let mut batch: Vec<Job> = first.into_iter().collect();
+        batch.extend(jobs.try_iter());
+        let mut changed = false;
+        for job in coalesce(batch) {
+            let r = match job {
+                Job::Sel { path, modified, is_dir, gen } => {
+                    let (tags, people, favorite) = lookup(&db, &path, is_dir);
+                    Reply::Sel(SelLabels { path, modified, gen, tags, people, favorite })
+                }
+                Job::Picker { paths, pos } => Reply::Picker(build_picker(&db, &paths, pos)),
+                Job::Files { q, title } => {
+                    let paths = match &q {
+                        LabelQuery::Tag(id, _) => db.files_with_tag(*id),
+                        LabelQuery::Person(id, _) => db.files_with_person(*id),
+                        LabelQuery::Favorites => db.favorite_files(),
+                    };
+                    Reply::Files { title, paths }
+                }
+                Job::Tag { items, tag, on } => {
+                    changed = true;
+                    match tag_items(&db, &items, tag, on) {
+                        Ok(()) => continue,
+                        Err(e) => Reply::Error(e),
+                    }
+                }
+                Job::TagPaths { paths, tag, on } => {
+                    changed = true;
+                    let r = paths.iter().try_for_each(|p| if p.is_dir() { db.set_path_tag(p, tag, on) } else { db.hash_for(p).and_then(|h| db.set_tag(&h, tag, on)) });
+                    match r {
+                        Ok(()) => continue,
+                        Err(e) => Reply::Error(format!("{e:#}")),
+                    }
+                }
+                Job::Fav { hashes, on } => {
+                    changed = true;
+                    match hashes.iter().try_for_each(|h| db.set_favorite(h, on)) {
+                        Ok(()) => continue,
+                        Err(e) => Reply::Error(format!("{e:#}")),
+                    }
+                }
+                Job::NewTag { name, items } => {
+                    changed = true;
+                    match db.ensure_tag(&name).map_err(|e| format!("{e:#}")).and_then(|id| tag_items(&db, &items, id, true).map(|_| id)) {
+                        Ok(id) => Reply::NewTag(id),
+                        Err(e) => Reply::Error(e),
+                    }
                 }
             };
-            // A stamp of None (no changes file yet) still counts as read.
-            let stamp = self.stamp.or(Some(SystemTime::UNIX_EPOCH));
-            if self.stamp.is_none() {
-                self.stamp = stamp;
+            if !send(r) {
+                return;
             }
-            self.sel = Some(SelLabels { path: e.path.clone(), modified: e.modified, stamp, tags, people, favorite });
         }
-        self.sel.as_ref()
+        let now = stamp();
+        if changed || now != last {
+            last = now;
+            if !send(lists(&db)) {
+                return;
+            }
+        }
+    }
+}
+
+impl LabelsUi {
+    /// Start the worker on first use and take in what it finished. No IO here.
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        if !self.started {
+            self.started = true;
+            let (jtx, jrx) = std::sync::mpsc::channel();
+            let (rtx, rrx) = std::sync::mpsc::channel();
+            let c = ctx.clone();
+            let spawned = std::thread::Builder::new().name("labels".into()).spawn(move || worker(Labels::open, changed_stamp, jrx, rtx, move || c.request_repaint()));
+            if let Err(e) = spawned {
+                self.error = Some(format!("Couldn't start the labels worker: {e}"));
+                return;
+            }
+            self.jobs = Some(jtx);
+            self.replies = Some(rrx);
+        }
+        let Some(rx) = &self.replies else { return };
+        let replies: Vec<Reply> = rx.try_iter().collect();
+        for r in replies {
+            self.take(r);
+        }
     }
 
-    /// Files (and tagged folders) for a sidebar entry, as they are on disk now.
-    pub fn files_for(&self, q: &LabelQuery) -> Vec<PathBuf> {
-        let Some(db) = &self.db else { return Vec::new() };
+    fn take(&mut self, r: Reply) {
+        match r {
+            Reply::Opened(Ok(ro)) => self.open = Some(ro),
+            Reply::Opened(Err(e)) => self.error = Some(e),
+            Reply::Lists { tags, people, favs } => {
+                self.tags = tags;
+                self.people = people;
+                self.favs = favs;
+                self.gen += 1;
+            }
+            Reply::Sel(s) => {
+                if self.sel_asked.as_ref().is_some_and(|(p, m, g)| *p == s.path && *m == s.modified && *g == s.gen) {
+                    self.sel_asked = None;
+                }
+                self.sel = Some(s);
+            }
+            Reply::Picker(r) => {
+                self.picker_pending = false;
+                match r {
+                    Ok(p) => self.picker = Some(p),
+                    Err(e) => self.events.push(LabelEvent::Error(e)),
+                }
+            }
+            Reply::Files { title, paths } => self.events.push(LabelEvent::Files { title, paths }),
+            Reply::NewTag(id) => {
+                if let Some(pk) = &mut self.picker {
+                    pk.have.insert(id, pk.items.len());
+                }
+            }
+            Reply::Error(e) => self.events.push(LabelEvent::Error(e)),
+        }
+    }
+
+    fn send(&self, j: Job) -> bool {
+        self.jobs.as_ref().is_some_and(|tx| tx.send(j).is_ok())
+    }
+
+    /// The store is open for writing.
+    pub fn writable(&self) -> bool {
+        self.open == Some(false)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    fn not_open(&self) -> String {
+        self.error.clone().unwrap_or_else(|| "The shared labels store isn't open yet.".into())
+    }
+
+    /// Tags and people for `e`, looked up on the worker once per selection (and
+    /// again when the store changes). Until the answer lands this shows the last
+    /// answer for the same file, else nothing.
+    pub fn for_entry(&mut self, e: &Entry) -> Option<&SelLabels> {
+        self.open?;
+        let same = |s: &SelLabels| s.path == e.path && s.modified == e.modified;
+        let fresh = self.sel.as_ref().is_some_and(|s| same(s) && s.gen == self.gen);
+        let asked = self.sel_asked.as_ref().is_some_and(|(p, m, g)| *p == e.path && *m == e.modified && *g == self.gen);
+        if !fresh && !asked && self.send(Job::Sel { path: e.path.clone(), modified: e.modified, is_dir: e.is_dir, gen: self.gen }) {
+            self.sel_asked = Some((e.path.clone(), e.modified, self.gen));
+        }
+        self.sel.as_ref().filter(|s| same(s))
+    }
+
+    /// Files for a tag/person/favourites, now, for typed `tag:` / `person:` / `fav`
+    /// searches. Uses its own read-only connection: WAL reads never wait for
+    /// scrub's writer, and the short timeout covers a checkpoint.
+    pub fn files_for(&mut self, q: &LabelQuery) -> Vec<PathBuf> {
+        if self.open.is_none() {
+            return Vec::new();
+        }
+        if self.ui_db.is_none() {
+            self.ui_db = Labels::open_read_only(&labels::db_path()).ok().flatten();
+            if let Some(db) = &self.ui_db {
+                let _ = db.set_busy_timeout(250);
+            }
+        }
+        let Some(db) = &self.ui_db else { return Vec::new() };
         match q {
             LabelQuery::Tag(id, _) => db.files_with_tag(*id),
             LabelQuery::Person(id, _) => db.files_with_person(*id),
@@ -120,63 +356,58 @@ impl LabelsUi {
         }
     }
 
-    /// Open the picker for these paths at `pos`. Hashes each file (sampled, ~200 KB read).
+    /// Open a tab of the files for a sidebar entry, as they are on disk now (when the worker answers).
+    pub fn show_files(&mut self, q: LabelQuery, title: String) -> Result<(), String> {
+        if !self.is_open() || !self.send(Job::Files { q, title }) {
+            return Err(self.not_open());
+        }
+        Ok(())
+    }
+
+    /// Open the picker for these paths at `pos` once the worker hashed each file.
     pub fn open_picker(&mut self, paths: &[PathBuf], pos: egui::Pos2) -> Result<(), String> {
-        let Some(db) = &self.db else { return Err(self.error.clone().unwrap_or_else(|| "The shared labels store isn't open.".into())) };
-        if db.read_only() {
+        if !self.is_open() {
+            return Err(self.not_open());
+        }
+        if self.open == Some(true) {
             return Err("A newer scrub changed the labels store's format; update trees to edit tags.".into());
         }
-        let mut items = Vec::new();
-        let mut have: HashMap<i64, usize> = HashMap::new();
-        let mut favs = 0;
-        for p in paths {
-            let (h, tags) = if p.is_dir() {
-                (None, db.path_tags_of(p).unwrap_or_default())
-            } else {
-                let h = db.hash_for(p).map_err(|e| format!("Couldn't read {}: {e:#}", p.display()))?;
-                if db.is_favorite(&h).unwrap_or(false) {
-                    favs += 1;
-                }
-                let t = db.tags_of(&h).unwrap_or_default();
-                (Some(h), t)
-            };
-            for t in tags {
-                *have.entry(t.id).or_default() += 1;
-            }
-            items.push((p.clone(), h));
+        if self.picker_pending {
+            return Ok(());
         }
-        self.picker = Some(Picker { pos, items, have, favs, new_name: String::new(), focus_new: true });
+        if !self.send(Job::Picker { paths: paths.to_vec(), pos }) {
+            return Err(self.not_open());
+        }
+        self.picker_pending = true;
         Ok(())
     }
 
-    fn apply_tag(&mut self, tag_id: i64, on: bool) -> Result<(), String> {
-        let (Some(db), Some(pk)) = (&self.db, &mut self.picker) else { return Ok(()) };
-        for (p, h) in &pk.items {
-            let r = match h {
-                Some(h) => db.set_tag(h, tag_id, on),
-                None => db.set_path_tag(p, tag_id, on),
-            };
-            r.map_err(|e| format!("{e:#}"))?;
-        }
+    fn apply_tag(&mut self, tag_id: i64, on: bool) {
+        let Some(pk) = &mut self.picker else { return };
         pk.have.insert(tag_id, if on { pk.items.len() } else { 0 });
-        Ok(())
+        let items = pk.items.clone();
+        self.send(Job::Tag { items, tag: tag_id, on });
     }
 
-    fn apply_fav(&mut self, on: bool) -> Result<(), String> {
-        let (Some(db), Some(pk)) = (&self.db, &mut self.picker) else { return Ok(()) };
-        let mut n = 0;
-        for h in pk.items.iter().filter_map(|(_, h)| h.as_ref()) {
-            db.set_favorite(h, on).map_err(|e| format!("{e:#}"))?;
-            n += 1;
+    fn apply_fav(&mut self, on: bool) {
+        let Some(pk) = &mut self.picker else { return };
+        let hashes: Vec<String> = pk.items.iter().filter_map(|(_, h)| h.clone()).collect();
+        pk.favs = if on { hashes.len() } else { 0 };
+        self.send(Job::Fav { hashes, on });
+    }
+
+    fn new_tag(&mut self, name: &str) {
+        let Some(pk) = &self.picker else { return };
+        let items = pk.items.clone();
+        self.send(Job::NewTag { name: name.to_string(), items });
+    }
+
+    /// Tag or untag files (by content) and folders (by path), outside the picker.
+    pub fn set_tag_on(&mut self, paths: &[PathBuf], tag_id: i64, on: bool) -> Result<(), String> {
+        if !self.writable() || !self.send(Job::TagPaths { paths: paths.to_vec(), tag: tag_id, on }) {
+            return Err(self.not_open());
         }
-        pk.favs = if on { n } else { 0 };
         Ok(())
-    }
-
-    fn new_tag(&mut self, name: &str) -> Result<(), String> {
-        let Some(db) = &self.db else { return Ok(()) };
-        let id = db.ensure_tag(name).map_err(|e| format!("{e:#}"))?;
-        self.apply_tag(id, true)
     }
 }
 
@@ -200,7 +431,7 @@ pub fn chip(ui: &mut egui::Ui, th: &Theme, icon: Icon, text: &str, removable: bo
 impl App {
     /// Tags, Favourites and People in the sidebar. Hidden while the store is empty.
     pub(crate) fn labels_section(&mut self, ui: &mut egui::Ui, th: &Theme) {
-        let has_favs = self.labels.db.as_ref().is_some_and(|d| d.favorite_count().unwrap_or(0) > 0);
+        let has_favs = self.labels.favs > 0;
         if self.labels.tags.is_empty() && self.labels.people.is_empty() && !has_favs {
             return;
         }
@@ -242,7 +473,7 @@ impl App {
     pub(crate) fn label_chips(&mut self, ui: &mut egui::Ui, th: &Theme, e: &Entry) {
         let Some(sel) = self.labels.for_entry(e) else { return };
         let (tags, people, fav) = (sel.tags.clone(), sel.people.clone(), sel.favorite);
-        let ro = self.labels.db.as_ref().is_some_and(|d| d.read_only());
+        let ro = !self.labels.writable();
         let mut remove = None;
         let mut add_at = None;
         ui.add_space(6.0);
@@ -346,47 +577,22 @@ impl App {
                 });
             });
         });
-        let mut err = None;
         if let Some((id, on)) = toggle {
-            err = self.labels.apply_tag(id, on).err();
+            self.labels.apply_tag(id, on);
         }
         if let Some(on) = fav {
-            err = err.or(self.labels.apply_fav(on).err());
+            self.labels.apply_fav(on);
         }
-        let created = create.is_some();
         if let Some(name) = create {
-            err = err.or(self.labels.new_tag(&name).err());
+            self.labels.new_tag(&name);
             if let Some(pk) = &mut self.labels.picker {
                 pk.new_name.clear();
                 pk.focus_new = true;
             }
         }
-        if toggle.is_some() || fav.is_some() || created {
-            self.labels.reload_now();
-        }
-        if let Some(e) = err {
-            self.toast(e);
-        }
         let clicked_outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.pointer_latest_pos().is_some_and(|p| !area.response.rect.contains(p));
         if close || clicked_outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.labels.picker = None;
         }
-    }
-}
-
-impl LabelsUi {
-    pub fn reload_now(&mut self) {
-        self.reload();
-    }
-
-    /// Tag or untag files (by content) and folders (by path), outside the picker.
-    pub fn set_tag_on(&mut self, paths: &[PathBuf], tag_id: i64, on: bool) -> Result<(), String> {
-        let Some(db) = &self.db else { return Err("The shared labels store isn't open.".into()) };
-        for p in paths {
-            let r = if p.is_dir() { db.set_path_tag(p, tag_id, on) } else { db.hash_for(p).and_then(|h| db.set_tag(&h, tag_id, on)) };
-            r.map_err(|e| format!("{e:#}"))?;
-        }
-        self.reload();
-        Ok(())
     }
 }

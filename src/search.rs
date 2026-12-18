@@ -12,7 +12,7 @@
 //! dropped when results are shown, files added show up after the refresh.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -55,6 +55,27 @@ pub struct Walk {
     pub scanned: Arc<AtomicU64>,
     pub started: Instant,
     pub finished: Mutex<Option<Instant>>,
+    /// The cache moved on to another walk; stop reading the disk once no
+    /// search is using this one either.
+    superseded: AtomicBool,
+    /// Searches reading this walk right now.
+    users: AtomicUsize,
+}
+
+/// A search's hold on its walk (see `Walk::superseded`).
+struct Using(Arc<Walk>);
+
+impl Using {
+    fn new(w: Arc<Walk>) -> Using {
+        w.users.fetch_add(1, Ordering::AcqRel);
+        Using(w)
+    }
+}
+
+impl Drop for Using {
+    fn drop(&mut self) {
+        self.0.users.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Walk {
@@ -66,6 +87,8 @@ impl Walk {
             scanned: Arc::new(AtomicU64::new(0)),
             started: Instant::now(),
             finished: Mutex::new(None),
+            superseded: AtomicBool::new(false),
+            users: AtomicUsize::new(0),
         });
         let w2 = w.clone();
         std::thread::spawn(move || {
@@ -91,12 +114,24 @@ impl Walk {
         self.roots.iter().any(|r| dir.starts_with(r))
     }
 
+    /// Nothing wants the rest of this walk.
+    fn abandoned(&self) -> bool {
+        self.superseded.load(Ordering::Acquire) && self.users.load(Ordering::Acquire) == 0
+    }
+
+    fn supersede(&self) {
+        self.superseded.store(true, Ordering::Release);
+    }
+
     fn stale(&self) -> bool {
         self.finished.lock().unwrap().is_some_and(|t| t.elapsed() > REFRESH_AFTER)
     }
 }
 
 fn visit(s: &rayon::Scope<'_>, walk: Arc<Walk>, dir: PathBuf) {
+    if walk.abandoned() {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(&dir) else { return };
     let mut items = Vec::new();
     for de in rd.flatten() {
@@ -159,7 +194,10 @@ fn pc_walk(roots: &[PathBuf]) -> Arc<Walk> {
     let mut c = CACHE.lock().unwrap();
     if let Some(n) = &c.pc_next {
         if n.done.load(Ordering::Acquire) {
-            c.pc = c.pc_next.take();
+            let next = c.pc_next.take();
+            if let Some(old) = std::mem::replace(&mut c.pc, next) {
+                old.supersede();
+            }
         }
     }
     match &c.pc {
@@ -172,8 +210,9 @@ fn pc_walk(roots: &[PathBuf]) -> Arc<Walk> {
         }
         _ => {
             let w = Walk::start(roots);
-            c.pc = Some(w.clone());
-            c.pc_next = None;
+            for old in [c.pc.replace(w.clone()), c.pc_next.take()].into_iter().flatten() {
+                old.supersede();
+            }
             w
         }
     }
@@ -202,7 +241,9 @@ fn folder_walk(dir: &Path) -> Arc<Walk> {
         }
     }
     let w = Walk::start(vec![dir.to_path_buf()]);
-    c.folder = Some(w.clone());
+    if let Some(old) = c.folder.replace(w.clone()) {
+        old.supersede();
+    }
     w
 }
 
@@ -305,11 +346,22 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
         Some(d) => folder_walk(d),
         None => pc_walk(roots),
     };
+    run(m, walk, scope, MAX_RESULTS, tx, cancel, ctx)
+}
+
+/// Chunks filtered per round: a finished walk of every drive holds millions of
+/// items, and the cap has to bite before they're all turned into entries.
+const CHUNKS_PER_ROUND: usize = 2048;
+
+/// Match `walk` (running or done) against `m`, at most `cap` results.
+fn run(m: Matcher, walk: Arc<Walk>, scope: Option<PathBuf>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
     let done = Arc::new(AtomicBool::new(false));
     let took_ms = Arc::new(AtomicU64::new(0));
     let capped = Arc::new(AtomicBool::new(false));
     let progress = Progress { scanned: walk.scanned.clone(), done: done.clone(), took_ms: took_ms.clone(), capped: capped.clone() };
     std::thread::spawn(move || {
+        let hold = Using::new(walk);
+        let walk = &hold.0;
         let t0 = Instant::now();
         let mut seen = 0;
         let mut found = 0usize;
@@ -318,9 +370,13 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
                 return;
             }
             let walk_done = walk.done.load(Ordering::Acquire);
-            let new: Vec<Arc<Chunk>> = walk.chunks.lock().unwrap()[seen..].to_vec();
+            let new: Vec<Arc<Chunk>> = {
+                let chunks = walk.chunks.lock().unwrap();
+                let end = chunks.len().min(seen + CHUNKS_PER_ROUND);
+                chunks[seen..end].to_vec()
+            };
             seen += new.len();
-            let batch: Vec<Entry> = new
+            let mut batch: Vec<Entry> = new
                 .par_iter()
                 .filter(|c| scope.as_ref().is_none_or(|s| c.dir.starts_with(s)))
                 .flat_map_iter(|c| {
@@ -332,6 +388,8 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
                     c.items.iter().filter(move |it| m.accepts(&c.dir, rel, it)).map(|it| to_entry(&c.dir, it))
                 })
                 .collect();
+            let over = batch.len() > cap - found;
+            batch.truncate(cap - found);
             if !batch.is_empty() {
                 found += batch.len();
                 if tx.send(batch).is_err() {
@@ -339,12 +397,17 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
                 }
                 ctx.request_repaint();
             }
-            if found >= MAX_RESULTS {
+            if over || found >= cap {
                 capped.store(true, Ordering::Relaxed);
                 break;
             }
-            if walk_done && seen == walk.chunks.lock().unwrap().len() {
+            let all_seen = seen == walk.chunks.lock().unwrap().len();
+            if walk_done && all_seen {
                 break;
+            }
+            if !all_seen {
+                // More chunks already waiting: no nap.
+                continue;
             }
             std::thread::sleep(Duration::from_millis(if found == 0 { 30 } else { 120 }));
         }
@@ -429,6 +492,60 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].path, d.join("a/b/c/Needle one.txt"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn walk_of(dir: &Path) -> Arc<Walk> {
+        let w = Walk::start(vec![dir.to_path_buf()]);
+        let t = Instant::now();
+        while !w.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        w
+    }
+
+    #[test]
+    fn cap_holds_over_a_finished_walk() {
+        let d = std::env::temp_dir().join(format!("trees-search-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for i in 0..30 {
+            std::fs::create_dir_all(d.join(format!("d{i}"))).unwrap();
+            for j in 0..10 {
+                std::fs::write(d.join(format!("d{i}/clip{j}.mp4")), "x").unwrap();
+            }
+        }
+        // Everything is in memory already (the cached all-drives case): the
+        // first batch must still stop at the cap.
+        let w = walk_of(&d);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = run(Matcher::of_kind(entries::Kind::Video), w.clone(), None, 25, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let t = Instant::now();
+        while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let got: Vec<Entry> = rx.try_iter().flatten().collect();
+        assert_eq!(got.len(), 25);
+        assert!(p.capped.load(Ordering::Relaxed));
+        // Under the cap: everything, not "capped".
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = run(Matcher::of_kind(entries::Kind::Video), w, None, 1000, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let t = Instant::now();
+        while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rx.try_iter().flatten().count(), 300);
+        assert!(!p.capped.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn superseded_walk_stops_only_when_unused() {
+        let w = Walk::start(vec![]);
+        assert!(!w.abandoned());
+        let hold = Using::new(w.clone());
+        w.supersede();
+        assert!(!w.abandoned(), "a search still reads it");
+        drop(hold);
+        assert!(w.abandoned());
     }
 
     fn collect_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf]) -> Vec<String> {

@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
@@ -39,6 +40,146 @@ pub enum TabView {
     Space,
     /// The tree map of a folder (app/treemap.rs).
     TreeMap,
+}
+
+/// The selected paths. Every change takes a new generation number, so
+/// per-frame readers (status bar, preview pane) can cache what they derive
+/// instead of re-scanning a 100k-result list each frame.
+#[derive(Default)]
+pub struct Selection {
+    set: HashSet<PathBuf>,
+    gen: u64,
+}
+
+fn next_gen() -> u64 {
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+impl std::ops::Deref for Selection {
+    type Target = HashSet<PathBuf>;
+    fn deref(&self) -> &HashSet<PathBuf> {
+        &self.set
+    }
+}
+
+impl Selection {
+    pub fn gen(&self) -> u64 {
+        self.gen
+    }
+
+    pub fn clear(&mut self) {
+        if !self.set.is_empty() {
+            self.set.clear();
+            self.gen = next_gen();
+        }
+    }
+
+    pub fn insert(&mut self, p: PathBuf) -> bool {
+        let new = self.set.insert(p);
+        if new {
+            self.gen = next_gen();
+        }
+        new
+    }
+
+    pub fn remove(&mut self, p: &Path) -> bool {
+        let had = self.set.remove(p);
+        if had {
+            self.gen = next_gen();
+        }
+        had
+    }
+
+    pub fn retain(&mut self, f: impl FnMut(&PathBuf) -> bool) {
+        let n = self.set.len();
+        self.set.retain(f);
+        if self.set.len() != n {
+            self.gen = next_gen();
+        }
+    }
+}
+
+impl FromIterator<PathBuf> for Selection {
+    fn from_iter<I: IntoIterator<Item = PathBuf>>(it: I) -> Self {
+        Selection { set: it.into_iter().collect(), gen: next_gen() }
+    }
+}
+
+impl<const N: usize> From<[PathBuf; N]> for Selection {
+    fn from(a: [PathBuf; N]) -> Self {
+        a.into_iter().collect()
+    }
+}
+
+/// Count, files and bytes of what's selected (for the status bar and pane).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelStats {
+    pub count: usize,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// `selected_entries` as indices, valid while its key matches.
+struct SelCache {
+    key: (u64, u64, usize, usize, u64),
+    idx: Vec<usize>,
+    stats: SelStats,
+}
+
+/// A cheap fingerprint of `visible` (an integer pass, no path hashing).
+fn hash_indices(v: &[usize]) -> u64 {
+    v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &i| (h ^ i as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// Per-folder counts of a library's results, grown batch by batch (see
+/// `Tab::library_folders`).
+#[derive(Default)]
+pub struct FacetCounts {
+    /// folder → (files, bytes, depth in components)
+    m: std::collections::HashMap<PathBuf, (usize, u64, u16)>,
+    /// Files counted so far.
+    pub fed: usize,
+}
+
+impl FacetCounts {
+    pub fn add(&mut self, p: &Path, size: u64) {
+        self.fed += 1;
+        for a in p.ancestors().skip(1).take(8) {
+            if a.parent().is_none() || a.as_os_str().is_empty() {
+                break; // a drive root says nothing
+            }
+            if let Some(x) = self.m.get_mut(a) {
+                x.0 += 1;
+                x.1 += size;
+            } else {
+                let depth = a.components().count() as u16;
+                self.m.insert(a.to_path_buf(), (1, size, depth));
+            }
+        }
+    }
+
+    /// The `n` folders worth showing as chips.
+    pub fn pick(&self, n: usize) -> Vec<(PathBuf, usize, u64)> {
+        let mut all: Vec<(&Path, usize, u64, u16)> = self.m.iter().map(|(p, &(c, b, d))| (p.as_path(), c, b, d)).collect();
+        // Most files first; for equal counts the deeper folder (the one that says more).
+        all.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.3.cmp(&a.3)).then_with(|| a.0.cmp(b.0)));
+        let mut out: Vec<(PathBuf, usize, u64)> = Vec::new();
+        for (p, c, b, _) in all {
+            if c < 2 && !out.is_empty() {
+                break;
+            }
+            // Same files as one already picked (a chain like Users > g > Videos): skip.
+            if out.iter().any(|(q, qc, _)| *qc == c && (q.starts_with(p) || p.starts_with(q))) {
+                continue;
+            }
+            out.push((p.to_path_buf(), c, b));
+            if out.len() >= n {
+                break;
+            }
+        }
+        out
+    }
 }
 
 /// A search through subfolders, running on its own thread.
@@ -92,7 +233,11 @@ pub struct Tab {
     /// Search results are in grouped order for this sort (so a new batch
     /// can be merged in rather than everything re-sorted).
     merged: Option<Sort>,
-    pub selected: HashSet<PathBuf>,
+    pub selected: Selection,
+    sel_cache: RefCell<Option<SelCache>>,
+    /// Bumped whenever `entries` may have changed (every `refilter`, every
+    /// re-sort), so `sel_cache` never maps old indices onto a new listing.
+    view_gen: u64,
     /// Index into `visible` where a Shift-selection starts.
     pub anchor: Option<usize>,
     /// Keyboard focus (index into `visible`).
@@ -115,7 +260,10 @@ pub struct Tab {
     pub space_return: Option<usize>,
     /// In a library: only files below this folder.
     pub lib_folder: Option<PathBuf>,
-    lib_cache: (usize, Vec<(PathBuf, usize, u64)>),
+    /// A library's per-folder counts, fed as batches arrive.
+    facets: FacetCounts,
+    /// The chips last picked from `facets`: (files counted then, when, chips).
+    lib_cache: Option<(usize, std::time::Instant, Vec<(PathBuf, usize, u64)>)>,
     /// What the folder watcher saw change here, newest last: (when, added,
     /// removed, modified). Cleared when the tab moves.
     pub changes: Vec<Change>,
@@ -233,7 +381,9 @@ impl Tab {
             sort_hint: Sort::default(),
             fingerprint: None,
             merged: None,
-            selected: HashSet::new(),
+            selected: Selection::default(),
+            sel_cache: RefCell::new(None),
+            view_gen: 0,
             anchor: None,
             focus: None,
             filter: String::new(),
@@ -249,7 +399,8 @@ impl Tab {
             type_ahead: (String::new(), 0.0),
             space_return: None,
             lib_folder: None,
-            lib_cache: (0, Vec::new()),
+            facets: FacetCounts::default(),
+            lib_cache: None,
             changes: Vec::new(),
         }
     }
@@ -363,6 +514,11 @@ impl Tab {
                 new.extend(batch);
             }
             if !new.is_empty() {
+                if s.library.is_some() {
+                    for e in &new {
+                        self.facets.add(&e.path, e.size);
+                    }
+                }
                 // Results come grouped (this folder, deeper, everywhere
                 // else), each group in the chosen sort.
                 let origin = s.origin.clone();
@@ -404,6 +560,8 @@ impl Tab {
         let under = self.lib_folder.clone();
         let q = (!typed && !self.filter.trim().is_empty()).then(|| crate::query::Query::parse(&self.filter, crate::folderinfo::now_secs()));
         let q = q.filter(|q| !q.is_empty());
+        // Every listing / batch swap ends here: cached selection indices are void.
+        self.view_gen += 1;
         self.visible = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
@@ -426,11 +584,16 @@ impl Tab {
     /// sit in one subfolder is left out for that subfolder. (folder, files,
     /// bytes), most files first. Cached until more results arrive.
     pub fn library_folders(&mut self, n: usize) -> Vec<(PathBuf, usize, u64)> {
-        if self.lib_cache.0 == self.entries.len() && !self.lib_cache.1.is_empty() {
-            return self.lib_cache.1.clone();
+        // The counts grow per batch (`poll`); picking sorts every folder, so
+        // while results stream in it runs at most twice a second.
+        let running = self.search.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed));
+        if let Some((fed, at, v)) = &self.lib_cache {
+            if *fed == self.facets.fed || (running && at.elapsed() < std::time::Duration::from_millis(500)) {
+                return v.clone();
+            }
         }
-        let v = folder_facets(self.entries.iter().map(|e| (e.path.as_path(), e.size)), n);
-        self.lib_cache = (self.entries.len(), v.clone());
+        let v = self.facets.pick(n);
+        self.lib_cache = Some((self.facets.fed, std::time::Instant::now(), v.clone()));
         v
     }
 
@@ -518,8 +681,47 @@ impl Tab {
         self.visible.get(vi).and_then(|&i| self.entries.get(i))
     }
 
+    /// What `sel_cache` is valid for: the selection, the listing (address and
+    /// length), in-place re-sorts, and which entries are shown in what order.
+    fn sel_key(&self) -> (u64, u64, usize, usize, u64) {
+        (self.selected.gen(), self.view_gen, self.entries.as_ptr() as usize, self.entries.len(), hash_indices(&self.visible))
+    }
+
+    fn with_sel<R>(&self, f: impl FnOnce(&SelCache) -> R) -> R {
+        let key = self.sel_key();
+        let mut c = self.sel_cache.borrow_mut();
+        if c.as_ref().is_none_or(|c| c.key != key) {
+            let idx: Vec<usize> = if self.selected.is_empty() {
+                Vec::new()
+            } else {
+                self.visible.iter().copied().filter(|&i| self.selected.contains(&self.entries[i].path)).collect()
+            };
+            let mut stats = SelStats { count: idx.len(), ..Default::default() };
+            for &i in &idx {
+                let e = &self.entries[i];
+                if !e.is_dir {
+                    stats.files += 1;
+                    stats.bytes += e.size;
+                }
+            }
+            *c = Some(SelCache { key, idx, stats });
+        }
+        f(c.as_ref().unwrap())
+    }
+
+    /// The selected entries, in list order. Cached: the full scan only runs
+    /// when the selection or the list changed.
     pub fn selected_entries(&self) -> Vec<&Entry> {
-        self.visible.iter().map(|&i| &self.entries[i]).filter(|e| self.selected.contains(&e.path)).collect()
+        self.with_sel(|c| c.idx.iter().map(|&i| &self.entries[i]).collect())
+    }
+
+    pub fn selection_stats(&self) -> SelStats {
+        self.with_sel(|c| c.stats)
+    }
+
+    /// The one selected entry, if exactly one is selected (and shown).
+    pub fn single_selected(&self) -> Option<&Entry> {
+        self.with_sel(|c| (c.idx.len() == 1).then(|| c.idx[0])).map(|i| &self.entries[i])
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
@@ -582,7 +784,7 @@ impl Tab {
 
     pub fn invert_selection(&mut self) {
         let all: HashSet<PathBuf> = self.visible.iter().map(|&i| self.entries[i].path.clone()).collect();
-        self.selected = all.difference(&self.selected).cloned().collect();
+        self.selected = all.difference(&self.selected.set).cloned().collect();
     }
 
     pub fn start_rename(&mut self, path: &Path) {
@@ -688,6 +890,8 @@ impl Tab {
         self.error = None;
         self.filter.clear();
         self.lib_folder = None;
+        self.facets = FacetCounts::default();
+        self.lib_cache = None;
         self.search = Some(Search { query: title.to_string(), rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: Some(kind), listing: true, origin: None });
     }
 }
@@ -703,36 +907,13 @@ pub fn group_rank(path: &Path, origin: &Path) -> u8 {
 }
 
 /// See `Tab::library_folders`.
+#[cfg(test)]
 pub fn folder_facets<'a>(files: impl Iterator<Item = (&'a Path, u64)>, n: usize) -> Vec<(PathBuf, usize, u64)> {
-    let mut m: std::collections::HashMap<&Path, (usize, u64)> = std::collections::HashMap::new();
+    let mut f = FacetCounts::default();
     for (p, size) in files {
-        for a in p.ancestors().skip(1).take(8) {
-            if a.parent().is_none() || a.as_os_str().is_empty() {
-                break; // a drive root says nothing
-            }
-            let x = m.entry(a).or_default();
-            x.0 += 1;
-            x.1 += size;
-        }
+        f.add(p, size);
     }
-    let mut all: Vec<(&Path, usize, u64)> = m.into_iter().map(|(p, (c, b))| (p, c, b)).collect();
-    // Most files first; for equal counts the deeper folder (the one that says more).
-    all.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.components().count().cmp(&a.0.components().count())));
-    let mut out: Vec<(PathBuf, usize, u64)> = Vec::new();
-    for (p, c, b) in all {
-        if c < 2 && !out.is_empty() {
-            break;
-        }
-        // Same files as one already picked (a chain like Users > g > Videos): skip.
-        if out.iter().any(|(q, qc, _)| *qc == c && (q.starts_with(p) || p.starts_with(q))) {
-            continue;
-        }
-        out.push((p.to_path_buf(), c, b));
-        if out.len() >= n {
-            break;
-        }
-    }
-    out
+    f.pick(n)
 }
 
 pub fn friendly_io(e: &std::io::Error) -> String {

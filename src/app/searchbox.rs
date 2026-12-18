@@ -28,31 +28,39 @@ const BOX_ID: &str = "search-box";
 impl App {
     /// The matcher for what's typed: tags, people and favourites looked up
     /// in the shared label store first.
-    pub fn search_matcher(&self, text: &str) -> Matcher {
+    pub fn search_matcher(&mut self, text: &str) -> Matcher {
         let q = Query::parse(text, crate::folderinfo::now_secs());
         if !q.needs_labels() {
             return Matcher::from_query(q);
         }
         let mut sets: Vec<LabelSet> = Vec::new();
         let set = |paths: Vec<PathBuf>| -> LabelSet { Arc::new(paths.into_iter().collect()) };
+        let mut want: Vec<LabelQuery> = Vec::new();
         for t in &q.tags {
-            let want = labels::fold(t);
-            let found = self.labels.tags.iter().find(|(tag, _)| labels::fold(&tag.name) == want).or_else(|| self.labels.tags.iter().find(|(tag, _)| labels::fold(&tag.name).starts_with(&want)));
-            sets.push(match found {
-                Some((tag, _)) => set(self.labels.files_for(&LabelQuery::Tag(tag.id, tag.name.clone()))),
-                None => set(Vec::new()),
+            let f = labels::fold(t);
+            let found = self.labels.tags.iter().find(|(tag, _)| labels::fold(&tag.name) == f).or_else(|| self.labels.tags.iter().find(|(tag, _)| labels::fold(&tag.name).starts_with(&f)));
+            want.push(match found {
+                Some((tag, _)) => LabelQuery::Tag(tag.id, tag.name.clone()),
+                None => LabelQuery::Tag(-1, String::new()),
             });
         }
         for p in &q.people {
-            let want = labels::fold(p);
-            let found = self.labels.people.iter().find(|(_, n, _)| labels::fold(n) == want).or_else(|| self.labels.people.iter().find(|(_, n, _)| labels::fold(n).starts_with(&want)));
-            sets.push(match found {
-                Some((id, n, _)) => set(self.labels.files_for(&LabelQuery::Person(*id, n.clone()))),
-                None => set(Vec::new()),
+            let f = labels::fold(p);
+            let found = self.labels.people.iter().find(|(_, n, _)| labels::fold(n) == f).or_else(|| self.labels.people.iter().find(|(_, n, _)| labels::fold(n).starts_with(&f)));
+            want.push(match found {
+                Some((id, n, _)) => LabelQuery::Person(*id, n.clone()),
+                None => LabelQuery::Person(-1, String::new()),
             });
         }
         if q.fav {
-            sets.push(set(self.labels.files_for(&LabelQuery::Favorites)));
+            want.push(LabelQuery::Favorites);
+        }
+        for w in &want {
+            let paths = match w {
+                LabelQuery::Tag(-1, _) | LabelQuery::Person(-1, _) => Vec::new(),
+                w => self.labels.files_for(w),
+            };
+            sets.push(set(paths));
         }
         Matcher::from_query(q).with_labels(sets)
     }
