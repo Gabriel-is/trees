@@ -543,17 +543,21 @@ mod tests {
 
     #[test]
     fn past_the_worker_cap_new_connections_get_503() {
+        // One worker, a queue of one, three slow requests at once: whichever
+        // arrives while both places are taken is turned away, and only it.
         let server = echo_server(1, 1);
         let addr = server.server_addr();
-        let hold: Vec<_> = (0..2)
-            .map(|_| std::thread::spawn(move || send(addr, b"GET /slow HTTP/1.1\r\nConnection: close\r\n\r\n")))
+        let reqs: Vec<_> = (0..3)
+            .map(|_| {
+                let h = std::thread::spawn(move || send(addr, b"GET /slow HTTP/1.1\r\nConnection: close\r\n\r\n"));
+                std::thread::sleep(Duration::from_millis(100));
+                h
+            })
             .collect();
-        std::thread::sleep(Duration::from_millis(300));
-        let r = send(addr, b"GET /x HTTP/1.1\r\nConnection: close\r\n\r\n");
-        assert!(r.starts_with("HTTP/1.1 503"), "{r}");
-        for h in hold {
-            assert!(h.join().unwrap().starts_with("HTTP/1.1 401"));
-        }
+        let got: Vec<String> = reqs.into_iter().map(|h| h.join().unwrap()).collect();
+        let busy = got.iter().filter(|r| r.starts_with("HTTP/1.1 503")).count();
+        let served = got.iter().filter(|r| r.starts_with("HTTP/1.1 401")).count();
+        assert_eq!((busy, served), (1, 2), "{got:?}");
         server.unblock();
     }
 }
