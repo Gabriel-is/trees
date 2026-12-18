@@ -451,7 +451,7 @@ pub fn post_offer(hub: &Hub, addr: SocketAddr, peer: &Peer, nonce: &str, body: &
     match r {
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(401, _)) => Err("it refused the offer (check both clocks, or pair again)".into()),
-        Err(ureq::Error::Status(429, _)) => Err("it's refusing for a while after wrong tries".into()),
+        Err(ureq::Error::Status(429, _)) => Err("it has too many offers waiting, or is refusing for a while after wrong tries; try again later".into()),
         Err(e) => Err(format!("it didn't answer: {e}")),
     }
 }

@@ -50,6 +50,8 @@ pub struct Request<'a> {
     url: String,
     headers: Vec<(String, String)>,
     remote: SocketAddr,
+    /// The address this connection came in on (the server's own).
+    local: SocketAddr,
     body_len: Option<u64>,
     /// Body bytes not read yet.
     left: u64,
@@ -69,6 +71,10 @@ impl<'a> Request<'a> {
 
     pub fn remote_addr(&self) -> SocketAddr {
         self.remote
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -382,6 +388,7 @@ fn drain(reader: &mut impl Read, mut left: u64, max: u64) -> bool {
 
 fn connection(conn: TcpStream, handler: &Handler) {
     let Ok(remote) = conn.peer_addr() else { return };
+    let Ok(local) = conn.local_addr() else { return };
     let _ = conn.set_nodelay(true);
     let _ = conn.set_write_timeout(Some(WRITE_TIMEOUT));
     let Ok(read_half) = conn.try_clone() else { return };
@@ -417,7 +424,7 @@ fn connection(conn: TcpStream, handler: &Handler) {
         let expects_continue = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Expect") && v.eq_ignore_ascii_case("100-continue"));
         let _ = conn.set_read_timeout(Some(BODY_TIMEOUT));
         let head_only = method == Method::Head;
-        let mut req = Request { method, url, headers, remote, body_len, left: body_len.unwrap_or(0), expects_continue, reader: &mut reader, writer: &conn };
+        let mut req = Request { method, url, headers, remote, local, body_len, left: body_len.unwrap_or(0), expects_continue, reader: &mut reader, writer: &conn };
         let resp = handler(&mut req);
         let left = req.left;
         // A body the client is still waiting to send (100-continue never

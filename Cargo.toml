@@ -26,6 +26,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }  # compression estimates (small, pure Rust)
 ring = "0.17"            # sharing: pairing (X25519) and signed offers (HMAC); already used by rustls
 mdns-sd = "0.13"         # finds other trees on the home network (_trees._tcp)
+if-addrs = "0.13"        # this computer's own subnets: sharing answers only those (already used by mdns-sd)
 qrcode = { version = "0.14", default-features = false }  # phone link as a QR code
 getrandom = "0.2"        # share tokens and the pairing key
 

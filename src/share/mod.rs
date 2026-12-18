@@ -14,8 +14,10 @@
 //!
 //! Safety:
 //! - Off until turned on; when off nothing listens and nothing is announced.
-//! - Listens on the home-network address only, and answers only home-network
-//!   (private, link-local) and loopback peers.
+//! - Listens on the home-network address only, and answers only this
+//!   computer and devices on that address's own subnet (not any private
+//!   address: VPN and virtual-switch networks are refused). mDNS runs only on
+//!   that interface too.
 //! - Every endpoint except a valid share link needs the home key; failed
 //!   attempts are slowed down and an address that keeps failing is locked out.
 //! - Links are 128-bit random tokens mapped to stored absolute paths: no part
@@ -175,7 +177,13 @@ impl Hub {
 /// `WINDOW` the address is locked out for `LOCKOUT`.
 #[derive(Default)]
 pub struct Guard {
+    /// Wrong keys and failed pairing proofs: past `MAX_FAILS` the address is
+    /// locked out of everything.
     seen: HashMap<IpAddr, Strikes>,
+    /// Share links that don't exist (expired, revoked, mistyped): counted
+    /// apart and more leniently, and they lock only the links, so a phone
+    /// retrying a dead link can still use valid ones and the key routes.
+    link_misses: HashMap<IpAddr, Strikes>,
     /// Addresses whose pairing request was cancelled here: no new pairing
     /// prompts from them for a while (no popping up the dialog again and again).
     pair_quiet: HashMap<IpAddr, Instant>,
@@ -191,8 +199,48 @@ struct Strikes {
 }
 
 pub const MAX_FAILS: u32 = 8;
+/// Dead-link opens per address before links are locked for it. Tokens are
+/// 128-bit, so this only needs to stop a scan, not a few honest retries.
+pub const MAX_LINK_MISSES: u32 = 40;
 pub const WINDOW: Duration = Duration::from_secs(600);
 pub const LOCKOUT: Duration = Duration::from_secs(600);
+/// Most addresses tracked per table; the oldest go first past this.
+pub const GUARD_CAP: usize = 1024;
+
+/// The address strikes are kept under: IPv6 by its /64 (one device can
+/// pick any address in its /64), IPv4 as it is.
+pub fn strike_key(ip: IpAddr) -> IpAddr {
+    match unmap(ip) {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        v4 => v4,
+    }
+}
+
+fn strike(map: &mut HashMap<IpAddr, Strikes>, ip: IpAddr, now: Instant, max: u32) {
+    let ip = strike_key(ip);
+    if map.len() >= GUARD_CAP && !map.contains_key(&ip) {
+        map.retain(|_, s| now.duration_since(s.first) < WINDOW || s.locked_until.is_some_and(|t| now < t));
+        // Still full (many addresses inside the window): drop the oldest
+        // unlocked ones, so the table stays bounded.
+        while map.len() >= GUARD_CAP {
+            let oldest = map.iter().filter(|(_, s)| s.locked_until.is_none()).min_by_key(|(_, s)| s.first).map(|(k, _)| *k);
+            let Some(k) = oldest.or_else(|| map.iter().min_by_key(|(_, s)| s.first).map(|(k, _)| *k)) else { break };
+            map.remove(&k);
+        }
+    }
+    let s = map.entry(ip).or_insert(Strikes { fails: 0, first: now, locked_until: None });
+    if now.duration_since(s.first) >= WINDOW && s.locked_until.map_or(true, |t| now >= t) {
+        *s = Strikes { fails: 0, first: now, locked_until: None };
+    }
+    s.fails += 1;
+    if s.fails >= max {
+        s.locked_until = Some(now + LOCKOUT);
+    }
+}
+
+fn locked(map: &HashMap<IpAddr, Strikes>, ip: IpAddr, now: Instant) -> bool {
+    map.get(&strike_key(ip)).and_then(|s| s.locked_until).is_some_and(|t| now < t)
+}
 
 impl Guard {
     pub fn pair_declined(&mut self, ip: IpAddr, now: Instant) {
@@ -204,23 +252,27 @@ impl Guard {
         self.pair_quiet.get(&ip).is_some_and(|t| now < *t)
     }
 
+    /// Locked out of everything (too many wrong keys).
     pub fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
-        self.seen.get(&ip).and_then(|s| s.locked_until).is_some_and(|t| now < t)
+        locked(&self.seen, ip, now)
     }
 
     pub fn fail(&mut self, ip: IpAddr, now: Instant) {
-        // Keep the map small.
-        if self.seen.len() > 1024 {
-            self.seen.retain(|_, s| now.duration_since(s.first) < WINDOW || s.locked_until.is_some_and(|t| now < t));
-        }
-        let s = self.seen.entry(ip).or_insert(Strikes { fails: 0, first: now, locked_until: None });
-        if now.duration_since(s.first) >= WINDOW && s.locked_until.map_or(true, |t| now >= t) {
-            *s = Strikes { fails: 0, first: now, locked_until: None };
-        }
-        s.fails += 1;
-        if s.fails >= MAX_FAILS {
-            s.locked_until = Some(now + LOCKOUT);
-        }
+        strike(&mut self.seen, ip, now, MAX_FAILS);
+    }
+
+    /// Locked out of share links only (too many links that don't exist).
+    pub fn links_blocked(&self, ip: IpAddr, now: Instant) -> bool {
+        locked(&self.link_misses, ip, now)
+    }
+
+    pub fn link_miss(&mut self, ip: IpAddr, now: Instant) {
+        strike(&mut self.link_misses, ip, now, MAX_LINK_MISSES);
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.seen.len() + self.link_misses.len()
     }
 }
 
@@ -249,9 +301,97 @@ pub fn is_lan(ip: IpAddr) -> bool {
     }
 }
 
-/// Who may talk to the server at all: the home network and this computer.
+/// One of this computer's own networks: an interface address and its prefix
+/// length (`192.168.0.210/24`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subnet {
+    pub addr: IpAddr,
+    pub prefix: u8,
+}
+
+impl Subnet {
+    pub fn new(addr: IpAddr, prefix: u8) -> Subnet {
+        Subnet { addr: unmap(addr), prefix }
+    }
+
+    /// `ip` is on this network (same address family, same leading bits).
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, unmap(ip)) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                let p = self.prefix.min(32) as u32;
+                let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+                u32::from(a) & mask == u32::from(b) & mask
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                let p = self.prefix.min(128) as u32;
+                let mask = if p == 0 { 0 } else { u128::MAX << (128 - p) };
+                u128::from(a) & mask == u128::from(b) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `::ffff:a.b.c.d` as plain IPv4.
+fn unmap(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+/// This computer's home-network subnets: every interface address that is
+/// private or link-local, with its real prefix. Read from the OS at most
+/// every few seconds (the server asks on every request).
+pub fn local_subnets() -> Vec<Subnet> {
+    static CACHE: Mutex<Option<(Instant, Vec<Subnet>)>> = Mutex::new(None);
+    let Ok(mut c) = CACHE.lock() else { return read_subnets() };
+    if let Some((at, v)) = c.as_ref() {
+        if at.elapsed() < Duration::from_secs(5) {
+            return v.clone();
+        }
+    }
+    let v = read_subnets();
+    *c = Some((Instant::now(), v.clone()));
+    v
+}
+
+fn read_subnets() -> Vec<Subnet> {
+    let Ok(ifs) = if_addrs::get_if_addrs() else { return Vec::new() };
+    ifs.iter()
+        .filter_map(|i| match &i.addr {
+            if_addrs::IfAddr::V4(a) => Some(Subnet::new(IpAddr::V4(a.ip), a.prefixlen)),
+            if_addrs::IfAddr::V6(a) => Some(Subnet::new(IpAddr::V6(a.ip), a.prefixlen)),
+        })
+        .filter(|s| !s.addr.is_loopback() && is_lan(s.addr))
+        .collect()
+}
+
+/// The subnet(s) of the interface that holds `local` (the address the server
+/// is bound to): the one network sharing is for.
+pub fn subnets_of(local: IpAddr, all: &[Subnet]) -> Vec<Subnet> {
+    let local = unmap(local);
+    all.iter().copied().filter(|s| s.addr == local).collect()
+}
+
+/// Who may talk to a server listening on `local`: this computer, and
+/// devices on the same subnet as `local` on one of `subnets` (this
+/// computer's networks). Any other private address (a VPN's network, a
+/// Hyper-V/WSL switch, a network routed beyond the router) is refused, even
+/// though it is "private".
+pub fn peer_ok_on(peer: IpAddr, local: IpAddr, subnets: &[Subnet]) -> bool {
+    let peer = unmap(peer);
+    if peer.is_loopback() {
+        return true;
+    }
+    is_lan(peer) && subnets_of(local, subnets).iter().any(|s| s.contains(peer))
+}
+
+/// Who may talk to the server at all: this computer, and devices on one of
+/// this computer's own home-network subnets.
 pub fn peer_ok(ip: IpAddr) -> bool {
-    ip.is_loopback() || is_lan(ip)
+    let ip = unmap(ip);
+    ip.is_loopback() || (is_lan(ip) && local_subnets().iter().any(|s| s.contains(ip)))
 }
 
 /// A new home key: 10 letters and digits that can't be mixed up (~50 bits).
@@ -290,18 +430,54 @@ pub fn downloads_dir() -> PathBuf {
 /// folders, no `..`, no characters Windows refuses, not empty.
 pub fn safe_name(raw: &str) -> String {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or("");
-    let mut s: String = last.chars().filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')).collect();
+    let mut s: String = last.chars().filter(|c| !hidden_char(*c) && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')).collect();
     s = s.trim().trim_end_matches(['.', ' ']).to_string();
     if s.chars().all(|c| c == '.') {
         s.clear();
     }
-    // Reserved device names (CON, NUL, COM1...) can't be files on Windows.
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit()) {
+    // Reserved device names (CON, NUL, COM1, CONIN$...) can't be files on
+    // Windows; older Windows 10 also reserves COM¹-COM³ and LPT¹-LPT³.
+    let stem: String = s.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT") {
         s = format!("_{s}");
     }
-    let s: String = s.chars().take(180).collect();
+    let s = shorten_keeping_ext(&s, MAX_NAME_CHARS);
     if s.is_empty() { "file".into() } else { s }
+}
+
+/// Longest name kept from another device, in characters.
+pub const MAX_NAME_CHARS: usize = 180;
+
+/// `name` cut to `max` characters, keeping a short extension (`.mp4`) so
+/// Windows still knows what the file is.
+pub fn shorten_keeping_ext(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.to_string();
+    }
+    let ext = name.rsplit_once('.').filter(|(stem, ext)| !stem.is_empty() && (1..=16).contains(&ext.chars().count()) && !ext.contains(' '));
+    match ext {
+        Some((stem, ext)) if ext.chars().count() + 2 <= max => {
+            let keep = max - ext.chars().count() - 1;
+            let stem: String = stem.chars().take(keep).collect();
+            let stem = stem.trim_end_matches(['.', ' ']);
+            if stem.is_empty() { ext.to_string() } else { format!("{stem}.{ext}") }
+        }
+        _ => name.chars().take(max).collect::<String>().trim_end_matches(['.', ' ']).to_string(),
+    }
+}
+
+/// A name or label from another device made safe to show: no control,
+/// bidi or invisible characters (they can make `\u{202E}gpj.exe` read as
+/// `exe.jpg`), trimmed, at most `max` characters.
+pub fn clean_label(raw: &str, max: usize) -> String {
+    raw.chars().filter(|c| !hidden_char(*c)).collect::<String>().trim().chars().take(max).collect()
+}
+
+/// Characters that never belong in a file name or a label from another
+/// device: control characters, text-direction overrides, and invisible ones.
+pub fn hidden_char(c: char) -> bool {
+    c.is_control() || is_bidi_control(c) || matches!(c, '\u{200B}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{180E}' | '\u{00AD}' | '\u{034F}' | '\u{FFF9}'..='\u{FFFB}')
 }
 
 /// Characters that reorder text (RIGHT-TO-LEFT OVERRIDE and friends): a name
@@ -412,7 +588,9 @@ pub fn hub() -> Arc<Hub> {
         // Downloads that were stopped (or cut off by closing trees) come back paused.
         if let Ok(mut t) = TRANSFERS.lock() {
             for o in receive::load_unfinished(&cfg) {
-                t.push(Transfer::paused(o, &hub.downloads, "Paused when trees closed"));
+                if same_part(&t, &receive::part_path(&hub.downloads, &o)).is_none() {
+                    t.push(Transfer::paused(o, &hub.downloads, "Paused when trees closed"));
+                }
             }
         }
         hub
@@ -582,11 +760,31 @@ pub fn answer_offer(id: &str, accept: bool) {
         o.remove(i)
     };
     if accept {
+        let Ok(mut list) = TRANSFERS.lock() else { return };
+        // The same link accepted again (a re-sent offer): never a second
+        // writer on the same part file; carry on with the one there is.
+        let part = receive::part_path(&hub.downloads, &offer);
+        if let Some(t) = same_part(&list, &part) {
+            drop(list);
+            if !t.is_running() {
+                receive::start(t, hub.clone(), save_unfinished);
+            }
+            hub.note(format!("{} is already being received", offer.name));
+            return;
+        }
         let t = Transfer::new(offer, &hub.downloads);
-        receive::start(t.clone(), hub.clone(), save_unfinished);
-        TRANSFERS.lock().unwrap().push(t);
+        list.push(t.clone());
+        drop(list);
+        receive::start(t, hub.clone(), save_unfinished);
         save_unfinished();
     }
+}
+
+/// An unfinished transfer that writes (or will resume into) `part`.
+pub fn same_part(list: &[Arc<Transfer>], part: &Path) -> Option<Arc<Transfer>> {
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let want = key(part);
+    list.iter().find(|t| !matches!(t.state(), TState::Done(_)) && key(&t.part) == want).cloned()
 }
 
 pub fn transfers() -> Vec<Arc<Transfer>> {
@@ -601,11 +799,12 @@ pub fn resume(t: &Arc<Transfer>) {
 /// is removed too.
 pub fn forget(t: &Arc<Transfer>) {
     t.cancel.store(true, Ordering::SeqCst);
-    if !matches!(t.state(), TState::Done(_)) {
-        let _ = std::fs::remove_file(&t.part);
-    }
     if let Ok(mut v) = TRANSFERS.lock() {
         v.retain(|x| !Arc::ptr_eq(x, t));
+        // Only if no other transfer still uses that part file.
+        if !matches!(t.state(), TState::Done(_)) && same_part(&v, &t.part).is_none() {
+            let _ = std::fs::remove_file(&t.part);
+        }
     }
     save_unfinished();
 }
@@ -730,17 +929,107 @@ mod tests {
         assert_eq!(safe_name("holiday video.mp4"), "holiday video.mp4");
         assert_eq!(safe_name("trailing. . "), "trailing");
         assert!(!safe_name("a\u{0}b\nc").contains(['\0', '\n']));
+        assert_eq!(safe_name("CONIN$"), "_CONIN$");
+        assert_eq!(safe_name("conout$.txt"), "_conout$.txt");
+        assert_eq!(safe_name("COM\u{00B9}.txt"), "_COM\u{00B9}.txt");
+        assert_eq!(safe_name("lpt\u{00B2}"), "_lpt\u{00B2}");
+        assert_eq!(safe_name("COM10.txt"), "COM10.txt");
+        assert_eq!(safe_name("console.log"), "console.log");
+    }
+
+    #[test]
+    fn one_part_file_never_has_two_transfers() {
+        // Review S5: the same link accepted twice wrote one part file from two threads.
+        let dir = test_dir("same-part");
+        let t1 = "0123456789abcdef0123456789abcdef";
+        let t2 = "fedcba9876543210fedcba9876543210";
+        let offer = |id: &str, tok: &str| Offer { id: id.into(), from: "Mac".into(), name: "clip.mp4".into(), size: 10, url: format!("http://192.168.0.5:47640/s/{tok}/file") };
+        let a = Transfer::paused(offer("a", t1), &dir, "test");
+        let list = vec![a.clone()];
+        let again = receive::part_path(&dir, &offer("b", t1));
+        assert!(Arc::ptr_eq(&same_part(&list, &again).unwrap(), &a), "a second accept of the same link finds the first");
+        let upper = PathBuf::from(again.to_string_lossy().to_uppercase());
+        assert!(same_part(&list, &upper).is_some(), "Windows paths: case doesn't matter");
+        assert!(same_part(&list, &receive::part_path(&dir, &offer("c", t2))).is_none(), "another link has its own part file");
+        // A finished transfer no longer owns its part file.
+        a.set(TState::Done(dir.join("clip.mp4")));
+        assert!(same_part(&list, &again).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn long_names_keep_their_extension() {
+        // Hunt B S5: 400 x's + ".txt" used to be saved as 180 x's, no extension.
+        let long = format!("{}.txt", "x".repeat(400));
+        let s = safe_name(&long);
+        assert_eq!(s.chars().count(), MAX_NAME_CHARS);
+        assert!(s.ends_with("xxx.txt"), "{s}");
+        let uni = format!("{}.mp4", "\u{00E9}".repeat(300));
+        let s = safe_name(&uni);
+        assert_eq!(s.chars().count(), MAX_NAME_CHARS);
+        assert!(s.ends_with("\u{00E9}.mp4"));
+        // No real extension: just cut.
+        let s = safe_name(&"y".repeat(300));
+        assert_eq!(s, "y".repeat(MAX_NAME_CHARS));
+        let s = safe_name(&format!("{}.{}", "a".repeat(100), "b".repeat(200)));
+        assert_eq!(s.chars().count(), MAX_NAME_CHARS);
+        // The cut never leaves a trailing dot or space before the extension.
+        let s = shorten_keeping_ext(&format!("{}  .   .pdf", "a".repeat(10)), 16);
+        assert_eq!(s, "aaaaaaaaaa.pdf");
+        assert_eq!(shorten_keeping_ext("short.txt", 180), "short.txt");
+    }
+
+    #[test]
+    fn bidi_and_invisible_characters_are_dropped() {
+        // Hunt B S6: shown as "photoexe.jpg", really ".exe".
+        assert_eq!(safe_name("photo\u{202E}gpj.exe"), "photogpj.exe");
+        assert_eq!(safe_name("\u{202E}txt.exe"), "txt.exe");
+        for c in ['\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}', '\u{061C}', '\u{200B}', '\u{FEFF}', '\u{2060}', '\u{00AD}'] {
+            assert_eq!(safe_name(&format!("a{c}b.txt")), "ab.txt", "{:04X}", c as u32);
+            assert_eq!(clean_label(&format!(" Mac{c} mini "), 40), "Mac mini", "{:04X}", c as u32);
+        }
+        // Only invisible characters: a name is still made.
+        assert_eq!(safe_name("\u{202E}\u{200B}"), "file");
+        // Ordinary text from other scripts and emoji stays.
+        assert_eq!(safe_name("\u{0444}\u{043E}\u{0442}\u{043E} \u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{1F408}.jpg"), "\u{0444}\u{043E}\u{0442}\u{043E} \u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{1F408}.jpg");
+        assert_eq!(clean_label("Gabe's\nLaptop\u{202E}", 40), "Gabe'sLaptop");
+        assert_eq!(clean_label(&"z".repeat(90), 40).len(), 40);
     }
 
     #[test]
     fn only_home_network_peers() {
-        assert!(peer_ok("127.0.0.1".parse().unwrap()));
-        assert!(peer_ok("192.168.1.20".parse().unwrap()));
-        assert!(peer_ok("10.0.0.5".parse().unwrap()));
-        assert!(peer_ok("fe80::1".parse().unwrap()));
-        assert!(!peer_ok("8.8.8.8".parse().unwrap()));
-        assert!(!peer_ok("2001:4860::8888".parse().unwrap()));
-        assert!(!is_lan("127.0.0.1".parse().unwrap()));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(peer_ok(ip("127.0.0.1")));
+        assert!(!peer_ok(ip("8.8.8.8")));
+        assert!(!peer_ok(ip("2001:4860::8888")));
+        assert!(!is_lan(ip("127.0.0.1")));
+        // This computer: home Wi-Fi 192.168.0.210/24, a VPN on 10.8.0.5/24,
+        // a WSL switch on 172.20.16.1/20.
+        let nets = [Subnet::new(ip("192.168.0.210"), 24), Subnet::new(ip("10.8.0.5"), 24), Subnet::new(ip("172.20.16.1"), 20), Subnet::new(ip("fe80::1234"), 64)];
+        let home = ip("192.168.0.210");
+        assert!(peer_ok_on(ip("192.168.0.20"), home, &nets));
+        assert!(peer_ok_on(ip("::ffff:192.168.0.20"), home, &nets), "IPv4-mapped");
+        assert!(peer_ok_on(ip("127.0.0.1"), home, &nets));
+        assert!(peer_ok_on(ip("::1"), home, &nets));
+        // Private, but not the home network the server is on.
+        assert!(!peer_ok_on(ip("192.168.1.20"), home, &nets), "next subnet over");
+        assert!(!peer_ok_on(ip("10.8.0.9"), home, &nets), "the VPN's network");
+        assert!(!peer_ok_on(ip("172.20.20.2"), home, &nets), "the WSL switch");
+        assert!(!peer_ok_on(ip("10.0.0.5"), home, &nets));
+        assert!(!peer_ok_on(ip("8.8.8.8"), home, &nets));
+        // A server bound on loopback (tests) answers only this computer.
+        assert!(!peer_ok_on(ip("192.168.0.20"), ip("127.0.0.1"), &nets));
+        // Prefix edges.
+        let n = Subnet::new(ip("10.1.2.3"), 0);
+        assert!(n.contains(ip("8.8.8.8")) && !n.contains(ip("::1")));
+        assert!(Subnet::new(ip("10.1.2.3"), 32).contains(ip("10.1.2.3")));
+        assert!(!Subnet::new(ip("10.1.2.3"), 32).contains(ip("10.1.2.4")));
+        assert!(Subnet::new(ip("fe80::1234"), 64).contains(ip("fe80::9")));
+        assert!(!Subnet::new(ip("fe80::1234"), 64).contains(ip("fe81::9")));
+        // This machine's own subnets are private ones with real prefixes.
+        for s in local_subnets() {
+            assert!(is_lan(s.addr) && s.contains(s.addr), "{s:?}");
+        }
     }
 
     #[test]
@@ -773,6 +1062,41 @@ mod tests {
             g.fail(ip, t0 + WINDOW * i / 2);
         }
         assert!(!g.blocked(ip, t0 + WINDOW * MAX_FAILS * 2));
+    }
+
+    #[test]
+    fn dead_links_lock_only_links_and_the_tables_stay_bounded() {
+        let ip: IpAddr = "192.168.1.9".parse().unwrap();
+        let t0 = Instant::now();
+        let mut g = Guard::default();
+        for _ in 0..MAX_LINK_MISSES - 1 {
+            g.link_miss(ip, t0);
+        }
+        assert!(!g.links_blocked(ip, t0) && !g.blocked(ip, t0));
+        g.link_miss(ip, t0);
+        assert!(g.links_blocked(ip, t0), "a token scan is stopped");
+        assert!(!g.blocked(ip, t0), "the key routes stay open");
+        // One device rotating IPv6 addresses inside its /64 is one address.
+        let mut g = Guard::default();
+        for i in 0..MAX_FAILS {
+            g.fail(IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0, 0, 1, i as u16, 7, 8, 9)), t0);
+        }
+        assert!(g.blocked("fd00:0:0:1::1234".parse().unwrap(), t0));
+        assert!(!g.blocked("fd00:0:0:2::1".parse().unwrap(), t0));
+        assert_eq!(strike_key("::ffff:10.0.0.1".parse().unwrap()), "10.0.0.1".parse::<IpAddr>().unwrap());
+        // Many addresses inside the window: the table doesn't grow past its cap,
+        // and an address that is locked stays locked.
+        let mut g = Guard::default();
+        for _ in 0..MAX_FAILS {
+            g.fail(ip, t0);
+        }
+        for i in 0..(GUARD_CAP as u32 * 3) {
+            let other = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            g.fail(other, t0 + Duration::from_millis(i as u64));
+            g.link_miss(other, t0 + Duration::from_millis(i as u64));
+        }
+        assert!(g.tracked() <= GUARD_CAP * 2, "{}", g.tracked());
+        assert!(g.blocked(ip, t0 + Duration::from_secs(5)));
     }
 
     #[test]
