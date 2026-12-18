@@ -110,7 +110,7 @@ impl App {
                     let col = if used > 0.9 { th.danger } else if used > 0.75 { th.warn } else { th.accent };
                     ui.painter().rect_filled(Rect::from_min_size(br.min, vec2(br.width() * used, 6.0)), CornerRadius::same(3), col);
                     ui.painter().text(pos2(x, rect.top() + 56.0), Align2::LEFT_CENTER, format!("{} free of {}", human_size(d.free), human_size(d.total)), FontId::proportional(12.0), th.text_weak);
-                    if resp.double_clicked() || resp.clicked() {
+                    if resp.clicked() {
                         self.actions.push(Action::Open(d.mount.clone()));
                     }
                     if resp.middle_clicked() {
@@ -172,7 +172,8 @@ impl App {
             self.tab().click(vi, m.command, m.shift);
             self.info = None;
         }
-        if resp.double_clicked() {
+        // Both clicks must hit this item (egui only checks the time).
+        if crate::clickguard::double_clicked(resp, &e.path) {
             self.actions.push(Action::Open(e.path.clone()));
         }
         if resp.middle_clicked() && e.is_dir {
@@ -201,8 +202,22 @@ impl App {
         }
     }
 
-    /// The empty space behind the items: clear selection, folder menu, rubber band, drops.
-    fn background(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect, item_rects: &dyn Fn(Rect) -> Vec<usize>) {
+    /// Files let go over the empty space go into the current folder. Call it
+    /// after the items: egui's `contains_pointer` is true for every widget
+    /// under the pointer, so whoever asks first takes the payload. A folder
+    /// tile has to get it before the background behind it does.
+    fn background_drop(&mut self, ctx: &egui::Context, bg: &egui::Response) {
+        if let Some(d) = self.tab_ref().loc.folder().map(Path::to_path_buf) {
+            if let Some(p) = bg.dnd_release_payload::<DragFiles>() {
+                let copy = ctx.input(|i| i.modifiers.ctrl);
+                self.actions.push(Action::DropOn { target: d, paths: p.0.clone(), copy });
+            }
+        }
+    }
+
+    /// The empty space behind the items: clear selection, folder menu, rubber
+    /// band. Drops go through [`Self::background_drop`] after the items.
+    fn background(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect, item_rects: &dyn Fn(Rect) -> Vec<usize>) -> egui::Response {
         let th = self.theme;
         let bg = ui.interact(rect, egui::Id::new(("files-bg", self.active)), Sense::click_and_drag());
         let m = ctx.input(|i| i.modifiers);
@@ -215,11 +230,6 @@ impl App {
         if bg.secondary_clicked() {
             self.tab().selected.clear();
             self.actions.push(Action::BackgroundMenu { extended: m.shift });
-        }
-        if let Some(d) = self.tab_ref().loc.folder().map(Path::to_path_buf) {
-            if let Some(p) = bg.dnd_release_payload::<DragFiles>() {
-                self.actions.push(Action::DropOn { target: d, paths: p.0.clone(), copy: m.ctrl });
-            }
         }
         // Rubber band, kept in content coordinates so it survives scrolling.
         let origin = rect.min;
@@ -254,6 +264,7 @@ impl App {
                 self.tab().band = None;
             }
         }
+        bg
     }
 
     // ------------------------------------------------------------ grid
@@ -341,7 +352,7 @@ impl App {
             let origin = ui.max_rect().min;
             let content = Rect::from_min_size(origin, vec2(avail, total_h.max(viewport.height())));
             let cell = |vi: usize| Rect::from_min_size(pos2((vi % cols) as f32 * cw, (vi / cols) as f32 * rh), vec2(cw - GAP, rh - GAP));
-            self.background(ui, ctx, content, &|band: Rect| (0..n).filter(|vi| cell(*vi).intersects(band)).collect());
+            let bg = self.background(ui, ctx, content, &|band: Rect| (0..n).filter(|vi| cell(*vi).intersects(band)).collect());
             let first = ((viewport.min.y / rh).floor().max(0.0) as usize) * cols;
             let last = ((((viewport.max.y / rh).ceil()) as usize + 1) * cols).min(n);
             let items: Vec<(usize, Entry)> = {
@@ -352,6 +363,7 @@ impl App {
                 let r = cell(vi).translate(origin.to_vec2());
                 self.tile(ui, ctx, r, thumb_h, vi, &e, parent_bytes);
             }
+            self.background_drop(ctx, &bg);
         });
         self.scroll = (out.state.offset.y, out.inner_rect.height());
         let _ = th;
@@ -631,7 +643,7 @@ impl App {
             let origin = ui.max_rect().min;
             let content = Rect::from_min_size(origin, vec2(width, total_h.max(viewport.height())));
             let row = |vi: usize| Rect::from_min_size(pos2(0.0, vi as f32 * ROW_H), vec2(w_name + w_date, ROW_H));
-            self.background(ui, ctx, content, &|band: Rect| (0..n).filter(|vi| row(*vi).intersects(band)).collect());
+            let bg = self.background(ui, ctx, content, &|band: Rect| (0..n).filter(|vi| row(*vi).intersects(band)).collect());
             let first = (viewport.min.y / ROW_H).floor().max(0.0) as usize;
             let last = (((viewport.max.y / ROW_H).ceil()) as usize + 1).min(n);
             let items: Vec<(usize, Entry)> = {
@@ -705,6 +717,7 @@ impl App {
                     resp.on_hover_text_at_pointer(tooltip_text(&e, None));
                 }
             }
+            self.background_drop(ctx, &bg);
         });
         self.scroll = (out.state.offset.y, out.inner_rect.height());
         if let Some((p, at)) = popup {
@@ -869,7 +882,7 @@ impl App {
                 if resp.clicked() {
                     p.toggle_pause();
                 }
-                if resp.double_clicked() {
+                if crate::clickguard::double_clicked(&resp, ("pane", &e.path)) {
                     self.actions.push(Action::Open(e.path.clone()));
                 }
                 if resp.hovered() {
@@ -927,7 +940,7 @@ impl App {
                         let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                         let ir = fit(r, s.x / s.y.max(1.0));
                         egui::Image::new((t.id(), ir.size())).corner_radius(8).paint_at(ui, ir);
-                        if resp.double_clicked() {
+                        if crate::clickguard::double_clicked(&resp, ("pane", &e.path)) {
                             self.actions.push(Action::Open(e.path.clone()));
                         }
                         ui.label(RichText::new(format!("{} × {}", s.x as u32, s.y as u32)).color(th.text_faint).small());

@@ -29,6 +29,27 @@ mod tags;
 mod treemap;
 pub use tags::LabelQuery;
 
+/// Frames painted between asking for a native menu and opening it. The
+/// right-click frame changes the selection after the side panel and status
+/// bar were drawn, so one more full frame has to reach the screen first or
+/// the menu sits over the old selection.
+pub const MENU_WAIT_FRAMES: u8 = 1;
+
+/// The shell's own (modal) menus; these wait for [`menu_step`].
+pub fn is_native_menu(a: &Action) -> bool {
+    matches!(a, Action::ContextMenu { .. } | Action::BackgroundMenu { .. })
+}
+
+/// One frame's step for a waiting native menu: what to open now, and what
+/// keeps waiting.
+pub fn menu_step<T>(pending: Option<(T, u8)>) -> (Option<T>, Option<(T, u8)>) {
+    match pending {
+        Some((a, 0)) => (Some(a), None),
+        Some((a, n)) => (None, Some((a, n - 1))),
+        None => (None, None),
+    }
+}
+
 pub enum Action {
     /// From trees' own right-click menu: an action over the menu's items,
     /// built only when clicked (a menu over 50k results doesn't clone them
@@ -122,6 +143,9 @@ pub struct App {
     pub pane_px: (i32, i32),
     pub pane_tex: Option<egui::TextureId>,
     pub actions: Vec<Action>,
+    /// A native context menu waiting to open, and how many more frames to
+    /// paint first (see [`menu_step`]).
+    pub menu_pending: Option<(Action, u8)>,
     pub clip: Option<(Vec<PathBuf>, bool)>,
     pub jobs: Vec<Arc<Progress>>,
     pub undo: Vec<Undo>,
@@ -269,6 +293,7 @@ impl App {
             pane_px: (640, 360),
             pane_tex: None,
             actions: Vec::new(),
+            menu_pending: None,
             clip: None,
             jobs: Vec::new(),
             undo: Vec::new(),
@@ -1956,6 +1981,19 @@ impl eframe::App for App {
         if self.hwnd == 0 {
             self.hwnd = App::hwnd_from(frame);
         }
+        // A native context menu runs its own modal loop. It opens at the
+        // start of a frame once the frames showing the new selection are on
+        // screen, and the window repaints as soon as it closes so selection,
+        // side panel, status and whatever was picked show without waiting for
+        // the mouse to move.
+        let (run, left) = menu_step(self.menu_pending.take());
+        self.menu_pending = left;
+        if let Some(a) = run {
+            self.apply(a, ctx);
+            ctx.request_repaint();
+        } else if self.menu_pending.is_some() {
+            ctx.request_repaint();
+        }
         self.feedback.load();
         self.poll(ctx);
         self.share_tick(ctx);
@@ -2050,6 +2088,12 @@ impl eframe::App for App {
             }
         }
         for a in std::mem::take(&mut self.actions) {
+            if is_native_menu(&a) {
+                // Not now: see menu_step.
+                self.menu_pending = Some((a, MENU_WAIT_FRAMES));
+                ctx.request_repaint();
+                continue;
+            }
             self.apply(a, ctx);
         }
         self.folders.end_frame();
@@ -2070,5 +2114,37 @@ impl eframe::App for App {
         if let Some(p) = &mut self.pane_player {
             p.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod menu_wait_tests {
+    use super::*;
+
+    #[test]
+    fn native_menus_wait_other_actions_do_not() {
+        assert!(is_native_menu(&Action::ContextMenu { extended: false }));
+        assert!(is_native_menu(&Action::BackgroundMenu { extended: true }));
+        assert!(!is_native_menu(&Action::Open(PathBuf::from("a"))));
+    }
+
+    #[test]
+    fn menu_opens_after_the_wait_frames() {
+        // Queued at the end of the right-click frame.
+        let mut pending = Some(("menu", MENU_WAIT_FRAMES));
+        let mut frames = 0;
+        loop {
+            let (run, left) = menu_step(pending.take());
+            pending = left;
+            if let Some(a) = run {
+                assert_eq!(a, "menu");
+                break;
+            }
+            frames += 1;
+            assert!(frames < 10, "menu never opened");
+        }
+        assert_eq!(frames, MENU_WAIT_FRAMES as usize);
+        assert!(MENU_WAIT_FRAMES >= 1, "the new selection must be painted before the menu opens");
+        assert_eq!(menu_step::<&str>(None), (None, None));
     }
 }

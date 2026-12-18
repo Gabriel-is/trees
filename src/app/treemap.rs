@@ -602,7 +602,9 @@ impl App {
                         _ => None,
                     };
                     let tpath = target.as_ref().map(|(_, nm)| nm.iter().fold(root.clone(), |p, x| p.join(x)));
-                    if resp.double_clicked() {
+                    // Both clicks must hit the same card or row: one canvas
+                    // response covers them all, and egui only checks the time.
+                    if crate::clickguard::double_clicked(&resp, ("treemap", &tpath)) {
                         if let (Some((n, nm)), Some(tp)) = (&target, &tpath) {
                             let is_root = row.is_none() && c.parent.is_none();
                             if n.is_dir && !n.aggregate && !n.unseen && !is_root {
