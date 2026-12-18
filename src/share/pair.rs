@@ -179,6 +179,11 @@ pub fn answer(hub: &Hub, peer_id: &str, accept: bool) {
         return;
     }
     let p = slot.take().unwrap();
+    if !accept && p.incoming {
+        if let Ok(mut g) = hub.guard.lock() {
+            g.pair_declined(p.ip, Instant::now());
+        }
+    }
     if let (true, false, Stage::Confirm { key, .. }) = (accept, p.expired(), p.stage) {
         if let Ok(mut peers) = hub.peers.lock() {
             peers.add(Peer { id: p.peer_id, name: p.name, key });
@@ -262,6 +267,9 @@ pub fn on_hello(hub: &Hub, args: &Value, ip: IpAddr) -> Result<Value, Refusal> {
     let me = hub.peers.lock().map(|p| p.me()).unwrap_or_default();
     if !id_ok(id) || id == me {
         return Err((400, "bad pairing request".into()));
+    }
+    if hub.guard.lock().is_ok_and(|g| g.pair_quiet(ip, Instant::now())) {
+        return Err((409, "pairing was cancelled on that computer; try again later".into()));
     }
     let mut slot = hub.pairing.lock().map_err(|_| (500, "busy".to_string()))?;
     if slot.as_ref().is_some_and(|p| !p.expired() && !(p.incoming && p.peer_id == id && p.ip == ip)) {

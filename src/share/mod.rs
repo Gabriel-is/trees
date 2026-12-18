@@ -176,7 +176,13 @@ impl Hub {
 #[derive(Default)]
 pub struct Guard {
     seen: HashMap<IpAddr, Strikes>,
+    /// Addresses whose pairing request was cancelled here: no new pairing
+    /// prompts from them for a while (no popping up the dialog again and again).
+    pair_quiet: HashMap<IpAddr, Instant>,
 }
+
+/// How long a cancelled pairing keeps that address from asking again.
+pub const PAIR_QUIET: Duration = Duration::from_secs(600);
 
 struct Strikes {
     fails: u32,
@@ -189,6 +195,15 @@ pub const WINDOW: Duration = Duration::from_secs(600);
 pub const LOCKOUT: Duration = Duration::from_secs(600);
 
 impl Guard {
+    pub fn pair_declined(&mut self, ip: IpAddr, now: Instant) {
+        self.pair_quiet.retain(|_, t| now < *t);
+        self.pair_quiet.insert(ip, now + PAIR_QUIET);
+    }
+
+    pub fn pair_quiet(&self, ip: IpAddr, now: Instant) -> bool {
+        self.pair_quiet.get(&ip).is_some_and(|t| now < *t)
+    }
+
     pub fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
         self.seen.get(&ip).and_then(|s| s.locked_until).is_some_and(|t| now < t)
     }
@@ -916,6 +931,9 @@ mod tests {
         confirm_both(&a, &b, false);
         assert!(!t.join().unwrap());
         assert!(a.peers.lock().unwrap().list().is_empty() && b.peers.lock().unwrap().list().is_empty());
+        // And that address can't pop the prompt up again right away.
+        let again = serde_json::json!({"id": a.peers.lock().unwrap().me(), "commit": pair::hex(&[1u8; 32])});
+        assert_eq!(pair::on_hello(&b, &again, "127.0.0.1".parse().unwrap()).unwrap_err().0, 409);
         sa.unblock();
         sb.unblock();
         std::fs::remove_dir_all(&d).ok();
