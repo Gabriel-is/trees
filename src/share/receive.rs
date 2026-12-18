@@ -190,6 +190,8 @@ fn run(t: &Transfer, hub: &Hub) -> Result<PathBuf, String> {
         Plan::Complete => return super::finish_part(&t.part, &t.dir, &t.offer.name).map_err(|e| format!("!couldn't save: {e}")),
         Plan::From(n) => n,
     };
+    // Hold the space for the rest, next to other receives and uploads.
+    let mut held = hub.reserve(total - from).ok_or_else(|| format!("!not enough free space in Downloads for {}", crate::entries::human_size(total - from)))?;
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout_read(Duration::from_secs(30)).build();
     let mut req = agent.get(&t.offer.url);
     if from > 0 {
@@ -230,6 +232,7 @@ fn run(t: &Transfer, hub: &Hub) -> Result<PathBuf, String> {
             }
         };
         f.write_all(&buf[..n]).map_err(|e| format!("!can't write in Downloads: {e}"))?;
+        held.wrote(n as u64);
         at += n as u64;
         t.got.store(at, Ordering::Relaxed);
         if shown.elapsed() > Duration::from_millis(150) {

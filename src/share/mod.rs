@@ -32,13 +32,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub mod discover;
+pub mod http;
 pub mod links;
 pub mod pages;
+pub mod pair;
 pub mod receive;
 pub mod server;
 
 pub use discover::Device;
 pub use links::Link;
+pub use pair::{PairView, Peer};
 pub use receive::{Offer, Transfer, TState};
 
 /// The first port tried (the next free one up to +9 if it's taken).
@@ -60,6 +63,46 @@ pub struct Hub {
     pub repaint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Requests are only answered while this is on.
     pub on: AtomicBool,
+    /// This trees' id and the trees it has paired with.
+    pub peers: Mutex<pair::Peers>,
+    /// A pairing waiting for its codes to be compared (one at a time).
+    pub pairing: Mutex<Option<pair::Pairing>>,
+    /// Nonces of signed offers already taken (no replays).
+    pub seen_nonces: Mutex<pair::Seen>,
+    /// Bytes promised to uploads and receives still being written, so
+    /// several at once can't together fill the Downloads drive.
+    pub reserved: Mutex<u64>,
+    /// Tests: pretend the Downloads drive has this much free.
+    #[cfg(test)]
+    pub fake_free: Mutex<Option<u64>>,
+}
+
+/// Space held for one upload or receive; shrinks as it's written and is
+/// given back when dropped.
+pub struct Reservation<'a> {
+    hub: &'a Hub,
+    left: u64,
+}
+
+impl Reservation<'_> {
+    pub fn wrote(&mut self, n: u64) {
+        let d = n.min(self.left);
+        if d > 0 {
+            self.left -= d;
+            if let Ok(mut r) = self.hub.reserved.lock() {
+                *r = r.saturating_sub(d);
+            }
+        }
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let left = std::mem::take(&mut self.left);
+        if let Ok(mut r) = self.hub.reserved.lock() {
+            *r = r.saturating_sub(left);
+        }
+    }
 }
 
 impl Hub {
@@ -74,7 +117,34 @@ impl Hub {
             notes: Mutex::new(Vec::new()),
             repaint: Mutex::new(None),
             on: AtomicBool::new(true),
+            peers: Mutex::new(pair::Peers::in_memory()),
+            pairing: Mutex::new(None),
+            seen_nonces: Mutex::new(pair::Seen::new()),
+            reserved: Mutex::new(0),
+            #[cfg(test)]
+            fake_free: Mutex::new(None),
         }
+    }
+
+    /// Free space on the Downloads drive.
+    pub fn free(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(f) = self.fake_free.lock().ok().and_then(|f| *f) {
+            return f;
+        }
+        free_space(&self.downloads).unwrap_or(0)
+    }
+
+    /// Holds `len` bytes on the Downloads drive if they fit next to what's
+    /// already held (leaving `UPLOAD_RESERVE` free).
+    pub fn reserve(&self, len: u64) -> Option<Reservation<'_>> {
+        let mut r = self.reserved.lock().ok()?;
+        let free = self.free();
+        if !upload_fits(len.checked_add(*r)?, free) {
+            return None;
+        }
+        *r += len;
+        Some(Reservation { hub: self, left: len })
     }
 
     pub fn key(&self) -> String {
@@ -219,6 +289,40 @@ pub fn safe_name(raw: &str) -> String {
     if s.is_empty() { "file".into() } else { s }
 }
 
+/// Characters that reorder text (RIGHT-TO-LEFT OVERRIDE and friends): a name
+/// with them can show `exe.txt` for a file that is really `.exe`.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+}
+
+/// Phone uploads stream into `.<12 hex>.trees-upload` in Downloads first.
+pub const UPLOAD_PART_EXT: &str = ".trees-upload";
+
+/// One of our own upload part files (by its exact name shape).
+pub fn is_upload_part(name: &str) -> bool {
+    name.strip_prefix('.').and_then(|n| n.strip_suffix(UPLOAD_PART_EXT)).is_some_and(|h| h.len() == 12 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+}
+
+/// Removes upload part files left in `dir` by a trees that was closed (or
+/// crashed) mid-upload. Only our own exact name shape, and only ones nothing
+/// has written to for an hour (a live upload writes every few seconds).
+pub fn sweep_upload_parts(dir: &Path, older_than: Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !is_upload_part(&name) {
+            continue;
+        }
+        let Ok(md) = e.metadata() else { continue };
+        let stale = md.is_file() && md.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= older_than);
+        if stale && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Claims a new name for `name` in `dir` (creating an empty file there so
 /// nobody else takes it) and returns it. Never an existing file.
 pub fn reserve_unique(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
@@ -270,7 +374,7 @@ pub fn upload_fits(len: u64, free: u64) -> bool {
 // ---------------------------------------------------------------- the app's hub
 
 struct Running {
-    server: Arc<tiny_http::Server>,
+    server: Arc<server::Server>,
     addr: SocketAddr,
     name: String,
     checked: Instant,
@@ -287,6 +391,9 @@ pub fn hub() -> Arc<Hub> {
     HUB.get_or_init(|| {
         let cfg = crate::settings::config_dir();
         let hub = Arc::new(Hub::new(links::LinkStore::load(cfg.join("share_links.json")), downloads_dir(), "", &computer_name()));
+        if let Ok(mut p) = hub.peers.lock() {
+            *p = pair::Peers::load(cfg.join("share_peers.json"));
+        }
         // Downloads that were stopped (or cut off by closing trees) come back paused.
         if let Ok(mut t) = TRANSFERS.lock() {
             for o in receive::load_unfinished(&cfg) {
@@ -335,7 +442,10 @@ pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) {
                 Ok((server, addr)) => {
                     hub.on.store(true, Ordering::SeqCst);
                     discover::start();
-                    discover::announce(&name, addr.port());
+                    discover::announce(&name, addr.port(), &hub.peers.lock().map(|p| p.me()).unwrap_or_default());
+                    // Parts of uploads cut off when trees last closed.
+                    let dl = hub.downloads.clone();
+                    std::thread::spawn(move || sweep_upload_parts(&dl, Duration::from_secs(3600)));
                     *run = Some(Running { server, addr, name, checked: Instant::now() });
                     *PROBLEM.lock().unwrap() = None;
                 }
@@ -345,7 +455,7 @@ pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) {
         (true, true) => {
             let r = run.as_mut().unwrap();
             if r.name != name {
-                discover::announce(&name, r.addr.port());
+                discover::announce(&name, r.addr.port(), &hub.peers.lock().map(|p| p.me()).unwrap_or_default());
                 r.name = name;
             }
             // The router may hand out a new address: follow it.
@@ -384,7 +494,7 @@ pub fn shutdown() {
 }
 
 /// Starts the server on `ip` (the first free port from `PORT`).
-pub fn start(hub: Arc<Hub>, ip: IpAddr) -> anyhow::Result<(Arc<tiny_http::Server>, SocketAddr)> {
+pub fn start(hub: Arc<Hub>, ip: IpAddr) -> anyhow::Result<(Arc<server::Server>, SocketAddr)> {
     let mut last = None;
     for port in PORT..PORT + 10 {
         match server::serve(hub.clone(), SocketAddr::new(ip, port)) {
@@ -490,8 +600,9 @@ pub fn save_unfinished() {
     receive::save_unfinished(&crate::settings::config_dir(), &list);
 }
 
-/// Sends `path` to another trees: makes a link for it and offers it there.
-/// Runs in the background; the outcome comes back as a note.
+/// Sends `path` to another trees. Runs in the background; the outcome comes
+/// back as a note. The first time, the two trees pair (both screens show a
+/// code to compare); the home key is never sent.
 pub fn send_to(path: &Path, device_id: &str) {
     let hub = hub();
     let Some(dev) = discover::find(device_id) else {
@@ -502,34 +613,81 @@ pub fn send_to(path: &Path, device_id: &str) {
         hub.note("Turn on Tools → Share on home network first".into());
         return;
     };
-    let link = match create_link(path, Some(dev.name.clone())) {
-        Ok(l) => l,
-        Err(e) => {
-            hub.note(e);
-            return;
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let msg = match send_flow(&hub, &base, &dev, &path) {
+            Ok(()) => format!("Sent to {}: waiting for them to accept", dev.name),
+            Err(e) => format!("Couldn't send to {}: {e}", dev.name),
+        };
+        hub.note(msg);
+    });
+}
+
+/// Pair if needed, make sure it's really the paired device, then make the
+/// link and post the signed offer. Blocking.
+pub fn send_flow(hub: &Hub, base: &str, dev: &Device, path: &Path) -> Result<(), String> {
+    if !pair::id_ok(&dev.peer_id) {
+        return Err("it runs an older trees that can't pair; update it".into());
+    }
+    let known = hub.peers.lock().ok().and_then(|p| p.get(&dev.peer_id));
+    let fresh = known.is_none();
+    let peer = match known {
+        Some(p) => p,
+        None => {
+            pair::start_outgoing(hub, dev.addr, &dev.peer_id, &dev.name)?;
+            if !pair::wait_for_answer(hub, &dev.peer_id) {
+                return Err("pairing was cancelled".into());
+            }
+            hub.peers.lock().ok().and_then(|p| p.get(&dev.peer_id)).ok_or("pairing was cancelled")?
         }
+    };
+    // Right after pairing, the other person may still be comparing codes.
+    let until = Instant::now() + if fresh { pair::PAIR_TTL } else { Duration::ZERO };
+    let nonce = loop {
+        match pair::challenge(hub, dev.addr, &peer) {
+            Ok(n) => break n,
+            Err(pair::ProveError::NotPaired) if Instant::now() < until => std::thread::sleep(Duration::from_secs(2)),
+            Err(pair::ProveError::NotPaired) if fresh => return Err("they didn't press Pair".into()),
+            Err(pair::ProveError::NotPaired) => {
+                return Err("it doesn't know this computer any more; it was paired again or reset. Forget it under Tools → Shared links and send again".into())
+            }
+            Err(pair::ProveError::Failed(e)) => return Err(e),
+        }
+    };
+    let link = {
+        let mut l = hub.links.lock().map_err(|_| "busy".to_string())?;
+        l.create(path, links::DEFAULT_TTL_SECS, links::now_secs(), Some(dev.name.clone()))?
     };
     let body = serde_json::json!({
         "from": hub.name(),
         "name": link.name,
         "size": link.size,
-        "url": format!("{}/file", link_url(&base, &link.token)),
+        "url": format!("{}/file", link_url(base, &link.token)),
     });
-    let key = hub.key();
-    std::thread::spawn(move || {
-        let r = ureq::post(&format!("http://{}/api/offer", dev.addr))
-            .set(server::KEY_HEADER, &key)
-            .set("Content-Type", "application/json")
-            .timeout(Duration::from_secs(8))
-            .send_string(&body.to_string());
-        let msg = match r {
-            Ok(_) => format!("Sent to {}: waiting for them to accept", dev.name),
-            Err(ureq::Error::Status(401, _)) => format!("{} uses a different home key. Put the same key on both (Tools → Shared links → Home key)", dev.name),
-            Err(ureq::Error::Status(429, _)) => format!("{} is refusing for a while after wrong keys", dev.name),
-            Err(e) => format!("{} didn't answer: {e}", dev.name),
-        };
-        hub.note(msg);
-    });
+    pair::post_offer(hub, dev.addr, &peer, &nonce, &body).inspect_err(|_| {
+        if let Ok(mut l) = hub.links.lock() {
+            l.revoke(&link.token);
+        }
+    })
+}
+
+/// A pairing waiting for the person to compare codes.
+pub fn pairing() -> Option<PairView> {
+    pair::view(&hub())
+}
+
+pub fn answer_pairing(peer_id: &str, accept: bool) {
+    pair::answer(&hub(), peer_id, accept);
+}
+
+pub fn paired() -> Vec<Peer> {
+    hub().peers.lock().map(|p| p.list()).unwrap_or_default()
+}
+
+pub fn forget_peer(id: &str) {
+    if let Ok(mut p) = hub().peers.lock() {
+        p.remove(id);
+    }
 }
 
 #[cfg(test)]
@@ -621,6 +779,193 @@ mod tests {
         assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"theirs");
         assert_eq!(std::fs::read(&out).unwrap(), b"mine");
         assert!(!part.exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn test_hub(dir: &Path, key: &str, name: &str) -> (Arc<Hub>, Arc<server::Server>, SocketAddr) {
+        let hub = Arc::new(Hub::new(links::LinkStore::load(dir.join(format!("{name}-links.json"))), dir.join(format!("{name}-Downloads")), key, name));
+        let (server, addr) = server::serve(hub.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        (hub, server, addr)
+    }
+
+    fn device_for(hub: &Hub, addr: SocketAddr, name: &str) -> Device {
+        Device { id: "dev".into(), name: name.into(), addr, fullname: format!("{name}._trees._tcp.local."), peer_id: hub.peers.lock().unwrap().me() }
+    }
+
+    /// Answers both prompts once both show a code; returns the codes.
+    fn confirm_both(a: &Hub, b: &Hub, accept: bool) -> (String, String) {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let (Some(va), Some(vb)) = (pair::view(a), pair::view(b)) {
+                assert!(!va.incoming && vb.incoming);
+                pair::answer(a, &va.peer_id, accept);
+                pair::answer(b, &vb.peer_id, accept);
+                return (va.code, vb.code);
+            }
+            assert!(Instant::now() < until, "no pairing prompt");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Review S1: Send to pairs once (same code on both screens), then
+    /// proves the device and signs the offer. The home key never goes out.
+    #[test]
+    fn send_to_pairs_once_and_never_sends_the_home_key() {
+        let d = test_dir("pairing");
+        let (a, sa, addr_a) = test_hub(&d, "AAAAKEY234", "Desk");
+        let (b, sb, addr_b) = test_hub(&d, "BBBBKEY234", "Mac mini");
+        let file = d.join("clip.mp4");
+        std::fs::write(&file, b"frames").unwrap();
+        let base = format!("http://{addr_a}");
+        let dev_b = device_for(&b, addr_b, "Mac mini");
+
+        // First send: pairing.
+        let t = std::thread::spawn({
+            let (a, base, dev_b, file) = (a.clone(), base.clone(), dev_b.clone(), file.clone());
+            move || send_flow(&a, &base, &dev_b, &file)
+        });
+        let (ca, cb) = confirm_both(&a, &b, true);
+        assert_eq!(ca, cb, "both screens show the same code");
+        assert_eq!(ca.len(), 7);
+        t.join().unwrap().unwrap();
+        let offers = b.offers.lock().unwrap().clone();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].from, "Desk", "the name confirmed when pairing");
+        assert_eq!(offers[0].name, "clip.mp4");
+        let ka = a.peers.lock().unwrap().get(&dev_b.peer_id).unwrap().key;
+        let kb = b.peers.lock().unwrap().get(&a.peers.lock().unwrap().me()).unwrap().key;
+        assert_eq!(ka, kb);
+
+        // Second send: no prompt.
+        b.offers.lock().unwrap().clear();
+        send_flow(&a, &base, &dev_b, &file).unwrap();
+        assert_eq!(b.offers.lock().unwrap().len(), 1);
+        assert!(pair::view(&a).is_none() && pair::view(&b).is_none());
+
+        // A replayed signed offer is refused.
+        let peer = a.peers.lock().unwrap().get(&dev_b.peer_id).unwrap();
+        let nonce = pair::challenge(&a, addr_b, &peer).unwrap();
+        let body = serde_json::json!({"name": "x", "size": 1, "url": format!("{base}/s/{}/file", links::new_token())});
+        pair::post_offer(&a, addr_b, &peer, &nonce, &body).unwrap();
+        assert!(pair::post_offer(&a, addr_b, &peer, &nonce, &body).is_err(), "replay");
+
+        // Someone else announcing as the Mac mini (same id, their own server)
+        // can't prove it, and gets no link.
+        let (c, sc, addr_c) = test_hub(&d, "CCCCKEY234", "Mac mini");
+        let mut fake = dev_b.clone();
+        fake.addr = addr_c;
+        let links_before = a.links.lock().unwrap().live(links::now_secs()).len();
+        assert!(send_flow(&a, &base, &fake, &file).is_err());
+        assert_eq!(a.links.lock().unwrap().live(links::now_secs()).len(), links_before, "no link for an impostor");
+        assert!(c.offers.lock().unwrap().is_empty());
+
+        sa.unblock();
+        sb.unblock();
+        sc.unblock();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Review S1: whatever a fake device answers, it never sees the home key.
+    #[test]
+    fn a_fake_device_never_sees_the_home_key() {
+        use std::io::{Read, Write};
+        let d = test_dir("fake-device");
+        let (a, sa, addr_a) = test_hub(&d, "AAAAKEY234", "Desk");
+        let file = d.join("x.bin");
+        std::fs::write(&file, b"x").unwrap();
+        // A "device" that records everything and answers like a trees would
+        // to a hello, then refuses.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fake_addr = l.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let rec = seen.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten().take(4) {
+                let mut c = c;
+                c.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = c.read(&mut buf).unwrap_or(0);
+                rec.lock().unwrap().extend_from_slice(&buf[..n]);
+                let _ = c.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let dev = Device { id: "f".into(), name: "Gabe's Laptop".into(), addr: fake_addr, fullname: "x".into(), peer_id: links::new_token() };
+        assert!(send_flow(&a, &format!("http://{addr_a}"), &dev, &file).is_err());
+        let got = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        assert!(got.contains("/api/pair/hello"), "{got}");
+        assert!(!got.contains("AAAAKEY234") && !got.contains(server::KEY_HEADER), "{got}");
+        assert!(a.links.lock().unwrap().live(links::now_secs()).is_empty());
+        sa.unblock();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Cancel on either side: nothing is stored.
+    #[test]
+    fn a_cancelled_pairing_stores_nothing() {
+        let d = test_dir("pair-cancel");
+        let (a, sa, _) = test_hub(&d, "AAAAKEY234", "Desk");
+        let (b, sb, addr_b) = test_hub(&d, "BBBBKEY234", "Laptop");
+        let dev_b = device_for(&b, addr_b, "Laptop");
+        let t = std::thread::spawn({
+            let (a, dev_b) = (a.clone(), dev_b.clone());
+            move || {
+                pair::start_outgoing(&a, dev_b.addr, &dev_b.peer_id, &dev_b.name).unwrap();
+                pair::wait_for_answer(&a, &dev_b.peer_id)
+            }
+        });
+        confirm_both(&a, &b, false);
+        assert!(!t.join().unwrap());
+        assert!(a.peers.lock().unwrap().list().is_empty() && b.peers.lock().unwrap().list().is_empty());
+        sa.unblock();
+        sb.unblock();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A reveal that doesn't match the hello's commitment ends the pairing.
+    #[test]
+    fn a_pairing_reveal_must_match_its_commitment() {
+        let d = test_dir("pair-commit");
+        let (b, sb, _) = test_hub(&d, "BBBBKEY234", "Laptop");
+        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        let id = links::new_token();
+        let hello = serde_json::json!({"id": id, "name": "Evil", "commit": pair::hex(&[7u8; 32])});
+        pair::on_hello(&b, &hello, ip).unwrap();
+        // Someone else can't start another meanwhile.
+        assert_eq!(pair::on_hello(&b, &serde_json::json!({"id": links::new_token(), "commit": pair::hex(&[1u8; 32])}), ip).unwrap_err().0, 409);
+        assert!(pair::on_reveal(&b, &serde_json::json!({"id": id, "pub": pair::hex(&[9u8; 32])}), ip).is_err());
+        assert!(pair::view(&b).is_none());
+        sb.unblock();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn upload_parts_are_recognised_and_only_stale_ones_swept() {
+        assert!(is_upload_part(".0123456789ab.trees-upload"));
+        assert!(!is_upload_part("0123456789ab.trees-upload"));
+        assert!(!is_upload_part(".0123456789AB.trees-upload"));
+        assert!(!is_upload_part(".holiday.trees-upload"));
+        assert!(!is_upload_part("photo.jpg"));
+        let d = test_dir("sweep");
+        std::fs::write(d.join(".0123456789ab.trees-upload"), b"part").unwrap();
+        std::fs::write(d.join("mine.trees-upload"), b"user file").unwrap();
+        assert_eq!(sweep_upload_parts(&d, Duration::from_secs(3600)), 0, "fresh parts stay");
+        assert_eq!(sweep_upload_parts(&d, Duration::ZERO), 1);
+        assert!(d.join("mine.trees-upload").exists(), "other names are never touched");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn reservations_add_up_and_are_given_back() {
+        let d = test_dir("reserve");
+        let hub = Hub::new(links::LinkStore::load(d.join("l.json")), d.join("dl"), "K", "n");
+        *hub.fake_free.lock().unwrap() = Some(UPLOAD_RESERVE + 100);
+        let mut r1 = hub.reserve(60).unwrap();
+        assert!(hub.reserve(60).is_none());
+        r1.wrote(30);
+        assert_eq!(*hub.reserved.lock().unwrap(), 30);
+        drop(r1);
+        assert_eq!(*hub.reserved.lock().unwrap(), 0);
+        assert!(hub.reserve(100).is_some());
         std::fs::remove_dir_all(&d).ok();
     }
 }
