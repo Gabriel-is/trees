@@ -36,6 +36,15 @@ pub struct Query {
     pub fav: bool,
     /// Lower-cased folder names: some folder on the way down must contain one.
     pub within: Vec<String>,
+    /// Negated filters (`-type:video`, `-ext:mkv`, `-in:node_modules`,
+    /// `-size:>1gb`, `-modified:<7d`): items matching any of them are left out.
+    pub not_kinds: Vec<Kind>,
+    pub not_exts: Vec<String>,
+    pub not_within: Vec<String>,
+    /// Inclusive byte ranges to leave out.
+    pub not_sizes: Vec<(Option<u64>, Option<u64>)>,
+    /// [after, before) date ranges to leave out.
+    pub not_dates: Vec<(Option<i64>, Option<i64>)>,
     /// Tokens that didn't make sense ("size:huge"), for a hint.
     pub problems: Vec<String>,
 }
@@ -283,7 +292,45 @@ impl Query {
                 continue;
             }
             let low = v.to_lowercase();
-            let ok = match key.as_str() {
+            let ok = if t.neg {
+                // Review C2: "-ext:mkv" used to mean "only mkv". Parse the
+                // filter on its own, then turn it into a leave-out rule.
+                let mut sub = Query::default();
+                apply_key(&mut sub, key, v, low, now) && q.leave_out(sub)
+            } else {
+                apply_key(&mut q, key, v, low, now)
+            };
+            if !ok {
+                q.problems.push(format!("{}{key}:{v}", if t.neg { "-" } else { "" }));
+            }
+        }
+        q
+    }
+
+    /// Move a parsed filter's conditions into the leave-out lists. False
+    /// for the ones that need the label store (tags, people, favourites):
+    /// those can't be left out yet, so the box shows them as not understood
+    /// instead of quietly searching for them.
+    fn leave_out(&mut self, sub: Query) -> bool {
+        if !sub.tags.is_empty() || !sub.people.is_empty() || sub.fav {
+            return false;
+        }
+        self.not_kinds.extend(sub.kinds);
+        self.not_exts.extend(sub.exts);
+        self.not_within.extend(sub.within);
+        if sub.min_size.is_some() || sub.max_size.is_some() {
+            self.not_sizes.push((sub.min_size, sub.max_size));
+        }
+        if sub.after.is_some() || sub.before.is_some() {
+            self.not_dates.push((sub.after, sub.before));
+        }
+        true
+    }
+}
+
+/// Apply one `key:value` filter to `q`; false when the value makes no sense.
+fn apply_key(q: &mut Query, key: &str, v: &str, low: String, now: i64) -> bool {
+            match key {
                 "type" | "kind" | "is" => {
                     if key == "is" && matches!(low.as_str(), "fav" | "favs" | "favorite" | "favourite") {
                         q.fav = true;
@@ -376,13 +423,10 @@ impl Query {
                     true
                 }
                 _ => false,
-            };
-            if !ok {
-                q.problems.push(format!("{key}:{v}"));
             }
-        }
-        q
-    }
+}
+
+impl Query {
 
     /// Nothing to search for (a lone -word would list everything).
     pub fn is_empty(&self) -> bool {
@@ -432,7 +476,7 @@ impl Query {
         if is_dir && self.folders_excluded() {
             return false;
         }
-        if self.words.is_empty() && self.phrases.is_empty() && self.exclude.is_empty() && self.kinds.is_empty() && self.exts.is_empty() {
+        if self.words.is_empty() && self.phrases.is_empty() && self.exclude.is_empty() && self.kinds.is_empty() && self.exts.is_empty() && self.not_kinds.is_empty() && self.not_exts.is_empty() {
             return true;
         }
         let lower;
@@ -446,12 +490,16 @@ impl Query {
         if !self.words.iter().all(|w| has(w)) || !self.phrases.iter().all(|p| n.contains(p.as_str())) || self.exclude.iter().any(|w| has(w)) {
             return false;
         }
-        if !self.kinds.is_empty() || !self.exts.is_empty() {
+        if !self.kinds.is_empty() || !self.exts.is_empty() || !self.not_kinds.is_empty() || !self.not_exts.is_empty() {
             let ext = if is_dir { String::new() } else { entries::ext_of(name) };
-            if !self.kinds.is_empty() && !self.kinds.contains(&entries::kind_of(&ext, is_dir)) {
+            let kind = entries::kind_of(&ext, is_dir);
+            if !self.kinds.is_empty() && !self.kinds.contains(&kind) {
                 return false;
             }
             if !self.exts.is_empty() && !self.exts.iter().any(|e| *e == ext) {
+                return false;
+            }
+            if self.not_kinds.contains(&kind) || (!is_dir && self.not_exts.iter().any(|e| *e == ext)) {
                 return false;
             }
         }
@@ -468,11 +516,21 @@ impl Query {
                 return false;
             }
         }
+        // Folders have no size of their own here, so size ranges leave out files only.
+        if !f.is_dir && self.not_sizes.iter().any(|(lo, hi)| lo.is_none_or(|m| f.size >= m) && hi.is_none_or(|m| f.size <= m)) {
+            return false;
+        }
+        if let Some(t) = f.modified {
+            if self.not_dates.iter().any(|(a, b)| a.is_none_or(|a| t >= a) && b.is_none_or(|b| t < b)) {
+                return false;
+            }
+        }
         true
     }
 
     fn matches_within(&self, rel_dir: &Path) -> bool {
-        self.within.iter().all(|w| rel_dir.components().any(|c| c.as_os_str().to_string_lossy().to_lowercase().contains(w.as_str())))
+        let has = |w: &String| rel_dir.components().any(|c| c.as_os_str().to_string_lossy().to_lowercase().contains(w.as_str()));
+        self.within.iter().all(has) && !self.not_within.iter().any(has)
     }
 }
 
@@ -496,7 +554,8 @@ pub fn hints(text: &str, tags: &[String], people: &[String], folders: &[String],
     if text.chars().filter(|c| *c == '"').count() % 2 == 1 {
         return Vec::new();
     }
-    let cut = text.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    // Step over the whole space char: a no-break or ideographic space is more than one byte.
+    let cut = text.char_indices().rev().find(|(_, c)| c.is_whitespace()).map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
     let (before, last) = text.split_at(cut);
     let (neg, last) = match last.strip_prefix('-') {
         Some(rest) => ("-", rest),
@@ -580,6 +639,63 @@ mod tests {
         // A lone dash is a word, an unclosed quote runs to the end.
         assert_eq!(tokens("- x")[0].value, "-");
         assert_eq!(tokens("\"open end")[0].value, "open end");
+    }
+
+    #[test]
+    fn negated_filters_leave_out() {
+        // Review C2 / hunt A A4: every keyed token, negated, must exclude.
+        let root = Path::new("");
+        let nm = PathBuf::from("app/node_modules/x");
+        let src = PathBuf::from("app/src");
+        let gb = 1u64 << 30;
+        let q = Query::parse("size:>1gb -ext:mkv", NOW);
+        assert!(q.problems.is_empty());
+        assert!(!q.matches(&f("big.mkv", root, 2 * gb, NOW)), "-ext:mkv leaves mkv out");
+        assert!(q.matches(&f("big.mp4", root, 2 * gb, NOW)));
+        assert!(!q.matches(&f("small.mp4", root, 10, NOW)), "the positive size filter still holds");
+        let q = Query::parse("*.js -in:node_modules", NOW);
+        assert!(!q.matches(&f("a.js", &nm, 1, NOW)));
+        assert!(q.matches(&f("a.js", &src, 1, NOW)));
+        let q = Query::parse("clip -type:video", NOW);
+        assert!(!q.matches(&f("clip.mp4", root, 1, NOW)));
+        assert!(q.matches(&f("clip.txt", root, 1, NOW)));
+        let q = Query::parse("clip -type:folder", NOW);
+        assert!(!q.matches(&Facts { name: "clip", rel_dir: root, size: 0, modified: Some(NOW), is_dir: true }));
+        assert!(q.matches(&f("clip.txt", root, 1, NOW)));
+        let q = Query::parse("clip -size:>1gb", NOW);
+        assert!(!q.matches(&f("clip.mp4", root, 2 * gb, NOW)));
+        assert!(q.matches(&f("clip.mp4", root, gb, NOW)));
+        let q = Query::parse("clip -size:1mb..5mb", NOW);
+        assert!(!q.matches(&f("clip", root, 2 << 20, NOW)));
+        assert!(q.matches(&f("clip", root, 6 << 20, NOW)));
+        let q = Query::parse("clip -modified:<7d", NOW);
+        assert!(!q.matches(&f("clip", root, 1, NOW - 86_400)), "changed yesterday: left out");
+        assert!(q.matches(&f("clip", root, 1, NOW - 30 * 86_400)));
+        let q = Query::parse("clip -modified:2026", NOW);
+        assert!(!q.matches(&f("clip", root, 1, NOW)));
+        assert!(q.matches(&f("clip", root, 1, NOW - 2 * 365 * 86_400)));
+        let q = Query::parse("clip -ext:mp4,mkv -kind:image", NOW);
+        assert!(!q.matches(&f("clip.mkv", root, 1, NOW)) && !q.matches(&f("clip.jpg", root, 1, NOW)));
+        assert!(q.matches(&f("clip.txt", root, 1, NOW)));
+        // Not positive any more.
+        let q = Query::parse("clip -ext:mkv", NOW);
+        assert!(q.exts.is_empty() && q.kinds.is_empty() && q.within.is_empty());
+        // Labels can't be left out yet: shown as not understood, never searched for.
+        for t in ["-tag:x", "-person:ann", "-is:fav"] {
+            let q = Query::parse(&format!("clip {t}"), NOW);
+            assert!(q.tags.is_empty() && q.people.is_empty() && !q.fav, "{t}");
+            assert_eq!(q.problems, [t.trim_start_matches('-').to_string()].map(|s| format!("-{s}")), "{t}");
+        }
+        // A bad negated value is a problem too.
+        assert_eq!(Query::parse("-size:huge", NOW).problems, ["-size:huge"]);
+    }
+
+    #[test]
+    fn hints_after_a_wide_space() {
+        // A no-break or ideographic space is more than one byte: no panic.
+        for s in ["a\u{a0}ty", "a\u{3000}ty", "日本\u{3000}ext:"] {
+            let _ = hints(s, &[], &[], &[], NOW);
+        }
     }
 
     #[test]

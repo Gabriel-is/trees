@@ -61,8 +61,11 @@ pub fn marked_junk_dir(name_lower: &str) -> Option<&'static str> {
 pub fn skip_dir(path_lower: &str) -> bool {
     let p = path_lower.trim_end_matches('\\');
     // only at a drive root: x:\windows, x:\system volume information, x:\recovery …
-    if p.len() > 3 && p.as_bytes().get(1) == Some(&b':') && p[3..].find('\\').is_none() {
-        let top = &p[3..];
+    // `get(3..)`, not `[3..]`: byte 3 can sit inside a char ("c:é…").
+    if let (true, Some(top)) = (p.as_bytes().get(1) == Some(&b':'), p.get(3..).filter(|t| !t.is_empty())) {
+        if top.contains('\\') {
+            return false;
+        }
         return matches!(top, "windows" | "system volume information" | "recovery" | "$windows.~bt" | "$windows.~ws" | "$winreagent" | "config.msi" | "$sysreset" | "windows.old");
     }
     false

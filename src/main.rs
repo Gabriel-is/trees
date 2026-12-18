@@ -63,7 +63,8 @@ fn main() -> eframe::Result<()> {
     // `trees <folder>` opens that folder; a file opens its folder with it selected.
     // Real case, absolute, and without the `\\?\` prefix canonicalize adds on
     // Windows (it used to show in the address bar).
-    let start = std::env::args_os().nth(1).map(PathBuf::from).map(|p| labels::real_path(&p).unwrap_or(p));
+    // An empty argument (`trees ""`) is no argument: the saved tabs open.
+    let start = std::env::args_os().nth(1).filter(|a| !a.is_empty()).map(PathBuf::from).map(|p| labels::real_path(&p).unwrap_or(p));
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/trees.png")).ok();
     let mut viewport = eframe::egui::ViewportBuilder::default().with_title("trees").with_inner_size([1320.0, 840.0]).with_min_inner_size([720.0, 420.0]).with_drag_and_drop(true);
     if let Some(i) = icon {

@@ -188,7 +188,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
-        let settings = Settings::load();
+        let mut settings = Settings::load();
         let mut theme = Theme::named(&settings.theme, settings.dark);
         crate::theme::install_fonts(&cc.egui_ctx);
         // An Easter egg theme worn last time (TREES_OPEN_VIEW=egg:<id> for captures).
@@ -226,6 +226,8 @@ impl App {
 
         let mut tabs: Vec<Tab> = Vec::new();
         if let Some(p) = start {
+            // A one-off launch: don't let closing it replace the saved tabs.
+            settings.keep_saved_tabs = true;
             // A file: open its folder with the file selected.
             if p.is_dir() {
                 tabs.push(Tab::new(Location::Folder(p)));
@@ -2055,7 +2057,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.settings.tabs = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+        self.settings.tabs = self.settings.tabs_on_exit(self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect());
         self.settings.save();
         self.feedback.save();
         crate::share::shutdown();

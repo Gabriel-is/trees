@@ -71,6 +71,22 @@ pub struct Settings {
     pub share_key: String,
     /// This computer's name on the network; empty = the computer's name.
     pub share_name: String,
+    /// This run was started on one folder ("Open in trees", a shortcut):
+    /// closing it keeps the tabs saved from a normal run instead of
+    /// replacing them with that one folder. Not saved.
+    #[serde(skip)]
+    pub keep_saved_tabs: bool,
+}
+
+impl Settings {
+    /// The tabs to remember when trees closes with `open` showing.
+    pub fn tabs_on_exit(&self, open: Vec<PathBuf>) -> Vec<PathBuf> {
+        if self.keep_saved_tabs {
+            self.tabs.clone()
+        } else {
+            open
+        }
+    }
 }
 
 /// Which way the tree map grows: left to right, top down, or whichever
@@ -178,6 +194,7 @@ impl Default for Settings {
             share_on: false,
             share_key: String::new(),
             share_name: String::new(),
+            keep_saved_tabs: false,
         }
     }
 }
@@ -210,12 +227,157 @@ fn migrate_from_sift(old: &Path, new: &Path) {
     let _ = copy(old, new);
 }
 
+/// Set when settings.json is there but couldn't be read at all (locked,
+/// no permission): saving then would replace it with defaults, so don't.
+static SAVE_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What went wrong reading settings.json, for a message ("kept a copy at …").
+pub static LOAD_PROBLEM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Keep a copy of a settings file that couldn't be read in full, next to
+/// it, as `settings.json.bad-<date>`. Never overwrites an older copy.
+fn back_up(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let mut n = 1;
+    loop {
+        let b = path.with_file_name(if n == 1 { format!("{name}.bad-{stamp}") } else { format!("{name}.bad-{stamp}-{n}") });
+        // create_new: an existing backup is never touched.
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&b) {
+            Ok(mut f) => {
+                use std::io::Write;
+                return f.write_all(bytes).ok().map(|_| b);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(_) => return None,
+        }
+    }
+}
+
+fn parses(doc: &serde_json::Value) -> bool {
+    serde_json::from_value::<Settings>(doc.clone()).is_ok()
+}
+
+/// Put `value` at `doc[key]` if the whole document still parses; when it
+/// doesn't, go one level down (object keys, array items) and keep every part
+/// that does. What's dropped is listed in `bad` (falls back to the default).
+fn salvage(doc: &mut serde_json::Value, at: &[String], key: &str, value: serde_json::Value, bad: &mut Vec<String>) {
+    use serde_json::Value;
+    fn slot<'a>(doc: &'a mut Value, at: &[String]) -> &'a mut serde_json::Map<String, Value> {
+        let mut v = doc;
+        for k in at {
+            v = v.get_mut(k).expect("salvage path exists");
+        }
+        v.as_object_mut().expect("salvage path is an object")
+    }
+    let name = if at.is_empty() { key.to_string() } else { format!("{}.{key}", at.join(".")) };
+    let before = slot(doc, at).insert(key.to_string(), value.clone());
+    if parses(doc) {
+        return;
+    }
+    let restore = |doc: &mut Value| match &before {
+        Some(b) => {
+            slot(doc, at).insert(key.to_string(), b.clone());
+        }
+        None => {
+            slot(doc, at).remove(key);
+        }
+    };
+    match value {
+        Value::Object(m) => {
+            slot(doc, at).insert(key.to_string(), Value::Object(Default::default()));
+            if !parses(doc) {
+                restore(doc);
+                bad.push(name);
+                return;
+            }
+            let mut inner = at.to_vec();
+            inner.push(key.to_string());
+            for (k, v) in m {
+                salvage(doc, &inner, &k, v, bad);
+            }
+        }
+        Value::Array(items) => {
+            slot(doc, at).insert(key.to_string(), Value::Array(Vec::new()));
+            if !parses(doc) {
+                restore(doc);
+                bad.push(name);
+                return;
+            }
+            let mut dropped = 0;
+            for it in items {
+                let arr = slot(doc, at).get_mut(key).and_then(Value::as_array_mut).expect("array");
+                arr.push(it);
+                if !parses(doc) {
+                    slot(doc, at).get_mut(key).and_then(Value::as_array_mut).expect("array").pop();
+                    dropped += 1;
+                }
+            }
+            if dropped > 0 {
+                bad.push(format!("{dropped} item{} of {name}", if dropped == 1 { "" } else { "s" }));
+            }
+        }
+        _ => {
+            restore(doc);
+            bad.push(name);
+        }
+    }
+}
+
+/// Read settings leniently: a value this build can't read (a typo, or a
+/// newer trees' new option) falls back to its default on its own, and the
+/// rest is kept. Returns the settings and, when anything was lost, a note.
+/// The original file is copied to `settings.json.bad-<date>` first, since
+/// the next save writes the cleaned-up version.
+pub fn load_from(path: &Path) -> (Settings, Option<String>) {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), None),
+        Err(e) => {
+            SAVE_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+            return (Settings::default(), Some(format!("Couldn't read {} ({e}); settings won't be saved this time so it stays as it is.", path.display())));
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if let Ok(s) = serde_json::from_str::<Settings>(&text) {
+        return (s, None);
+    }
+    let kept = |what: &str| match back_up(path, &bytes) {
+        Some(b) => format!("{what}; the old file is kept as {}", b.display()),
+        None => {
+            // No copy, so don't let a save replace the only one.
+            SAVE_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+            format!("{what}; couldn't keep a copy, so settings won't be saved this time")
+        }
+    };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Object(m)) => {
+            let mut doc = serde_json::Value::Object(Default::default());
+            let mut bad = Vec::new();
+            for (k, v) in m {
+                salvage(&mut doc, &[], &k, v, &mut bad);
+            }
+            let s = serde_json::from_value(doc).unwrap_or_default();
+            (s, Some(kept(&format!("Some settings couldn't be read and went back to their defaults ({})", bad.join(", ")))))
+        }
+        _ => (Settings::default(), Some(kept("settings.json couldn't be read, so trees started with default settings"))),
+    }
+}
+
 impl Settings {
     pub fn load() -> Settings {
-        std::fs::read_to_string(config_dir().join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let (s, problem) = load_from(&config_dir().join("settings.json"));
+        if let Some(p) = problem {
+            eprintln!("trees: {p}");
+            *LOAD_PROBLEM.lock().unwrap() = Some(p);
+        }
+        s
     }
 
     pub fn save(&self) {
+        if SAVE_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(s) = serde_json::to_string_pretty(self) {
@@ -275,6 +437,80 @@ mod tests {
         assert_eq!(back.details_extra, s.details_extra);
         assert_eq!(back.extra_sort, s.extra_sort);
         assert_eq!(back.face_decks, s.face_decks);
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("trees-settings-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn backups(d: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("settings.json.bad-")).collect()
+    }
+
+    #[test]
+    fn one_bad_value_keeps_the_rest() {
+        // Review D4 / hunt A A2: a newer build's enum value used to reset everything.
+        let d = tmp_dir("lenient");
+        let f = d.join("settings.json");
+        let text = r#"{"dark": false, "view": "Columns", "tile": 222.0, "pinned": ["/a", "/b"],
+            "details_extra": ["Items", "FutureCol", "TypeMix"], "treemap_orient": "Diagonal",
+            "groups": [{"name": "Work", "paths": ["/w"]}, {"name": 5}],
+            "share_key": "KEEPME123", "extra_sort": ["Bogus", true]}"#;
+        std::fs::write(&f, text).unwrap();
+        let (s, problem) = load_from(&f);
+        assert!(!s.dark);
+        assert_eq!(s.tile, 222.0);
+        assert_eq!(s.pinned, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(s.share_key, "KEEPME123");
+        assert_eq!(s.view, ViewMode::Grid, "unknown value -> default");
+        assert_eq!(s.treemap_orient, Orient::Auto);
+        assert_eq!(s.details_extra, vec![ExtraCol::Items, ExtraCol::TypeMix]);
+        assert_eq!(s.groups, vec![Group { name: "Work".into(), paths: vec!["/w".into()] }]);
+        assert_eq!(s.extra_sort, None);
+        let problem = problem.expect("a note");
+        assert!(problem.contains("view") && problem.contains("details_extra"), "{problem}");
+        // The original is kept byte for byte, and a second bad load makes a second copy.
+        let b = backups(&d);
+        assert_eq!(b.len(), 1);
+        assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), text);
+        let _ = load_from(&f);
+        assert_eq!(backups(&d).len(), 2, "older copies are never overwritten");
+        assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), text);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_one_off_launch_keeps_the_saved_tabs() {
+        // Hunt A A3: `trees F:\folder` then close used to replace the saved tabs.
+        let mut s = Settings::default();
+        s.tabs = vec!["/a".into(), "/b".into(), "/c".into()];
+        assert_eq!(s.tabs_on_exit(vec!["/x".into()]), vec![PathBuf::from("/x")], "a normal run saves what's open");
+        s.keep_saved_tabs = true;
+        assert_eq!(s.tabs_on_exit(vec!["/x".into()]).len(), 3);
+        // And the flag itself is never written.
+        assert!(!serde_json::to_string(&s).unwrap().contains("keep_saved_tabs"));
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_aside() {
+        let d = tmp_dir("broken");
+        let f = d.join("settings.json");
+        std::fs::write(&f, r#"{"dark": false, "pinned": ["/a""#).unwrap();
+        let (s, problem) = load_from(&f);
+        assert!(s.dark, "defaults");
+        assert!(problem.is_some());
+        let b = backups(&d);
+        assert_eq!(b.len(), 1);
+        assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), r#"{"dark": false, "pinned": ["/a""#);
+        // A good file and a missing file say nothing and make no copies.
+        std::fs::write(&f, r#"{"dark": false}"#).unwrap();
+        assert!(load_from(&f).1.is_none());
+        assert!(load_from(&d.join("nope.json")).1.is_none());
+        assert_eq!(backups(&d).len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -212,6 +212,7 @@ impl App {
     }
 
     pub(super) fn share_windows(&mut self, ctx: &egui::Context) {
+        self.pair_prompt(ctx);
         self.offer_prompt(ctx);
         if self.share.links_open {
             self.links_window(ctx);
@@ -219,6 +220,35 @@ impl App {
         if self.share.phone_open {
             self.phone_window(ctx);
         }
+    }
+
+    /// Pairing with another trees (the first Send to it, either way): both
+    /// screens show a code; Pair only if they match.
+    fn pair_prompt(&mut self, ctx: &egui::Context) {
+        let Some(p) = share::pairing() else { return };
+        let th = self.theme;
+        let mut answer = None;
+        modal(ctx, &th, "share-pair", |ui| {
+            ui.heading(if p.incoming { format!("Pair with {}?", p.name) } else { format!("Pairing with {}", p.name) });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Check that the other computer shows this same code:").color(th.text_weak));
+            ui.label(RichText::new(&p.code).monospace().size(28.0).strong().color(th.text));
+            ui.add_space(6.0);
+            ui.label(RichText::new("If the codes differ, press Cancel: another device is pretending to be it.").color(th.text_weak));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Pair").color(Color32::WHITE)).fill(th.accent)).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(a) = answer {
+            share::answer_pairing(&p.peer_id, a);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 
     /// Someone sent a file: Accept or Decline.
@@ -330,7 +360,20 @@ impl App {
                         });
                         ui.end_row();
                     });
-                    ui.label(RichText::new("Computers that send files to each other need the same home key.").color(th.text_weak));
+                    ui.label(RichText::new("The home key is for phones. Computers pair the first time one sends to the other (a code shows on both).").color(th.text_weak));
+                    let peers = share::paired();
+                    if !peers.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Paired computers").strong());
+                        for p in peers {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&p.name).color(th.text));
+                                if ui.small_button("Forget").on_hover_text("It will have to pair again to send or receive").clicked() {
+                                    share::forget_peer(&p.id);
+                                }
+                            });
+                        }
+                    }
                     ui.add_space(8.0);
                     ui.separator();
                     ui.label(RichText::new("Links").strong());

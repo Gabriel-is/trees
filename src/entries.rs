@@ -568,7 +568,8 @@ pub fn invalid_name(name: &str) -> Option<&'static str> {
     let reserved = ["CON", "PRN", "AUX", "NUL"];
     let numbered = ["COM", "LPT"];
     if reserved.contains(&stem.as_str())
-        || (stem.len() == 4 && numbered.contains(&&stem[..3]) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0')
+        // `get` (not `[..3]`): a name like "Zoë" is 4 bytes with byte 3 inside a char.
+        || (stem.len() == 4 && stem.get(..3).is_some_and(|s| numbered.contains(&s)) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0')
     {
         return Some("That name is reserved by Windows.");
     }
@@ -857,6 +858,11 @@ mod tests {
         assert!(invalid_name("COM0").is_none());
         assert!(invalid_name("trailing.").is_some());
         assert!(invalid_name("  ").is_some());
+        // Hunt A A1: 4-byte stems with a multi-byte char at byte 2-3 used to panic.
+        for ok in ["Leó.txt", "Zoë", "Joé", "Noé", "abé.txt", "COMé", "LPé", "日本", "é", "ab😀"] {
+            assert!(invalid_name(ok).is_none(), "{ok}");
+        }
+        assert!(invalid_name("lpt9.txt").is_some());
     }
 
     #[test]
