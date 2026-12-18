@@ -312,6 +312,12 @@ impl Labels {
             }
             return Ok(h);
         }
+        // Reading a cloud-only file (OneDrive Files On-Demand) would download
+        // it just to look up its labels: a hang on the network and space used
+        // on the drive (review H10). Cached hashes above still work.
+        if crate::fileops::is_cloud_only(&md) {
+            anyhow::bail!("{} is online-only (in the cloud, not on this computer); open or download it first", path.display());
+        }
         let h = hash_file(path)?;
         if !self.read_only {
             self.conn.execute(

@@ -203,28 +203,63 @@ pub fn config_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("TREES_CONFIG_DIR") {
         return PathBuf::from(d);
     }
-    let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("trees");
-    migrate_from_sift(&base.join("sift"), &dir);
-    dir
+    // Worked out once: it's asked for all the time (it used to stat two
+    // folders on every call).
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
+        let dir = base.join("trees");
+        migrate_from_sift(&base.join("sift"), &dir);
+        dir
+    })
+    .clone()
 }
 
+/// The config folder's sub-folders that are only caches (the app makes
+/// them again), not worth copying when moving the config.
+const CACHE_DIRS: &[&str] = &["scans", "thumbs", "cache"];
+
 /// trees was called sift: the first run copies the old config folder
-/// (settings, scans, notes) into the new one. The old folder stays.
-fn migrate_from_sift(old: &Path, new: &Path) {
+/// (settings, notes, links...) into the new one. The old folder stays.
+/// The copy goes into `trees.migrating` first and is renamed only when all
+/// of it made it, so a copy cut short (a locked file, a full disk) is tried
+/// again next time instead of leaving a half folder that looks like a fresh
+/// install (review D5). Caches aren't copied. True when it moved the config.
+fn migrate_from_sift(old: &Path, new: &Path) -> bool {
     if new.exists() || !old.is_dir() {
-        return;
+        return false;
     }
-    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    fn copy(from: &Path, to: &Path, top: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(to)?;
         for e in std::fs::read_dir(from)? {
             let e = e?;
             let t = to.join(e.file_name());
-            if e.file_type()?.is_dir() { copy(&e.path(), &t)?; } else { std::fs::copy(e.path(), t)?; }
+            let ft = e.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if top && CACHE_DIRS.iter().any(|c| e.file_name().to_string_lossy().eq_ignore_ascii_case(c)) {
+                    continue;
+                }
+                copy(&e.path(), &t, false)?;
+            } else {
+                std::fs::copy(e.path(), t)?;
+            }
         }
         Ok(())
     }
-    let _ = copy(old, new);
+    let Some(name) = new.file_name() else { return false };
+    let staging = new.with_file_name(format!("{}.migrating", name.to_string_lossy()));
+    // Only ever our own unfinished copy from a try that was cut short.
+    if staging.exists() && std::fs::remove_dir_all(&staging).is_err() {
+        return false;
+    }
+    if copy(old, &staging, true).is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return false;
+    }
+    std::fs::rename(&staging, new).is_ok()
 }
 
 /// Set when settings.json is there but couldn't be read at all (locked,
@@ -397,6 +432,41 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sift_config_moves_over_whole_or_not_at_all() {
+        let d = std::env::temp_dir().join(format!("trees-settings-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (old, new) = (d.join("sift"), d.join("trees"));
+        std::fs::create_dir_all(old.join("scans")).unwrap();
+        std::fs::create_dir_all(old.join("notes/2026")).unwrap();
+        std::fs::write(old.join("settings.json"), "{\"share_name\": \"Desk\"}").unwrap();
+        std::fs::write(old.join("notes/2026/a.txt"), "note").unwrap();
+        std::fs::write(old.join("scans/c.bin"), vec![0u8; 1000]).unwrap();
+        // A try that was cut short left a staging folder: it's redone.
+        std::fs::create_dir_all(d.join("trees.migrating")).unwrap();
+        std::fs::write(d.join("trees.migrating/settings.json"), "half").unwrap();
+        // A file that can't be read stops the copy, and nothing shows up as `trees`.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join("settings.json")).unwrap();
+            assert!(!super::migrate_from_sift(&old, &new));
+            assert!(!new.exists() && !d.join("trees.migrating").exists());
+            drop(lock);
+        }
+        assert!(super::migrate_from_sift(&old, &new));
+        assert_eq!(std::fs::read_to_string(new.join("settings.json")).unwrap(), "{\"share_name\": \"Desk\"}");
+        assert_eq!(std::fs::read_to_string(new.join("notes/2026/a.txt")).unwrap(), "note");
+        assert!(!new.join("scans").exists(), "caches aren't copied");
+        assert!(!d.join("trees.migrating").exists());
+        assert!(old.join("settings.json").exists() && old.join("scans/c.bin").exists(), "the old folder stays");
+        // Done once: an existing trees folder is never touched again.
+        std::fs::write(new.join("settings.json"), "mine now").unwrap();
+        assert!(!super::migrate_from_sift(&old, &new));
+        assert_eq!(std::fs::read_to_string(new.join("settings.json")).unwrap(), "mine now");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn move_item_reorders() {
         let mut v = vec!['a', 'b', 'c', 'd'];
