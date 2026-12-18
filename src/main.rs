@@ -36,6 +36,8 @@ mod treemap;
 mod update;
 mod theme;
 mod thumbs;
+#[cfg(test)]
+mod hunt_b_tests;
 
 use std::path::PathBuf;
 
