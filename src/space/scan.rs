@@ -437,11 +437,115 @@ fn commit(ctx: &Ctx, info: &DirInfo, local: Acc, junk_here: Vec<Junk>, forced_by
         .collect()
 }
 
-fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node>) -> Node {
+/// Folder levels walked with rayon recursion (parallel). Below that the
+/// walk goes on with an explicit stack, so a folder nested thousands deep
+/// can't overflow a thread's stack (hunt B B1: ~400 levels killed the app,
+/// ~175 killed `trees --mcp`).
+const PAR_DEPTH: usize = 24;
+
+/// Levels kept in the tree. Deeper folders are still read and counted, but
+/// summed into one "deeper folders" entry, so everything that walks the tree
+/// later (drop, saving the scan, the tree map's layout) stays shallow.
+pub const TREE_DEPTH: usize = 256;
+
+/// One folder read (or reused from the last scan), before its subfolders.
+struct Visit {
+    node: Node,
+    own_bytes: u64,
+    own_files: u64,
+    own_newest: i64,
+    files: Vec<Node>,
+    subdirs: Vec<(PathBuf, String, DirInfo)>,
+}
+
+/// The last scan's node for subfolder `name`, if it has one.
+fn prev_child<'a>(prev: Option<&'a Node>, name: &str) -> Option<&'a Node> {
+    prev.and_then(|pv| pv.children.iter().find(|c| c.is_dir && c.name == name))
+}
+
+/// A folder's totals from its own files and its finished subfolders.
+fn assemble(v: Visit, mut children: Vec<Node>, depth: usize) -> Node {
+    let mut node = v.node;
+    node.files = v.own_files + children.iter().map(|c| c.files).sum::<u64>();
+    node.size = v.own_bytes + children.iter().map(|c| c.size).sum::<u64>();
+    node.newest = v.own_newest.max(children.iter().map(|c| c.newest).max().unwrap_or(0));
+    if depth >= TREE_DEPTH && !children.is_empty() {
+        // Too deep to keep as a tree: one stand-in holds what's below.
+        let n = children.len();
+        children = vec![Node {
+            name: format!("{n} deeper folder{}", if n == 1 { "" } else { "s" }),
+            size: children.iter().map(|c| c.size).sum(),
+            files: children.iter().map(|c| c.files).sum(),
+            newest: children.iter().map(|c| c.newest).max().unwrap_or(0),
+            aggregate: true,
+            ..Default::default()
+        }];
+    }
+    children.extend(v.files);
+    children.sort_by(|a, b| b.size.cmp(&a.size));
+    node.children = children;
+    node
+}
+
+fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node>, depth: usize) -> Node {
+    if depth >= PAR_DEPTH {
+        return scan_deep(ctx, path.to_path_buf(), name, info, prev, depth);
+    }
+    let mut v = visit(ctx, path, name, info, prev);
+    let subdirs = std::mem::take(&mut v.subdirs);
+    let children: Vec<Node> = subdirs
+        .into_par_iter()
+        .map(|(p, n, i)| {
+            let pc = prev_child(prev, &n);
+            scan_dir(ctx, &p, n, i, pc, depth + 1)
+        })
+        .collect();
+    assemble(v, children, depth)
+}
+
+/// The same walk with an explicit stack instead of recursion (one thread).
+fn scan_deep(ctx: &Ctx, path: PathBuf, name: String, info: DirInfo, prev: Option<&Node>, depth: usize) -> Node {
+    struct Frame<'p> {
+        v: Visit,
+        prev: Option<&'p Node>,
+        depth: usize,
+        pending: std::vec::IntoIter<(PathBuf, String, DirInfo)>,
+        done: Vec<Node>,
+    }
+    fn frame(mut v: Visit, prev: Option<&Node>, depth: usize) -> Frame<'_> {
+        let pending = std::mem::take(&mut v.subdirs).into_iter();
+        Frame { v, prev, depth, pending, done: Vec::new() }
+    }
+    // Past TREE_DEPTH the last scan's nodes were summed up, so they can't
+    // say which subfolders to reuse: read those folders again.
+    let prev = if depth >= TREE_DEPTH { None } else { prev };
+    let mut stack = vec![frame(visit(ctx, &path, name, info, prev), prev, depth)];
+    loop {
+        let top = stack.last_mut().expect("stack");
+        if let Some((p, n, i)) = top.pending.next() {
+            let d = top.depth + 1;
+            let pc = if d >= TREE_DEPTH { None } else { prev_child(top.prev, &n) };
+            let v = visit(ctx, &p, n, i, pc);
+            stack.push(frame(v, pc, d));
+        } else {
+            let f = stack.pop().expect("stack");
+            let node = assemble(f.v, f.done, f.depth);
+            match stack.last_mut() {
+                Some(parent) => parent.done.push(node),
+                None => return node,
+            }
+        }
+    }
+}
+
+/// Read one folder (or reuse it from the last scan): its files, its own
+/// totals and the subfolders still to walk.
+fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node>) -> Visit {
     let job = ctx.job;
     let mut node = Node { name, is_dir: true, ..Default::default() };
+    let empty = |node: Node| Visit { node, own_bytes: 0, own_files: 0, own_newest: 0, files: Vec::new(), subdirs: Vec::new() };
     if job.cancel.load(Ordering::Relaxed) {
-        return node;
+        return empty(node);
     }
     if let Some(rec) = unchanged(ctx, path, &info, prev) {
         let prev = prev.unwrap();
@@ -453,28 +557,15 @@ fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&N
         let subdirs = plan_subdirs(path, names, &info, rec.in_repo || prev.children.iter().any(|c| c.is_dir && c.name == ".git"), rec.has_cargo, &mut junk_here);
         let subdirs = commit(ctx, &info, acc_from(ctx, path, rec), junk_here, rec.forced_bytes, subdirs);
         ctx.index.lock().unwrap().insert(path.to_path_buf(), rec.clone());
-        let mut children: Vec<Node> = subdirs
-            .into_par_iter()
-            .map(|(p, n, i)| {
-                let pc = prev.children.iter().find(|c| c.is_dir && c.name == n);
-                scan_dir(ctx, &p, n, i, pc)
-            })
-            .collect();
         let files: Vec<Node> = prev.children.iter().filter(|c| !c.is_dir && !c.unseen).cloned().collect();
-        node.files = rec.file_count + children.iter().map(|c| c.files).sum::<u64>();
-        node.size = rec.file_bytes + children.iter().map(|c| c.size).sum::<u64>();
-        node.newest = rec.newest.max(children.iter().map(|c| c.newest).max().unwrap_or(0));
-        children.extend(files);
-        children.sort_by(|a, b| b.size.cmp(&a.size));
-        node.children = children;
-        return node;
+        return Visit { node, own_bytes: rec.file_bytes, own_files: rec.file_count, own_newest: rec.newest, files, subdirs };
     }
     let dir_mtime = fs::metadata(path).map(|m| mtime_ns(&m)).unwrap_or(0);
     let rd = match fs::read_dir(path) {
         Ok(r) => r,
         Err(_) => {
             node.denied = true;
-            return node;
+            return empty(node);
         }
     };
     job.dirs.fetch_add(1, Ordering::Relaxed);
@@ -590,14 +681,7 @@ fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&N
     let subdirs = plan_subdirs(path, subdir_names, &info, in_repo, has_cargo, &mut junk_here);
     let subdirs = commit(ctx, &info, local, junk_here, forced_bytes, subdirs);
 
-    let mut children: Vec<Node> = subdirs
-        .into_par_iter()
-        .map(|(p, n, i)| {
-            let pc = prev.and_then(|pv| pv.children.iter().find(|c| c.is_dir && c.name == n));
-            scan_dir(ctx, &p, n, i, pc)
-        })
-        .collect();
-
+    let own_files = files.len() as u64;
     files.sort_by(|a, b| b.size.cmp(&a.size));
     if files.len() > FILES_PER_DIR {
         let rest: Vec<Node> = files.split_off(FILES_PER_DIR - 1);
@@ -611,13 +695,8 @@ fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&N
             ..Default::default()
         });
     }
-    node.files = files.iter().map(|f| f.files).sum::<u64>() + children.iter().map(|c| c.files).sum::<u64>();
-    node.size = file_bytes + children.iter().map(|c| c.size).sum::<u64>();
-    node.newest = node.newest.max(children.iter().map(|c| c.newest).max().unwrap_or(0));
-    children.extend(files);
-    children.sort_by(|a, b| b.size.cmp(&a.size));
-    node.children = children;
-    node
+    let own_newest = node.newest;
+    Visit { node, own_bytes: file_bytes, own_files, own_newest, files, subdirs }
 }
 
 /// (capacity, free) of the volume holding `path`, matched by the longest
@@ -698,7 +777,7 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
             }
             None => DirInfo { forced: None, in_repo },
         };
-        scan_dir(&ctx, root, name, info, prev_tree)
+        scan_dir(&ctx, root, name, info, prev_tree, 0)
     };
     if job.cancel.load(Ordering::Relaxed) {
         return None;

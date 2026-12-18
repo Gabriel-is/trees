@@ -60,6 +60,10 @@ pub struct Progress {
     pub errors: Mutex<Vec<String>>,
     /// What was done, for undo and for selecting the results afterwards.
     pub done: Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// Items that "Replace" sent to the Recycle Bin, so undo can bring them back.
+    pub replaced: Mutex<Vec<PathBuf>>,
+    /// Existing folders that "Replace" merged into (left out of undo).
+    merged: Mutex<Vec<PathBuf>>,
     ask: Mutex<Ask>,
     cv: Condvar,
     pub started: std::time::Instant,
@@ -78,6 +82,8 @@ impl Progress {
             finished: AtomicBool::new(false),
             errors: Mutex::new(Vec::new()),
             done: Mutex::new(Vec::new()),
+            replaced: Mutex::new(Vec::new()),
+            merged: Mutex::new(Vec::new()),
             ask: Mutex::new(Ask::default()),
             cv: Condvar::new(),
             started: std::time::Instant::now(),
@@ -255,11 +261,16 @@ fn transfer(p: &Progress, kind: OpKind, src: &Path, dest_dir: &Path) -> Result<(
                     // Merge folders, as Explorer does: recurse with the same rules.
                     return merge_dir(p, kind, src, &target);
                 }
-                if target.is_dir() {
-                    fs::remove_dir_all(&target)?;
-                } else {
-                    fs::remove_file(&target)?;
+                if target.is_dir() != src.is_dir() {
+                    // Explorer refuses this too: a file must never wipe out a
+                    // whole folder tree (or the other way round).
+                    bail!(
+                        "can't replace a {} with a {} of the same name; rename one of them first",
+                        if target.is_dir() { "folder" } else { "file" },
+                        if src.is_dir() { "folder" } else { "file" }
+                    );
                 }
+                return replace(p, kind, src, dest_dir, &target);
             }
         }
     }
@@ -287,6 +298,56 @@ fn transfer(p: &Progress, kind: OpKind, src: &Path, dest_dir: &Path) -> Result<(
     Ok(())
 }
 
+/// Remove a staging copy trees made itself (never a user's item).
+fn remove_staged(path: &Path) {
+    let _ = if fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false) { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+}
+
+/// "Replace" on a clash: put the new item next to the old one under a
+/// staging name first, then send the old one to the Recycle Bin (never a
+/// hard delete), then rename the new one into place. If any step fails the
+/// old item is still there (or in the Recycle Bin, where undo finds it).
+fn replace(p: &Progress, kind: OpKind, src: &Path, dest_dir: &Path, target: &Path) -> Result<()> {
+    let name = target.file_name().context("no file name")?.to_string_lossy().into_owned();
+    let stage = unique_name(dest_dir, &format!(".{name}.trees-replace"));
+    *p.current.lock().unwrap() = display_name(src);
+    let renamed = kind == OpKind::Move && fs::rename(src, &stage).is_ok();
+    if !renamed {
+        if let Err(e) = copy_tree(p, src, &stage) {
+            remove_staged(&stage);
+            return Err(e);
+        }
+        if p.cancelled() {
+            remove_staged(&stage);
+            return Ok(());
+        }
+    }
+    if let Err(e) = trash::delete(target) {
+        // Put things back the way they were; the old item is untouched.
+        if renamed {
+            let _ = fs::rename(&stage, src);
+        } else {
+            remove_staged(&stage);
+        }
+        bail!("couldn't move the existing {name} to the Recycle Bin, so it was left as it was ({e})");
+    }
+    p.replaced.lock().unwrap().push(target.to_path_buf());
+    if let Err(e) = fs::rename(&stage, target) {
+        bail!("the old {name} is in the Recycle Bin, but the new one couldn't take its name; it's at {} ({e})", stage.display());
+    }
+    if renamed {
+        p.done_bytes.fetch_add(tree_size(target), Ordering::Relaxed);
+    } else if kind == OpKind::Move {
+        if src.is_dir() {
+            fs::remove_dir_all(src)?;
+        } else {
+            fs::remove_file(src)?;
+        }
+    }
+    p.done.lock().unwrap().push((src.to_path_buf(), target.to_path_buf()));
+    Ok(())
+}
+
 fn merge_dir(p: &Progress, kind: OpKind, src: &Path, target: &Path) -> Result<()> {
     for e in fs::read_dir(src)? {
         if p.cancelled() {
@@ -301,6 +362,9 @@ fn merge_dir(p: &Progress, kind: OpKind, src: &Path, target: &Path) -> Result<()
         let _ = fs::remove_dir(src); // only if it's now empty
     }
     p.done.lock().unwrap().push((src.to_path_buf(), target.to_path_buf()));
+    // The folder was there before: undo handles what went into it item by
+    // item and must never take the whole (pre-existing) folder away.
+    p.merged.lock().unwrap().push(target.to_path_buf());
     Ok(())
 }
 
@@ -359,6 +423,9 @@ pub enum Undo {
     Copied(Vec<PathBuf>),
     Created(PathBuf),
     Recycled(Vec<PathBuf>),
+    /// A copy or move that replaced items: undo it, then bring the replaced
+    /// items back from the Recycle Bin.
+    Replaced { undo: Box<Undo>, recycled: Vec<PathBuf> },
 }
 
 impl Undo {
@@ -369,20 +436,28 @@ impl Undo {
             Undo::Copied(v) => format!("Undo copy of {} item{}", v.len(), plural(v.len())),
             Undo::Created(p) => format!("Undo new {}", display_name(p)),
             Undo::Recycled(v) => format!("Restore {} item{} from the Recycle Bin", v.len(), plural(v.len())),
+            Undo::Replaced { undo, recycled } => format!("{} (and bring back {} replaced item{})", undo.label(), recycled.len(), plural(recycled.len())),
         }
     }
 
     /// The undo entry for a finished job, if it can be undone.
     pub fn for_job(p: &Progress) -> Option<Undo> {
-        let done = p.done.lock().unwrap().clone();
+        let merged = p.merged.lock().unwrap().clone();
+        let done: Vec<_> = p.done.lock().unwrap().iter().filter(|(_, t)| !merged.contains(t)).cloned().collect();
         if done.is_empty() {
             return None;
         }
-        match p.kind {
-            OpKind::Move => Some(Undo::Moved(done)),
-            OpKind::Copy => Some(Undo::Copied(done.into_iter().map(|(_, t)| t).collect())),
-            OpKind::Recycle => Some(Undo::Recycled(done.into_iter().map(|(s, _)| s).collect())),
-            OpKind::Delete => None,
+        let undo = match p.kind {
+            OpKind::Move => Undo::Moved(done),
+            OpKind::Copy => Undo::Copied(done.into_iter().map(|(_, t)| t).collect()),
+            OpKind::Recycle => Undo::Recycled(done.into_iter().map(|(s, _)| s).collect()),
+            OpKind::Delete => return None,
+        };
+        let recycled = p.replaced.lock().unwrap().clone();
+        if recycled.is_empty() {
+            Some(undo)
+        } else {
+            Some(Undo::Replaced { undo: Box::new(undo), recycled })
         }
     }
 
@@ -397,6 +472,10 @@ impl Undo {
             Undo::Moved(pairs) => {
                 for (orig, now) in pairs.into_iter().rev() {
                     if !orig.exists() {
+                        // A merge may have removed the (emptied) source folder.
+                        if let Some(parent) = orig.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
                         if fs::rename(&now, &orig).is_err() {
                             let p = Progress::new(OpKind::Move);
                             copy_tree(&p, &now, &orig)?;
@@ -409,6 +488,16 @@ impl Undo {
             Undo::Copied(paths) => trash::delete_all(paths.iter().filter(|p| p.exists()))?,
             Undo::Created(p) => trash::delete(p)?,
             Undo::Recycled(paths) => restore_from_trash(&paths)?,
+            Undo::Replaced { undo, recycled } => {
+                // First take the new items away (that frees the names), then
+                // put the old ones back where they were.
+                // Pick the Recycle Bin entries now: undoing a copy recycles
+                // the new items under the same paths, and those must not be
+                // the ones that come back.
+                let picks = trash_picks(&recycled)?;
+                undo.apply()?;
+                restore_picks(picks)?;
+            }
         }
         Ok(())
     }
@@ -418,12 +507,19 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-#[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 fn restore_from_trash(paths: &[PathBuf]) -> Result<()> {
+    restore_picks(trash_picks(paths)?)
+}
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+type TrashPick = trash::TrashItem;
+
+/// The newest Recycle Bin entry for each path.
+#[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+fn trash_picks(paths: &[PathBuf]) -> Result<Vec<TrashPick>> {
     let items = trash::os_limited::list()?;
     let mut picks = Vec::new();
     for p in paths {
-        // The newest trashed item that came from this path.
         if let Some(it) = items
             .iter()
             .filter(|it| it.original_path() == *p)
@@ -435,12 +531,25 @@ fn restore_from_trash(paths: &[PathBuf]) -> Result<()> {
     if picks.is_empty() {
         bail!("those items aren't in the Recycle Bin anymore");
     }
+    Ok(picks)
+}
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+fn restore_picks(picks: Vec<TrashPick>) -> Result<()> {
     trash::os_limited::restore_all(picks)?;
     Ok(())
 }
 
 #[cfg(not(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-fn restore_from_trash(_paths: &[PathBuf]) -> Result<()> {
+type TrashPick = ();
+
+#[cfg(not(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+fn trash_picks(_paths: &[PathBuf]) -> Result<Vec<TrashPick>> {
+    bail!("restoring from the trash isn't supported on this system")
+}
+
+#[cfg(not(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+fn restore_picks(_picks: Vec<TrashPick>) -> Result<()> {
     bail!("restoring from the trash isn't supported on this system")
 }
 
@@ -600,6 +709,82 @@ mod tests {
         }
         assert_eq!(asked, 1, "the second clash uses the 'for all' answer");
         assert_eq!(fs::read_to_string(d.join("dst/2.txt")).unwrap(), "new");
+        // The old files went to the Recycle Bin, and undo brings them back.
+        assert_eq!(p.replaced.lock().unwrap().len(), 2);
+        let u = Undo::for_job(&p).unwrap();
+        assert!(matches!(u, Undo::Replaced { .. }), "{}", u.label());
+        u.apply().unwrap();
+        assert_eq!(fs::read_to_string(d.join("dst/1.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(d.join("dst/2.txt")).unwrap(), "old");
+        assert_eq!(fs::read_dir(d.join("dst")).unwrap().count(), 2, "no staging files left");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Answer every clash with `c` (for all) and wait for the job.
+    fn run_answering(kind: OpKind, src: Vec<PathBuf>, dst: PathBuf, c: Conflict) -> Arc<Progress> {
+        let p = start(kind, src, Some(dst));
+        while !p.finished.load(Ordering::Acquire) {
+            if p.pending_conflict().is_some() {
+                p.answer(c, true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        p
+    }
+
+    #[test]
+    fn replace_never_puts_a_file_over_a_folder() {
+        let d = tmp("fileoverdir");
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::create_dir_all(d.join("dst/Photos/2024")).unwrap();
+        fs::write(d.join("dst/Photos/2024/keep.jpg"), "precious").unwrap();
+        fs::write(d.join("src/Photos"), "a file without extension").unwrap();
+        let p = run_answering(OpKind::Copy, vec![d.join("src/Photos")], d.join("dst"), Conflict::Replace);
+        assert_eq!(p.errors.lock().unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(d.join("dst/Photos/2024/keep.jpg")).unwrap(), "precious");
+        // And a folder over a file.
+        fs::create_dir_all(d.join("src2/notes")).unwrap();
+        fs::write(d.join("dst/notes"), "keep me").unwrap();
+        let p = run_answering(OpKind::Move, vec![d.join("src2/notes")], d.join("dst"), Conflict::Replace);
+        assert_eq!(p.errors.lock().unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(d.join("dst/notes")).unwrap(), "keep me");
+        assert!(d.join("src2/notes").is_dir());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn replace_on_move_recycles_and_undo_restores() {
+        let d = tmp("mvrepl");
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::create_dir_all(d.join("dst")).unwrap();
+        fs::write(d.join("src/a.txt"), "new").unwrap();
+        fs::write(d.join("dst/a.txt"), "old").unwrap();
+        let p = run_answering(OpKind::Move, vec![d.join("src/a.txt")], d.join("dst"), Conflict::Replace);
+        assert!(p.errors.lock().unwrap().is_empty(), "{:?}", p.errors.lock().unwrap());
+        assert_eq!(fs::read_to_string(d.join("dst/a.txt")).unwrap(), "new");
+        assert!(!d.join("src/a.txt").exists());
+        Undo::for_job(&p).unwrap().apply().unwrap();
+        assert_eq!(fs::read_to_string(d.join("src/a.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(d.join("dst/a.txt")).unwrap(), "old");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn undo_of_a_merge_keeps_the_existing_folder() {
+        let d = tmp("mergeundo");
+        fs::create_dir_all(d.join("src/F")).unwrap();
+        fs::create_dir_all(d.join("dst/F")).unwrap();
+        fs::write(d.join("src/F/new.txt"), "n").unwrap();
+        fs::write(d.join("dst/F/mine.txt"), "m").unwrap();
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let p = run_answering(kind, vec![d.join("src/F")], d.join("dst"), Conflict::Replace);
+            assert!(p.errors.lock().unwrap().is_empty(), "{:?}", p.errors.lock().unwrap());
+            assert!(d.join("dst/F/new.txt").exists());
+            Undo::for_job(&p).unwrap().apply().unwrap();
+            assert_eq!(fs::read_to_string(d.join("dst/F/mine.txt")).unwrap(), "m", "{kind:?}");
+            assert!(!d.join("dst/F/new.txt").exists(), "{kind:?}");
+            assert!(d.join("src/F/new.txt").exists(), "{kind:?}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -233,17 +233,31 @@ pub fn tree_map(path: &Path, node: &Node, depth: usize, top: usize, by_count: bo
     t.push_str(&format!("{} in {} files\n", human_size(node.size), group(node.files)));
     let mut lines = 0usize;
     tree_text(&mut t, node, 0, depth, top, by_count, &mut lines);
-    let data = json!({
+    if lines >= TREE_TEXT_LINES {
+        // Say so: a reader (or an agent) mustn't think that was all of it.
+        t.push_str(&format!("- … cut short at {TREE_TEXT_LINES} lines: ask for fewer levels or fewer items per folder, or open a subfolder\n"));
+    }
+    let mut budget = TREE_JSON_NODES;
+    let tree = tree_json(node, node, depth, top, by_count, &mut budget);
+    let mut data = json!({
         "measure": if by_count { "files" } else { "bytes" },
         "depth": depth,
         "top": top,
-        "tree": tree_json(node, node, depth, top, by_count),
+        "tree": tree,
     });
+    if budget == 0 {
+        data["truncated"] = json!(true);
+        data["node_budget"] = json!(TREE_JSON_NODES);
+    }
     make(kind::TREE_MAP, Some(path), t, data)
 }
 
 /// Text lines stop at this many, however deep the tree.
 const TREE_TEXT_LINES: usize = 120;
+
+/// Most nodes in the JSON tree (hunt B B3: depth 6 x top 50 made 47.8 MB).
+/// Folders cut short carry `"truncated": true`, their rest in `more`.
+pub const TREE_JSON_NODES: usize = 2000;
 
 fn sorted_kids(n: &Node, by_count: bool) -> Vec<&Node> {
     let mut v: Vec<&Node> = n.children.iter().filter(|c| !c.unseen).collect();
@@ -261,6 +275,7 @@ fn tree_text(out: &mut String, n: &Node, level: usize, depth: usize, top: usize,
     let whole = if by_count { n.files } else { n.size };
     for c in kids.iter().take(top) {
         if *lines >= TREE_TEXT_LINES {
+            *lines = TREE_TEXT_LINES; // marks "cut short" for the caller
             return;
         }
         *lines += 1;
@@ -278,7 +293,7 @@ fn tree_text(out: &mut String, n: &Node, level: usize, depth: usize, top: usize,
     }
 }
 
-fn tree_json(n: &Node, parent: &Node, depth: usize, top: usize, by_count: bool) -> Value {
+fn tree_json(n: &Node, parent: &Node, depth: usize, top: usize, by_count: bool, budget: &mut usize) -> Value {
     let whole = if by_count { parent.files } else { parent.size };
     let v = if by_count { n.files } else { n.size };
     let mut o = json!({
@@ -297,9 +312,19 @@ fn tree_json(n: &Node, parent: &Node, depth: usize, top: usize, by_count: bool) 
     }
     if depth > 0 && n.is_dir && !n.children.is_empty() {
         let kids = sorted_kids(n, by_count);
-        o["children"] = Value::Array(kids.iter().take(top).map(|c| tree_json(c, n, depth - 1, top, by_count)).collect());
-        if kids.len() > top {
-            let rest = &kids[top..];
+        let mut out = Vec::new();
+        for c in kids.iter().take(top) {
+            if *budget == 0 {
+                o["truncated"] = json!(true);
+                break;
+            }
+            *budget -= 1;
+            out.push(tree_json(c, n, depth - 1, top, by_count, budget));
+        }
+        let shown = out.len();
+        o["children"] = Value::Array(out);
+        if kids.len() > shown {
+            let rest = &kids[shown..];
             o["more"] = json!({"count": rest.len(), "bytes": rest.iter().map(|c| c.size).sum::<u64>(), "files": rest.iter().map(|c| c.files).sum::<u64>()});
         }
     }
@@ -629,6 +654,41 @@ mod tests {
     fn node(name: &str, size: u64, kids: Vec<Node>) -> Node {
         let dir = !kids.is_empty();
         Node { name: name.into(), size, files: if dir { kids.iter().map(|k| k.files).sum() } else { 1 }, is_dir: dir, aggregate: false, unseen: false, denied: false, newest: 0, children: kids }
+    }
+
+    /// `width` children per folder, `levels` deep (hunt B's repro shape).
+    fn bushy(name: &str, width: usize, levels: usize) -> Node {
+        if levels == 0 {
+            return node(name, 1000, Vec::new());
+        }
+        let kids: Vec<Node> = (0..width).map(|i| bushy(&format!("{name}-{i}"), width, levels - 1)).collect();
+        node(name, kids.iter().map(|k| k.size).sum(), kids)
+    }
+
+    #[test]
+    fn tree_map_json_has_a_node_budget() {
+        // Hunt B B3: depth 6 x top 50 over 160k files was 47.8 MB of JSON.
+        let t = bushy("r", 20, 4);
+        let c = tree_map(Path::new("/x"), &t, 6, 50, false);
+        let s = c.json_string();
+        assert!(s.len() < 1_000_000, "{} bytes", s.len());
+        assert_eq!(c.json["data"]["truncated"], true);
+        assert!(c.text.lines().count() <= 125);
+        fn count(v: &Value) -> usize {
+            v["children"].as_array().map(|a| a.len() + a.iter().map(count).sum::<usize>()).unwrap_or(0)
+        }
+        assert!(count(&c.json["data"]["tree"]) <= TREE_JSON_NODES);
+        // A small tree isn't marked.
+        let small = tree_map(Path::new("/x"), &bushy("r", 3, 2), 6, 50, false);
+        assert!(small.json["data"].get("truncated").is_none());
+    }
+
+    #[test]
+    fn tree_map_text_says_when_it_was_cut() {
+        let c = tree_map(Path::new("/x"), &bushy("r", 12, 3), 3, 12, false);
+        assert!(c.text.lines().last().unwrap().contains("cut short"), "{}", c.text);
+        let small = tree_map(Path::new("/x"), &bushy("r", 3, 2), 3, 12, false);
+        assert!(!small.text.contains("cut short"));
     }
 
     #[test]

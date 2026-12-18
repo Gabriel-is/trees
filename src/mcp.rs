@@ -32,27 +32,86 @@ const INSTRUCTIONS: &str = "trees is the user's file explorer. Its tools find fi
 /// Most labelled files listed by the labels tool.
 const LABEL_LIST: usize = 200;
 
+/// Stack for each tool call's thread. Tools walk deep trees (scans, layouts,
+/// JSON), and the main thread's 1 MB overflowed at ~175 levels (hunt B B1).
+const TOOL_STACK: usize = 64 << 20;
+
+/// How long a scan, search or estimate may run before it's stopped.
+const TOOL_TIME: Duration = Duration::from_secs(90);
+
+/// `file_info` on a folder counts at most this many items (then "at least").
+const INFO_ITEMS: u64 = 400_000;
+const INFO_TIME: Duration = Duration::from_secs(15);
+
 pub fn serve() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
     let stdin = std::io::stdin();
-    let mut out = std::io::stdout();
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let send = |out: &Mutex<std::io::Stdout>, r: &Value| {
+        let mut o = out.lock().unwrap();
+        let _ = writeln!(o, "{r}");
+        let _ = o.flush();
+    };
+    // Tool calls run on their own threads so a slow one doesn't hold up the
+    // next request (even a ping), and `notifications/cancelled` can stop it.
+    let running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&msg),
-            Err(e) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}})),
+        let msg = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => msg,
+            Err(e) => {
+                send(&out, &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}));
+                continue;
+            }
         };
-        if let Some(r) = reply {
-            let _ = writeln!(out, "{r}");
-            let _ = out.flush();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == "notifications/cancelled" {
+            if let Some(id) = msg.get("params").and_then(|p| p.get("requestId")) {
+                if let Some(stop) = running.lock().unwrap().get(&id.to_string()) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+            continue;
         }
+        if let (Some(id), "tools/call") = (msg.get("id").cloned(), method) {
+            let key = id.to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            running.lock().unwrap().insert(key.clone(), stop.clone());
+            let (tool_out, running) = (out.clone(), running.clone());
+            let spawned = std::thread::Builder::new().name("trees-mcp-tool".into()).stack_size(TOOL_STACK).spawn(move || {
+                let env = Env { stop: stop.clone(), ..Env::default() };
+                let reply = handle_with(&msg, &env);
+                running.lock().unwrap().remove(&key);
+                // A cancelled request gets no answer (MCP: SHOULD NOT respond).
+                if let Some(r) = reply.filter(|_| !stop.load(Ordering::Relaxed)) {
+                    send(&tool_out, &r);
+                }
+            });
+            if spawned.is_err() {
+                send(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "couldn't start the tool"}}));
+            }
+            continue;
+        }
+        if let Some(r) = handle(&msg) {
+            send(&out, &r);
+        }
+    }
+    // The client went away: stop whatever is still running.
+    for stop in running.lock().unwrap().values() {
+        stop.store(true, Ordering::Relaxed);
     }
 }
 
 /// One message in, at most one reply out (notifications get none).
 pub fn handle(msg: &Value) -> Option<Value> {
+    handle_with(msg, &Env::default())
+}
+
+fn handle_with(msg: &Value, env: &Env) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(json!({}));
@@ -72,7 +131,7 @@ pub fn handle(msg: &Value) -> Option<Value> {
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            Ok(match call(name, &args) {
+            Ok(match call_with(name, &args, env) {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
                 Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
             })
@@ -176,16 +235,65 @@ pub struct Env {
     pub labels_db: PathBuf,
     /// Keep fresh scans for next time (off in tests: they'd land in the user's config folder).
     pub save_scans: bool,
+    /// Set when the client cancels the call (or goes away): long work stops.
+    pub stop: Arc<AtomicBool>,
+    /// Most time a scan, search or estimate may take.
+    pub time_limit: Duration,
 }
 
 impl Default for Env {
     fn default() -> Self {
-        Env { labels_db: crate::labels::db_path(), save_scans: true }
+        Env { labels_db: crate::labels::db_path(), save_scans: true, stop: Arc::default(), time_limit: TOOL_TIME }
     }
 }
 
-fn call(name: &str, a: &Value) -> Result<String, String> {
-    call_with(name, a, &Env::default())
+impl Env {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Wait for `done`, at most `limit` (and not past a cancel). True if done.
+    fn wait(&self, limit: Duration, done: impl Fn() -> bool) -> bool {
+        let t0 = Instant::now();
+        while !done() {
+            if self.stopped() || t0.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    fn too_long(&self, what: &str) -> String {
+        if self.stopped() {
+            format!("The {what} was cancelled.")
+        } else {
+            format!("The {what} took longer than {} s and was stopped. Try a smaller folder or a narrower search.", self.time_limit.as_secs())
+        }
+    }
+}
+
+/// Scan `p` on this thread, stopped when the call is cancelled or runs past
+/// the time limit (a watchdog sets the scan's cancel flag).
+fn run_scan(p: &Path, env: &Env) -> Result<scan::ScanResult, String> {
+    let job = Arc::new(scan::test_job(p.to_path_buf()));
+    let finished = Arc::new(AtomicBool::new(false));
+    {
+        let (job, finished, stop, limit) = (job.clone(), finished.clone(), env.stop.clone(), env.time_limit);
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while !finished.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) || t0.elapsed() >= limit {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+    let r = scan::run(&job);
+    finished.store(true, Ordering::Relaxed);
+    r.ok_or_else(|| env.too_long("scan"))
 }
 
 /// An analysis in the format asked for (default both).
@@ -296,7 +404,7 @@ fn labels_report(a: &Value, env: &Env) -> Result<AgentCopy, String> {
 
 /// A scan holding `p`: a saved one unless `rescan`, else a fresh scan (saved
 /// for next time). With the names from its root down to `p`.
-fn scan_for(p: &Path, rescan: bool, save: bool) -> Result<(scan::ScanResult, Vec<String>), String> {
+fn scan_for(p: &Path, rescan: bool, env: &Env) -> Result<(scan::ScanResult, Vec<String>), String> {
     if !p.is_dir() {
         return Err(format!("{} isn't a folder.", p.display()));
     }
@@ -305,9 +413,8 @@ fn scan_for(p: &Path, rescan: bool, save: bool) -> Result<(scan::ScanResult, Vec
             return Ok(found);
         }
     }
-    let job = scan::test_job(p.to_path_buf());
-    let r = scan::run(&job).ok_or("The scan didn't finish.")?;
-    if save {
+    let r = run_scan(p, env)?;
+    if env.save_scans {
         let _ = view::save_scan(&r);
     }
     Ok((r, Vec::new()))
@@ -325,10 +432,16 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 2000) as usize;
             let folder = s("folder").map(PathBuf::from);
             let roots: Vec<PathBuf> = crate::shell::drives().into_iter().map(|d| d.mount).collect();
-            let m = match kind {
-                Some(k) => crate::search::Matcher::of_kind(k),
-                None => {
-                    let q = Query::parse(&query, crate::folderinfo::now_secs());
+            let m = match (kind, query.trim().is_empty()) {
+                (Some(k), true) => crate::search::Matcher::of_kind(k),
+                _ => {
+                    // kind + query (hunt B B5): the kind becomes a type: token so
+                    // the query's own filter tokens (size:, modified:, in:...) count.
+                    let text = match &kind {
+                        Some(_) => format!("type:{} {query}", s("kind").unwrap_or_default()),
+                        None => query.clone(),
+                    };
+                    let q = Query::parse(&text, crate::folderinfo::now_secs());
                     match label_sets(&q, env)? {
                         Some(sets) => crate::search::Matcher::from_query(q).with_labels(sets),
                         None => crate::search::Matcher::from_query(q),
@@ -336,15 +449,16 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
                 }
             };
             let (tx, rx) = std::sync::mpsc::channel();
-            let p = crate::search::start_with(m, folder.clone(), &roots, tx, Arc::new(AtomicBool::new(false)), eframe::egui::Context::default());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let p = crate::search::start_with(m, folder.clone(), &roots, tx, cancel.clone(), eframe::egui::Context::default());
             let t0 = Instant::now();
-            while !p.done.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(120) {
-                std::thread::sleep(Duration::from_millis(20));
+            let finished = env.wait(env.time_limit, || p.done.load(Ordering::Acquire));
+            // Done or not, the search stops here (it used to run on unseen).
+            cancel.store(true, Ordering::Relaxed);
+            if env.stopped() {
+                return Err(env.too_long("search"));
             }
             let mut found: Vec<Entry> = rx.try_iter().flatten().collect();
-            if kind.is_some() && !query.trim().is_empty() {
-                found.retain(|e| entries::matches_filter(&e.name, &query));
-            }
             match s("sort").as_deref() {
                 Some("name") => found.sort_by(|x, y| entries::natural_cmp(&x.name, &y.name)),
                 Some("modified") => found.sort_by(|x, y| y.modified.cmp(&x.modified)),
@@ -362,7 +476,13 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
                 entries::human_size(bytes),
                 t0.elapsed().as_secs_f64(),
                 p.scanned.load(Ordering::Relaxed),
-                if p.capped.load(Ordering::Relaxed) { "; stopped early (too many matches)" } else { "" }
+                if p.capped.load(Ordering::Relaxed) {
+                    "; stopped early (too many matches)".to_string()
+                } else if !finished {
+                    format!("; stopped after {} s, so there may be more", env.time_limit.as_secs())
+                } else {
+                    String::new()
+                }
             );
             for e in found.iter().take(limit) {
                 out.push_str(&line(e, true));
@@ -374,7 +494,8 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
         }
         "list_folder" => {
             let p = PathBuf::from(s("path").ok_or("path is required")?);
-            let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(300) as usize;
+            // Capped like search (hunt B B11: a huge folder made a reply of tens of MB).
+            let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(300).clamp(1, 5000) as usize;
             let mut v = entries::list_dir(&p).map_err(|e| format!("Can't read {}: {e}", p.display()))?;
             v.sort_by(|x, y| y.is_dir.cmp(&x.is_dir).then(entries::natural_cmp(&x.name, &y.name)));
             let mut out = format!("{} ({} items)\n", p.display(), v.len());
@@ -391,8 +512,10 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             let e = Entry::from_path(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             let mut out = format!("{}\ntype: {}\n", p.display(), entries::type_label(&e));
             if e.is_dir {
-                let (bytes, files) = dir_size(&p);
-                out.push_str(&format!("size: {} in {files} files\n", entries::human_size(bytes)));
+                // Bounded (hunt B B2: a 52k-file folder took 51 s and blocked every later call).
+                let (bytes, files, whole) = dir_size(&p, INFO_ITEMS, INFO_TIME.min(env.time_limit), &env.stop);
+                let at_least = if whole { "" } else { "at least " };
+                out.push_str(&format!("size: {at_least}{} in {at_least}{files} files{}\n", entries::human_size(bytes), if whole { "" } else { " (counting stopped early; folder_summary or disk_usage give the full picture)" }));
             } else {
                 out.push_str(&format!("size: {} ({} bytes)\n", entries::human_size(e.size), e.size));
             }
@@ -408,9 +531,10 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
                 return Err("paths is required".into());
             }
             let job = crate::compress::start(paths, || {});
-            let t0 = Instant::now();
-            while !job.is_done() && t0.elapsed() < Duration::from_secs(300) {
-                std::thread::sleep(Duration::from_millis(20));
+            if !env.wait(env.time_limit, || job.is_done()) {
+                // Stop the estimate too, instead of leaving it walking.
+                job.cancel.store(true, Ordering::Relaxed);
+                return Err(env.too_long("estimate"));
             }
             let e = job.result().ok_or("The estimate didn't finish.")?;
             Ok(respond(&crate::agentcopy::compression(&e), a))
@@ -421,9 +545,10 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             let r = match (!rescan).then(|| view::load_scan(&p)).flatten() {
                 Some(r) => r,
                 None => {
-                    let job = scan::test_job(p.clone());
-                    let r = scan::run(&job).ok_or("The scan didn't finish.")?;
-                    let _ = view::save_scan(&r);
+                    let r = run_scan(&p, env)?;
+                    if env.save_scans {
+                        let _ = view::save_scan(&r);
+                    }
                     r
                 }
             };
@@ -435,7 +560,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             if !p.is_dir() {
                 return Err(format!("{} isn't a folder.", p.display()));
             }
-            let mut sum = crate::folderinfo::summarize(&p, &AtomicBool::new(false), 400_000, 20_000).ok_or_else(|| format!("Can't read {}.", p.display()))?;
+            let mut sum = crate::folderinfo::summarize(&p, &env.stop, 400_000, 20_000).ok_or_else(|| format!("Can't read {}.", p.display()))?;
             if let Some((r, names)) = view::load_scan_covering(&p) {
                 if let Some(n) = r.tree.at(&names) {
                     crate::folderinfo::merge_scan(&mut sum, &crate::folderinfo::ScanFacts::from_node(&p, n));
@@ -448,7 +573,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             let depth = a.get("depth").and_then(Value::as_u64).unwrap_or(2).clamp(1, 6) as usize;
             let top = a.get("top").and_then(Value::as_u64).unwrap_or(10).clamp(1, 50) as usize;
             let by_count = s("by").as_deref() == Some("count");
-            let (r, names) = scan_for(&p, a.get("rescan").and_then(Value::as_bool).unwrap_or(false), env.save_scans)?;
+            let (r, names) = scan_for(&p, a.get("rescan").and_then(Value::as_bool).unwrap_or(false), env)?;
             let node = r.tree.at(&names).ok_or("That folder isn't in the scan.")?;
             Ok(respond(&crate::agentcopy::tree_map(&p, node, depth, top, by_count), a))
         }
@@ -486,13 +611,23 @@ fn line(e: &Entry, full: bool) -> String {
     }
 }
 
-fn dir_size(p: &Path) -> (u64, u64) {
+/// Bytes and files below `p`, counting at most `max_items` items for at
+/// most `limit` (and not past a cancel). The bool says it saw everything.
+fn dir_size(p: &Path, max_items: u64, limit: Duration, stop: &AtomicBool) -> (u64, u64, bool) {
+    let t0 = Instant::now();
     let mut stack = vec![p.to_path_buf()];
-    let (mut bytes, mut files) = (0, 0);
+    let (mut bytes, mut files, mut seen) = (0, 0, 0u64);
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for de in rd.flatten() {
+            seen += 1;
+            if seen % 256 == 0 && (seen >= max_items || t0.elapsed() >= limit || stop.load(Ordering::Relaxed)) {
+                return (bytes, files, false);
+            }
             let Ok(ft) = de.file_type() else { continue };
+            if ft.is_symlink() {
+                continue; // links and junctions aren't files here (hunt B B7) and aren't followed
+            }
             if ft.is_dir() {
                 stack.push(de.path());
             } else if let Ok(m) = de.metadata() {
@@ -501,7 +636,7 @@ fn dir_size(p: &Path) -> (u64, u64) {
             }
         }
     }
-    (bytes, files)
+    (bytes, files, true)
 }
 
 #[cfg(test)]
@@ -597,7 +732,7 @@ mod tests {
         assert_eq!(j["trees_version"], env!("CARGO_PKG_VERSION"));
 
         // Tree maps scan the folder; nothing is saved to the user's config.
-        let env = Env { labels_db: d.join("no-labels.db"), save_scans: false };
+        let env = Env { labels_db: d.join("no-labels.db"), save_scans: false, ..Env::default() };
         let out = call_with("tree_map", &json!({"path": d, "depth": 1, "format": "json", "rescan": true}), &env).unwrap();
         let j: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(j["kind"], "tree_map");
@@ -630,7 +765,7 @@ mod tests {
             let h = db.hash_for(&files.join("other.jpg")).unwrap();
             db.set_favorite(&h, true).unwrap();
         }
-        let env = Env { labels_db: db_path.clone(), save_scans: false };
+        let env = Env { labels_db: db_path.clone(), save_scans: false, ..Env::default() };
         let out = call_with("labels", &json!({}), &env).unwrap();
         assert!(out.contains("Holiday (1)") && out.contains("1 favourite"), "{out}");
         let out = call_with("labels", &json!({"tag": "holi", "format": "json"}), &env).unwrap();
@@ -654,9 +789,102 @@ mod tests {
         assert!(j["data"]["results"][0]["path"].as_str().unwrap().ends_with("other.jpg"));
         assert_eq!(std::fs::metadata(d.join("labels.db.changed")).and_then(|m| m.modified()).ok(), stamp);
         // No store at all: an empty answer, and nothing gets created.
-        let none = Env { labels_db: d.join("missing/labels.db"), save_scans: false };
+        let none = Env { labels_db: d.join("missing/labels.db"), save_scans: false, ..Env::default() };
         assert!(call_with("labels", &json!({}), &none).unwrap().contains("No labels yet"));
         assert!(!d.join("missing").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn test_env(d: &Path) -> Env {
+        Env { labels_db: d.join("no-labels.db"), save_scans: false, ..Env::default() }
+    }
+
+    #[test]
+    fn kind_with_filter_tokens() {
+        // Hunt B B5: kind + "size:>500" took the tokens as literal name text.
+        let d = temp("kindtok");
+        std::fs::write(d.join("big notes.txt"), vec![b'x'; 2000]).unwrap();
+        std::fs::write(d.join("small notes.txt"), b"x").unwrap();
+        std::fs::write(d.join("big.mp4"), vec![0u8; 2000]).unwrap();
+        let env = test_env(&d);
+        let out = call_with("search_files", &json!({"kind": "document", "query": "size:>500", "folder": d}), &env).unwrap();
+        assert!(out.starts_with("1 match") && out.contains("big notes.txt"), "{out}");
+        let out = call_with("search_files", &json!({"kind": "document", "query": "notes -ext:txt", "folder": d}), &env).unwrap();
+        assert!(out.starts_with("0 matches"), "{out}");
+        let out = call_with("search_files", &json!({"kind": "document", "folder": d}), &env).unwrap();
+        assert!(out.starts_with("2 matches"), "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn long_tools_stop_when_cancelled() {
+        let d = temp("cancel");
+        std::fs::write(d.join("a.txt"), b"hello").unwrap();
+        let env = test_env(&d);
+        env.stop.store(true, Ordering::Relaxed);
+        let e = call_with("search_files", &json!({"query": "a", "folder": d}), &env).unwrap_err();
+        assert!(e.contains("cancelled"), "{e}");
+        let e = call_with("compression_estimate", &json!({"paths": [d]}), &env);
+        // A tiny estimate may finish before the first check; it must never hang.
+        if let Err(e) = e {
+            assert!(e.contains("cancelled"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn file_info_on_a_big_folder_is_bounded() {
+        // Hunt B B2 / B7: bounded count, and links aren't files.
+        let d = temp("info");
+        for i in 0..600 {
+            std::fs::write(d.join(format!("f{i}.bin")), b"12345").unwrap();
+        }
+        let never = AtomicBool::new(false);
+        assert_eq!(dir_size(&d, 1_000_000, Duration::from_secs(60), &never), (3000, 600, true));
+        let (_, files, whole) = dir_size(&d, 256, Duration::from_secs(60), &never);
+        assert!(!whole && files < 600, "{files}");
+        let stop = AtomicBool::new(true);
+        assert!(!dir_size(&d, 1_000_000, Duration::from_secs(60), &stop).2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn deep_folders_dont_overflow_a_small_stack() {
+        // Hunt B B1: ~175 levels overflowed `trees --mcp` (1 MB main thread),
+        // ~400 the app. Scan a 600-level chain on a 1 MB thread.
+        let d = temp("deep");
+        let mut p = d.clone();
+        for _ in 0..600 {
+            p.push("d");
+        }
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("bottom.txt"), vec![b'x'; 10]).unwrap();
+        let root = d.clone();
+        let h = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let job = scan::test_job(root);
+                let r = scan::run(&job).expect("scan");
+                // The kept tree stops at TREE_DEPTH; everything is still counted.
+                let mut depth = 0;
+                let mut n = &r.tree;
+                while let Some(c) = n.children.first() {
+                    n = c;
+                    depth += 1;
+                }
+                let copy = crate::agentcopy::tree_map(Path::new("x"), &r.tree, 6, 50, false);
+                let bytes = bincode::serialize(&r.tree).unwrap();
+                let back: scan::Node = bincode::deserialize(&bytes).unwrap();
+                drop(back);
+                (r.tree.files, depth, copy.text.len())
+            })
+            .unwrap();
+        let (files, depth, _) = h.join().expect("deep scan overflowed");
+        assert_eq!(files, 1);
+        assert!(depth <= scan::TREE_DEPTH + 2, "{depth}");
+        // And the same through the MCP tool.
+        let out = call_with("tree_map", &json!({"path": d, "depth": 6, "format": "json", "rescan": true}), &test_env(&d)).unwrap();
+        assert!(serde_json::from_str::<Value>(&out).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
