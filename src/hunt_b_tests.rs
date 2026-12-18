@@ -274,3 +274,47 @@ fn hunt_b_deep_steps_on_a_small_stack() {
     h.join().unwrap();
     eprintln!("ok");
 }
+
+// ---------------------------------------------------------------- sharing
+
+/// BUG S1 (High): one request with a huge Content-Length kills the process,
+/// no key needed. tiny_http's EqualReader::drop does `vec![0; remaining]` to
+/// throw the unread body away, so the allocation fails and Rust aborts.
+/// Ignored because it takes the test process down with it:
+/// `trees-<hash>.exe hunt_b_huge_content_length --ignored --nocapture`
+#[test]
+#[ignore]
+fn hunt_b_huge_content_length_aborts_the_process() {
+    use std::io::{Read, Write};
+    let dir = crate::share::test_dir("hunt-b-huge");
+    let store = crate::share::links::LinkStore::load(dir.join("share_links.json"));
+    let hub = std::sync::Arc::new(crate::share::Hub::new(store, dir.join("Downloads"), "TESTKEY234", "Test PC"));
+    let (_server, addr) = crate::share::server::serve(hub, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET /api/info HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000000000000\r\nConnection: close\r\n\r\n").unwrap();
+    let mut buf = [0u8; 64];
+    let _ = s.read(&mut buf);
+    eprintln!("answered: {:?}", String::from_utf8_lossy(&buf));
+    drop(s);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    eprintln!("still alive (fixed)");
+}
+
+/// BUG S5: long names lose their extension (cut at 180 characters).
+#[test]
+fn hunt_b_safe_name_keeps_the_extension() {
+    let long = format!("{}.mp4", "x".repeat(400));
+    let s = crate::share::safe_name(&long);
+    assert!(s.chars().count() <= 180);
+    assert!(s.ends_with(".mp4"), "{s}");
+}
+
+/// BUG S6: bidi overrides pass through, so "photo\u{202E}gpj.exe" shows as
+/// "photoexe.jpg" in the Accept prompt, the toast and Explorer.
+#[test]
+fn hunt_b_safe_name_drops_bidi_controls() {
+    for raw in ["photo\u{202E}gpj.exe", "a\u{200F}b.txt", "x\u{2066}y.txt"] {
+        let s = crate::share::safe_name(raw);
+        assert!(!s.chars().any(|c| matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')), "{s:?}");
+    }
+}
