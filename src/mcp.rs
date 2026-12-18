@@ -306,28 +306,34 @@ fn respond(c: &AgentCopy, a: &Value) -> String {
 }
 
 /// The files each tag:, person: and fav token stands for, from the label
-/// store (read-only). None when the query names none.
-fn label_sets(q: &Query, env: &Env) -> Result<Option<Vec<crate::search::LabelSet>>, String> {
+/// store (read-only), and the same for the left-out ones (`-tag:`...).
+/// None when the query names none.
+#[allow(clippy::type_complexity)]
+fn label_sets(q: &Query, env: &Env) -> Result<Option<(Vec<crate::search::LabelSet>, Vec<crate::search::LabelSet>)>, String> {
     if !q.needs_labels() {
         return Ok(None);
     }
     let db = Labels::open_read_only(&env.labels_db).map_err(|e| format!("Can't read the labels store: {e:#}"))?;
+    Ok(Some((label_sets_for(db.as_ref(), &q.tags, &q.people, q.fav), label_sets_for(db.as_ref(), &q.not_tags, &q.not_people, q.not_fav))))
+}
+
+fn label_sets_for(db: Option<&Labels>, tags: &[String], people: &[String], fav: bool) -> Vec<crate::search::LabelSet> {
     let set = |v: Vec<PathBuf>| -> crate::search::LabelSet { Arc::new(v.into_iter().collect()) };
     let mut sets = Vec::new();
-    for t in &q.tags {
-        sets.push(set(db.as_ref().and_then(|d| d.find_tag(t).map(|tag| d.files_with_tag(tag.id))).unwrap_or_default()));
+    for t in tags {
+        sets.push(set(db.and_then(|d| d.find_tag(t).map(|tag| d.files_with_tag(tag.id))).unwrap_or_default()));
     }
-    for p in &q.people {
-        let found = db.as_ref().and_then(|d| d.find_people(p).ok()).and_then(|v| v.into_iter().next());
-        sets.push(set(match (db.as_ref(), found) {
+    for p in people {
+        let found = db.and_then(|d| d.find_people(p).ok()).and_then(|v| v.into_iter().next());
+        sets.push(set(match (db, found) {
             (Some(d), Some(person)) => d.files_with_person(person.id),
             _ => Vec::new(),
         }));
     }
-    if q.fav {
-        sets.push(set(db.as_ref().map(Labels::favorite_files).unwrap_or_default()));
+    if fav {
+        sets.push(set(db.map(Labels::favorite_files).unwrap_or_default()));
     }
-    Ok(Some(sets))
+    sets
 }
 
 /// The label store, read-only: tags, favourites, people.
@@ -443,7 +449,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
                     };
                     let q = Query::parse(&text, crate::folderinfo::now_secs());
                     match label_sets(&q, env)? {
-                        Some(sets) => crate::search::Matcher::from_query(q).with_labels(sets),
+                        Some((sets, not_sets)) => crate::search::Matcher::from_query(q).with_labels(sets).without_labels(not_sets),
                         None => crate::search::Matcher::from_query(q),
                     }
                 }

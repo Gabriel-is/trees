@@ -382,7 +382,7 @@ pub fn summarize(dir: &Path, cancel: &AtomicBool, max_entries: u64, max_ms: u64)
             }
             let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
             let ext = entries::ext_of(&name);
-            let kind = entries::kind_of(&ext, false);
+            let kind = entries::kind_at(&path, &name, &ext, false);
             s.files += 1;
             s.bytes += size;
             s.newest = s.newest.max(mtime);

@@ -38,6 +38,7 @@ mod space;
 mod surface;
 mod tab;
 mod treemap;
+mod tsniff;
 mod update;
 mod theme;
 mod thumbs;
