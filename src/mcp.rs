@@ -9,7 +9,9 @@
 //! Newline-delimited JSON-RPC 2.0, as MCP's stdio transport specifies.
 //! Analyses answer in `agentcopy`'s formats, the same as the app's "Copy
 //! for agents". Only reads: no tool here moves, renames, deletes, tags or
-//! compresses anything, and the label store is opened read-only.
+//! compresses anything, the label store is opened read-only, and scans made
+//! here aren't saved into trees' config folder (they'd replace the app's own
+//! saved scans; hunt B B8).
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +28,8 @@ use crate::query::Query;
 use crate::space::{scan, tips, view};
 
 const PROTOCOL: &str = "2025-06-18";
+/// Versions this server speaks; any other request gets `PROTOCOL` back.
+const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "trees is the user's file explorer. Its tools find files fast (search_files searches every drive, with filter tokens like type:video size:>1gb modified:<7d tag:name fav), list folders, and give the same analyses the app shows: folder_summary (size, types, activity, biggest items), tree_map (the size tree, a few levels deep), disk_usage (what's using space plus cleanup ideas), compression_estimate, and labels (the user's tags and favourites). Analysis tools answer with readable text followed by JSON in a stable envelope {kind, path, generated, trees_version, schema, data}; pass format \"text\" or \"json\" for just one. Every tool only reads: none moves, renames, deletes, tags or compresses anything.";
 
@@ -112,13 +116,25 @@ pub fn handle(msg: &Value) -> Option<Value> {
 }
 
 fn handle_with(msg: &Value, env: &Env) -> Option<Value> {
+    // One JSON-RPC object per line. A batch (an array, which MCP 2025-06-18
+    // no longer allows) or anything else is answered, never ignored: a
+    // client waiting on an id would hang (hunt B B10).
+    if !msg.is_object() {
+        return Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "invalid request: send one JSON-RPC object per line (batches aren't supported)"}}));
+    }
+    // A reply to something we asked: we never ask, so nothing to say.
+    if msg.get("method").is_none() && (msg.get("result").is_some() || msg.get("error").is_some()) {
+        return None;
+    }
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(json!({}));
     let id = id?; // a notification (initialized, cancelled...): nothing to say
     let result: Result<Value, (i64, String)> = match method {
         "initialize" => {
-            let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL);
+            // The client's version when we speak it, else ours (the spec:
+            // the client then decides whether it can go on).
+            let asked = params.get("protocolVersion").and_then(Value::as_str).filter(|v| PROTOCOLS.contains(v)).unwrap_or(PROTOCOL);
             Ok(json!({
                 "protocolVersion": asked,
                 "capabilities": {"tools": {}},
@@ -130,8 +146,12 @@ fn handle_with(msg: &Value, env: &Env) -> Option<Value> {
         "tools/list" => Ok(json!({"tools": tools()})),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            Ok(match call_with(name, &args, env) {
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => Ok(json!({})),
+                Some(a @ Value::Object(_)) => Ok(a.clone()),
+                Some(_) => Err("arguments must be an object, like {\"path\": \"C:\\\\Users\"}".to_string()),
+            };
+            Ok(match args.and_then(|args| call_with(name, &args, env)) {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
                 Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
             })
@@ -233,7 +253,8 @@ fn tools() -> Value {
 /// Where the tools look things up (tests point it at temp files).
 pub struct Env {
     pub labels_db: PathBuf,
-    /// Keep fresh scans for next time (off in tests: they'd land in the user's config folder).
+    /// Keep fresh scans for next time in the config folder. Off: the MCP
+    /// server only reads (a scan made here would replace the app's own).
     pub save_scans: bool,
     /// Set when the client cancels the call (or goes away): long work stops.
     pub stop: Arc<AtomicBool>,
@@ -243,7 +264,7 @@ pub struct Env {
 
 impl Default for Env {
     fn default() -> Self {
-        Env { labels_db: crate::labels::db_path(), save_scans: true, stop: Arc::default(), time_limit: TOOL_TIME }
+        Env { labels_db: crate::labels::db_path(), save_scans: false, stop: Arc::default(), time_limit: TOOL_TIME }
     }
 }
 
@@ -305,6 +326,82 @@ fn respond(c: &AgentCopy, a: &Value) -> String {
     }
 }
 
+// ---------------------------------------------------------------- arguments
+//
+// Hunt B B9: wrong arguments used to be swapped for defaults without a word
+// (limit: -1, sort: "bogus", a folder that doesn't exist gave "0 matches").
+// Now they're refused with a message saying what's wanted.
+
+/// A string argument, or None when it's absent (or null).
+fn str_arg(a: &Value, key: &str) -> Result<Option<String>, String> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+/// One of `allowed`, or None when absent.
+fn enum_arg(a: &Value, key: &str, allowed: &[&str]) -> Result<Option<String>, String> {
+    match str_arg(a, key)? {
+        Some(v) if !allowed.contains(&v.as_str()) => Err(format!("{key} must be one of {}, not \"{v}\"", allowed.join(", "))),
+        v => Ok(v),
+    }
+}
+
+/// A whole number from `min` (default when absent); values past `max` are
+/// held at `max`, as the tool descriptions say.
+fn int_arg(a: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<usize, String> {
+    let v = match a.get(key) {
+        None | Some(Value::Null) => return Ok(default as usize),
+        Some(v) => v,
+    };
+    let n = v.as_u64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64));
+    match n {
+        Some(n) if n >= min => Ok(n.min(max) as usize),
+        _ => Err(format!("{key} must be a whole number from {min} to {max}")),
+    }
+}
+
+fn bool_arg(a: &Value, key: &str) -> Result<bool, String> {
+    match a.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{key} must be true or false")),
+    }
+}
+
+/// A full path (`C:\...`, `\\server\share\...`). Relative paths are refused: they'd
+/// be read against this process's working folder, which the caller can't know.
+fn full_path(raw: &str, key: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(raw.trim());
+    if raw.trim().is_empty() {
+        return Err(format!("{key} is empty"));
+    }
+    if !p.is_absolute() {
+        return Err(format!("{key} must be a full path (like C:\\Users\\me\\Videos), not \"{raw}\""));
+    }
+    Ok(p)
+}
+
+fn path_arg(a: &Value, key: &str) -> Result<PathBuf, String> {
+    let raw = str_arg(a, key)?.ok_or_else(|| format!("{key} is required"))?;
+    full_path(&raw, key)
+}
+
+/// A folder argument that must exist and be a folder.
+fn folder_arg(a: &Value, key: &str) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = str_arg(a, key)? else { return Ok(None) };
+    let p = full_path(&raw, key)?;
+    match std::fs::metadata(&p) {
+        Ok(m) if m.is_dir() => Ok(Some(p)),
+        Ok(_) => Err(format!("{} is a file, not a folder", p.display())),
+        Err(e) => Err(format!("{} can't be opened: {e}", p.display())),
+    }
+}
+
+const FORMATS: &[&str] = &["both", "text", "json"];
+
 /// The files each tag:, person: and fav token stands for, from the label
 /// store (read-only). None when the query names none.
 fn label_sets(q: &Query, env: &Env) -> Result<Option<Vec<crate::search::LabelSet>>, String> {
@@ -340,7 +437,7 @@ fn labels_report(a: &Value, env: &Env) -> Result<AgentCopy, String> {
     let list = |title: String, files: Vec<PathBuf>, what: Value| -> AgentCopy {
         let mut t = format!("## {title}\n- {} item{}\n", files.len(), if files.len() == 1 { "" } else { "s" });
         for f in files.iter().take(LABEL_LIST) {
-            t.push_str(&format!("- {}{}\n", f.display(), if f.is_dir() { "/" } else { "" }));
+            t.push_str(&format!("- {}{}\n", crate::agentcopy::tx(&f.display().to_string()), if f.is_dir() { "/" } else { "" }));
         }
         if files.len() > LABEL_LIST {
             t.push_str(&format!("- … {} more\n", files.len() - LABEL_LIST));
@@ -374,7 +471,7 @@ fn labels_report(a: &Value, env: &Env) -> Result<AgentCopy, String> {
             }
         };
         let names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
-        let mut t = format!("## Labels: {}\n", p.display());
+        let mut t = format!("## Labels: {}\n", crate::agentcopy::tx(&p.display().to_string()));
         t.push_str(&format!("- Tags: {}\n", if names.is_empty() { "none".into() } else { names.join(", ") }));
         if !p.is_dir() {
             t.push_str(&format!("- Favourite: {}\n", if fav { "yes" } else { "no" }));
@@ -422,15 +519,18 @@ fn scan_for(p: &Path, rescan: bool, env: &Env) -> Result<(scan::ScanResult, Vec<
 
 pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+    enum_arg(a, "format", FORMATS)?;
     match name {
         "search_files" => {
-            let query = s("query").unwrap_or_default();
-            let kind = s("kind").map(|k| parse_kind(&k)).transpose()?;
+            let query = str_arg(a, "query")?.unwrap_or_default();
+            let kind_name = str_arg(a, "kind")?;
+            let kind = kind_name.as_deref().map(parse_kind).transpose()?;
             if query.trim().is_empty() && kind.is_none() {
                 return Err("Give a query, a kind, or both.".into());
             }
-            let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 2000) as usize;
-            let folder = s("folder").map(PathBuf::from);
+            let limit = int_arg(a, "limit", 100, 1, 2000)?;
+            let sort = enum_arg(a, "sort", &["name", "size", "modified"])?;
+            let folder = folder_arg(a, "folder")?;
             let roots: Vec<PathBuf> = crate::shell::drives().into_iter().map(|d| d.mount).collect();
             let m = match (kind, query.trim().is_empty()) {
                 (Some(k), true) => crate::search::Matcher::of_kind(k),
@@ -438,7 +538,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
                     // kind + query (hunt B B5): the kind becomes a type: token so
                     // the query's own filter tokens (size:, modified:, in:...) count.
                     let text = match &kind {
-                        Some(_) => format!("type:{} {query}", s("kind").unwrap_or_default()),
+                        Some(_) => format!("type:{} {query}", kind_name.as_deref().unwrap_or_default()),
                         None => query.clone(),
                     };
                     let q = Query::parse(&text, crate::folderinfo::now_secs());
@@ -459,7 +559,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
                 return Err(env.too_long("search"));
             }
             let mut found: Vec<Entry> = rx.try_iter().flatten().collect();
-            match s("sort").as_deref() {
+            match sort.as_deref() {
                 Some("name") => found.sort_by(|x, y| entries::natural_cmp(&x.name, &y.name)),
                 Some("modified") => found.sort_by(|x, y| y.modified.cmp(&x.modified)),
                 _ => found.sort_by(|x, y| y.size.cmp(&x.size)),
@@ -493,9 +593,9 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             Ok(out)
         }
         "list_folder" => {
-            let p = PathBuf::from(s("path").ok_or("path is required")?);
+            let p = path_arg(a, "path")?;
             // Capped like search (hunt B B11: a huge folder made a reply of tens of MB).
-            let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(300).clamp(1, 5000) as usize;
+            let limit = int_arg(a, "limit", 300, 1, 5000)?;
             let mut v = entries::list_dir(&p).map_err(|e| format!("Can't read {}: {e}", p.display()))?;
             v.sort_by(|x, y| y.is_dir.cmp(&x.is_dir).then(entries::natural_cmp(&x.name, &y.name)));
             let mut out = format!("{} ({} items)\n", p.display(), v.len());
@@ -508,7 +608,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             Ok(out)
         }
         "file_info" => {
-            let p = PathBuf::from(s("path").ok_or("path is required")?);
+            let p = path_arg(a, "path")?;
             let e = Entry::from_path(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             let mut out = format!("{}\ntype: {}\n", p.display(), entries::type_label(&e));
             if e.is_dir {
@@ -526,7 +626,12 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             Ok(out)
         }
         "compression_estimate" => {
-            let paths: Vec<PathBuf> = a.get("paths").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(PathBuf::from).collect()).unwrap_or_default();
+            let paths: Vec<PathBuf> = match a.get("paths") {
+                None | Some(Value::Null) => return Err("paths is required".into()),
+                Some(Value::Array(v)) => v.iter().map(|p| p.as_str().ok_or_else(|| "paths must be a list of full paths".to_string()).and_then(|p| full_path(p, "paths"))).collect::<Result<_, _>>()?,
+                Some(Value::String(p)) => vec![full_path(p, "paths")?],
+                Some(_) => return Err("paths must be a list of full paths".into()),
+            };
             if paths.is_empty() {
                 return Err("paths is required".into());
             }
@@ -540,8 +645,8 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             Ok(respond(&crate::agentcopy::compression(&e), a))
         }
         "disk_usage" => {
-            let p = PathBuf::from(s("path").ok_or("path is required")?);
-            let rescan = a.get("rescan").and_then(Value::as_bool).unwrap_or(false);
+            let p = path_arg(a, "path")?;
+            let rescan = bool_arg(a, "rescan")?;
             let r = match (!rescan).then(|| view::load_scan(&p)).flatten() {
                 Some(r) => r,
                 None => {
@@ -556,7 +661,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             Ok(respond(&crate::agentcopy::disk_usage(&r, &tips), a))
         }
         "folder_summary" => {
-            let p = PathBuf::from(s("path").ok_or("path is required")?);
+            let p = path_arg(a, "path")?;
             if !p.is_dir() {
                 return Err(format!("{} isn't a folder.", p.display()));
             }
@@ -569,15 +674,23 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             Ok(respond(&crate::agentcopy::folder_summary(&p, &sum), a))
         }
         "tree_map" => {
-            let p = PathBuf::from(s("path").ok_or("path is required")?);
-            let depth = a.get("depth").and_then(Value::as_u64).unwrap_or(2).clamp(1, 6) as usize;
-            let top = a.get("top").and_then(Value::as_u64).unwrap_or(10).clamp(1, 50) as usize;
-            let by_count = s("by").as_deref() == Some("count");
-            let (r, names) = scan_for(&p, a.get("rescan").and_then(Value::as_bool).unwrap_or(false), env)?;
+            let p = path_arg(a, "path")?;
+            // 0 is taken as 1 (the least there is).
+            let depth = int_arg(a, "depth", 2, 0, 6)?.max(1);
+            let top = int_arg(a, "top", 10, 0, 50)?.max(1);
+            let by_count = enum_arg(a, "by", &["size", "count"])?.as_deref() == Some("count");
+            let (r, names) = scan_for(&p, bool_arg(a, "rescan")?, env)?;
             let node = r.tree.at(&names).ok_or("That folder isn't in the scan.")?;
             Ok(respond(&crate::agentcopy::tree_map(&p, node, depth, top, by_count), a))
         }
-        "labels" => Ok(respond(&labels_report(a, env)?, a)),
+        "labels" => {
+            str_arg(a, "tag")?;
+            bool_arg(a, "favorites")?;
+            if str_arg(a, "path")?.is_some() {
+                path_arg(a, "path")?;
+            }
+            Ok(respond(&labels_report(a, env)?, a))
+        }
         "list_drives" => {
             let mut out = String::new();
             for d in crate::shell::drives() {
@@ -603,7 +716,8 @@ fn parse_kind(k: &str) -> Result<Kind, String> {
 }
 
 fn line(e: &Entry, full: bool) -> String {
-    let name = if full { e.path.display().to_string() } else { e.name.clone() };
+    // One line per item, whatever the name holds (hunt B B13).
+    let name = crate::agentcopy::tx(&if full { e.path.display().to_string() } else { e.name.clone() });
     if e.is_dir {
         format!("[dir]  {name}{}\n", if full { "" } else { "/" })
     } else {
@@ -797,6 +911,73 @@ mod tests {
 
     fn test_env(d: &Path) -> Env {
         Env { labels_db: d.join("no-labels.db"), save_scans: false, ..Env::default() }
+    }
+
+    #[test]
+    fn bad_arguments_are_refused_not_defaulted() {
+        // Hunt B B9.
+        let d = temp("args");
+        std::fs::write(d.join("a.txt"), b"hello").unwrap();
+        let env = test_env(&d);
+        let err = |name: &str, args: Value| call_with(name, &args, &env).unwrap_err();
+        assert!(err("search_files", json!({"query": "a", "folder": d, "limit": -1})).contains("limit must be a whole number"));
+        assert!(err("search_files", json!({"query": "a", "folder": d, "limit": "5"})).contains("limit"));
+        assert!(err("search_files", json!({"query": "a", "folder": d, "limit": 2.5})).contains("limit"));
+        assert!(err("search_files", json!({"query": "a", "folder": d, "sort": "bogus"})).contains("sort must be one of name, size, modified"));
+        assert!(err("search_files", json!({"query": "a", "folder": d, "format": "bogus"})).contains("format must be one of"));
+        assert!(err("search_files", json!({"query": 5, "folder": d})).contains("query must be a string"));
+        assert!(err("search_files", json!({"kind": "movie"})).contains("Unknown kind"));
+        // A folder that isn't there, or is a file, is an error, not "0 matches".
+        assert!(err("search_files", json!({"query": "a", "folder": d.join("missing")})).contains("can't be opened"));
+        assert!(err("search_files", json!({"query": "a", "folder": d.join("a.txt")})).contains("is a file"));
+        // Relative paths would be read against this process's working folder.
+        for rel in [".", "F:", "sub\\x", "a.txt"] {
+            assert!(err("list_folder", json!({"path": rel})).contains("must be a full path"), "{rel}");
+            assert!(err("file_info", json!({"path": rel})).contains("full path"), "{rel}");
+        }
+        assert!(err("compression_estimate", json!({"paths": ["."]})).contains("full path"));
+        assert!(err("compression_estimate", json!({"paths": [1]})).contains("list of full paths"));
+        assert!(err("compression_estimate", json!({"paths": []})).contains("required"));
+        assert!(err("tree_map", json!({"path": d, "by": "weight"})).contains("by must be one of"));
+        assert!(err("tree_map", json!({"path": d, "rescan": "yes"})).contains("rescan must be true or false"));
+        assert!(err("labels", json!({"path": "x.jpg"})).contains("full path"));
+        assert!(err("labels", json!({"favorites": 1})).contains("favorites"));
+        assert!(err("list_folder", json!({})).contains("path is required"));
+        // Good arguments still work; past the max is held at the max; 0 depth is 1.
+        let out = call_with("search_files", &json!({"query": "a", "folder": d, "limit": 99999, "sort": "name", "format": "text"}), &env).unwrap();
+        assert!(out.starts_with("1 match"), "{out}");
+        assert!(call_with("list_folder", &json!({"path": d, "limit": 3.0}), &env).unwrap().contains("a.txt"));
+        assert!(call_with("tree_map", &json!({"path": d, "depth": 0, "top": 0, "rescan": true, "format": "json"}), &env).is_ok());
+        assert!(call_with("compression_estimate", &json!({"paths": d.join("a.txt")}), &env).is_ok());
+        // Arguments that aren't an object.
+        let r = handle_with(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_folder", "arguments": "C:\\"}}), &env).unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("arguments must be an object"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn protocol_versions_and_batches() {
+        // Hunt B B10.
+        let init = |v: Value| handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": v}})).unwrap()["result"]["protocolVersion"].clone();
+        assert_eq!(init(json!("2025-06-18")), "2025-06-18");
+        assert_eq!(init(json!("2024-11-05")), "2024-11-05");
+        assert_eq!(init(json!("1999-01-01")), PROTOCOL, "one we speak, not an echo");
+        assert_eq!(init(json!(42)), PROTOCOL);
+        // A batch gets an Invalid Request answer instead of silence.
+        let r = handle(&json!([{"jsonrpc": "2.0", "id": 77, "method": "ping"}])).unwrap();
+        assert_eq!(r["error"]["code"], -32600);
+        assert!(r["id"].is_null());
+        assert_eq!(handle(&json!("ping")).unwrap()["error"]["code"], -32600);
+        // A reply from the client (we never ask) needs no answer.
+        assert!(handle(&json!({"jsonrpc": "2.0", "id": 5, "result": {}})).is_none());
+        assert!(handle(&json!({"jsonrpc": "2.0", "id": 6, "method": "ping"})).is_some());
+    }
+
+    #[test]
+    fn scans_made_here_are_not_saved() {
+        // Hunt B B8 / review C7: the MCP server only reads, trees' own scans included.
+        assert!(!Env::default().save_scans);
     }
 
     #[test]
