@@ -38,7 +38,6 @@ Run every command below in **PowerShell on Windows** unless it says otherwise. `
 | B11 | Low | MCP list_folder | No cap on `limit` (10k items = 360 KB reply; a 1M-item folder would be ~40 MB) |
 | B12 | Low | tree map layout | `flow()` runs every frame and clones the name path per child; 200k children = 27 ms per frame |
 | B13 | Low | agentcopy text | Names containing newlines or `- ` / `##` break the markdown text copy (POSIX builds only) |
-
 | S1 | **High** | sharing server | One request with a huge `Content-Length` crashes trees, **no key needed** (any device on the LAN) |
 | S2 | **High** | phone upload | A phone upload that is cut off or refused (507) crashes trees, or allocates its whole remaining size in RAM |
 | S3 | Medium | phone upload | Free space is checked per upload, not for uploads in flight: two 210 GB uploads on a 210 GB drive both start |
