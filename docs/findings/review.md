@@ -261,4 +261,221 @@ The candidates below block the UI thread for seconds; H1 and H2 match the report
   usable.
 - Perf PR: no.
 
-(Commit 1 of the review; data-loss and correctness sections follow.)
+### H9. MEDIUM: folder reload sorts and diffs 100k+ entries on the UI thread
+- `src/tab.rs:213-240`: the listing is read on a thread, but `sort_entries`,
+  `diff_listing` (a `HashSet<&Path>` of the whole old listing, `tab.rs:128`) and the
+  `keep` set of every path (`tab.rs:240`) run in `poll` on the UI thread. A watcher
+  reload of a 100k-file folder (downloads, a camera dump) stalls a frame for
+  hundreds of ms each time the folder changes (debounced to 0.3 s, so during a big
+  copy into that folder it's continuous).
+- Fix: as in the perf branch.
+- Perf PR: **yes**, `perf/3-off-ui` (#5) sorts, fingerprints and diffs on the worker;
+  `perf/6-win-listing` (#8) speeds up the listing itself.
+
+### H10. MEDIUM: cloud placeholders (OneDrive "Files On-Demand") are read on the UI thread and hydrated
+- `src/labels.rs:282-311` (hash on select), `src/browser.rs:1220-1225` (text preview
+  `read_head`), `src/compress.rs:307-325` (samples every file), thumbnails.
+  `space/scan.rs:283-286` already knows the `OFFLINE | RECALL_ON_OPEN |
+  RECALL_ON_DATA` attributes; nothing else checks them.
+- Scenario: select a cloud-only video in OneDrive: the hash read triggers a download
+  on the UI thread (hang until it finishes or the network times out). Compression
+  estimate on the OneDrive folder downloads every file it samples, filling C:.
+- Fix: one `is_cloud_placeholder(meta)` helper used before any content read; skip
+  (or ask) for placeholders; never read content on the UI thread.
+- Perf PR: no.
+
+---
+
+## 3. Data-loss risks
+
+### D1. HIGH: "Replace" on a paste/move conflict permanently deletes the existing item first, even a whole folder replaced by a file
+- `src/fileops.rs:254-263` (`transfer`, `Conflict::Replace`): `remove_dir_all(&target)`
+  or `remove_file(&target)` (not the Recycle Bin) **before** the copy/rename. When
+  the source is a file and the target is a folder of the same name (a file `Photos`
+  without extension pasted next to folder `Photos`), the whole folder tree is
+  destroyed; Explorer refuses this case. When the copy then fails (disk full, read
+  error on the dying E: drive, file in use), the old target is gone and the new copy
+  is partial. Undo can't restore it (`Undo::Moved` only renames back).
+- Fix: refuse file-over-folder and folder-over-file; copy to a temp name in the
+  destination first, then recycle the old target (`trash::delete`) and rename the
+  temp into place; record the recycled target in the Undo so it can be restored.
+- Perf PR: no.
+
+### D2. MEDIUM: a failed copy leaves a truncated file under the real name
+- `src/fileops.rs:325-350` (`copy_file`): `File::create(dst)` then chunks with `?` on
+  read/write errors. On error the partial `dst` is left (only cancel removes it),
+  with the original name; for a folder copy every file copied so far plus one
+  truncated file remain and look finished. Same for `Undo::Moved`'s copy fallback
+  (`fileops.rs:397-406`).
+- Fix: copy into `name.trees-copy` and rename on success, remove the partial on
+  error. `File::create` also truncates anything that appeared at `dst` after the
+  `exists()` check: use `create_new`.
+- Perf PR: no.
+
+### D3. MEDIUM: Undo of a merged move moves the destination's pre-existing files too
+- `src/fileops.rs:290-305` (`merge_dir` pushes `(src, target)` for the merged folder)
+  plus `fileops.rs:397-406` (`Undo::Moved` renames `now -> orig` in reverse order when
+  `orig` is gone).
+- Scenario: move `C:\x\Photos` into `D:\` where `D:\Photos` already has 500 files;
+  choose Replace (merge). `merge_dir` removes the now-empty `C:\x\Photos`. Undo
+  processes the folder pair first (it was pushed last); `orig` doesn't exist, so it
+  copies the **whole** `D:\Photos` (the old 500 files included) to `C:\x\Photos` and
+  then `remove_dir_all(D:\Photos)`. The per-file pairs then find their `now` gone.
+  The files survive but leave the place Gabe keeps them; a copy error mid-way
+  leaves a partial copy.
+- Fix: don't record merged folders as a move pair; undo only the leaf items that
+  were actually moved, then remove folders that became empty.
+- Perf PR: no.
+
+### D4. MEDIUM: one unreadable value in settings.json resets everything, and the next save overwrites the old file
+- `src/settings.rs:214-216` (`load`: parse error -> `Settings::default()`),
+  `settings.rs:218-227` (`save` replaces the file).
+- Scenario: settings written by a newer trees (a new enum variant in `sort`, `view`,
+  `ExtraCol`, a face kind), then an older trees runs (downgrade, the zip build), or a
+  hand edit has a typo. Load fails, defaults are used, and the first `save_soon`
+  writes the defaults over the real file: pinned folders, groups, tabs, the home key
+  and the share name are gone.
+- Fix: on parse failure, rename the file to `settings.json.bad-<date>` before using
+  defaults and tell the user; give enums `#[serde(other)]` fallbacks so one unknown
+  value doesn't drop the whole file.
+- Perf PR: no.
+
+### D5. LOW: the sift -> trees config migration is all-or-nothing and never retried
+- `src/settings.rs:185-211`: `copy` stops at the first error (a locked file, disk full:
+  the scan caches can be large and they go to C:) but `new` already exists, so the
+  migration never runs again and the half-copied folder is used. The old folder is
+  kept (good), so nothing is lost, but Gabe sees default settings with no hint.
+  `config_dir()` also stats two folders on every call.
+- Fix: copy into `trees.migrating`, rename to `trees` on success; skip re-creatable
+  caches; memoize `config_dir()` in a `OnceLock`.
+- Perf PR: no.
+
+### D6. LOW: the unfinished-transfer list is written in place
+- `src/share/receive.rs:252-262` (`std::fs::write`, no tmp + rename), unlike settings
+  and links. The installer's `/CLOSEAPPLICATIONS` (`update.rs:469`) or a crash during
+  the write truncates it; resumable downloads are forgotten (their `.trees-part`
+  files then stay in Downloads, see S10).
+- Fix: write tmp + rename everywhere (one helper).
+- Perf PR: no.
+
+### D7. LOW (supply chain): the updater runs whatever installer the GitHub release holds; the checksum is optional and comes from the same release
+- `src/update.rs:90-97`, `update.rs:358-377`: no `.sha256` asset means no hash check;
+  with one, it comes from the same release, so it only guards against truncation. No
+  signature check. Whoever can publish a release (a leaked token, a CI compromise)
+  gets code execution on every installed trees, elevated for all-users installs. The
+  installer waits in `%TEMP%\trees-update` until trees exits (maybe hours) and isn't
+  re-hashed before the helper runs it.
+- Fix: sign releases (an ed25519/minisign public key compiled into trees, signature
+  asset required and verified), re-verify right before launching.
+- Perf PR: no.
+
+### D8. LOW: upgraded installs stay in the old `sift` folder, and old sift updaters can't find trees releases
+- `installer/trees.iss:22-29`: same AppId, so Inno's default `UsePreviousAppDir`
+  keeps `...\Programs\sift` even though `DefaultDirName` is `{autopf}\trees`.
+  Harmless but confusing. Installs of sift from before the rename look for
+  `sift-X.Y.Z-windows-x64-setup.exe` and never see `trees-...`, so they stay on sift
+  until reinstalled by hand (only matters if anyone besides Gabe has sift).
+- Perf PR: no.
+
+---
+
+## 4. Correctness, panics, races, Windows path quirks
+
+### C1. HIGH: the shell context menu on a multi-select spanning folders acts on the wrong files
+- `src/shell.rs:398-416` (`menu_for`): `SHBindToParent(first pidl)` then
+  `GetUIObjectOf(folder, ILFindLastID(each pidl))`: every item's last ID is treated as
+  a child of the **first** item's folder. In a search tab (results from many folders)
+  select `D:\A\clip.mp4` and `E:\B\notes.txt`, right-click: the shell builds its data
+  object from `D:\A\clip.mp4` and `D:\A\notes.txt` (missing, or a different file with
+  that name). trees intercepts only Rename and Delete; Cut/Copy, Send to, 7-Zip,
+  "Move to OneDrive", shredder extensions and Defender "Scan" all get the wrong set,
+  and a same-named file in the first folder gets acted on instead.
+- Fix: if the selection isn't all in one folder, use trees' own menu, or build the
+  menu from absolute PIDLs (`SHCreateShellItemArrayFromIDLists` +
+  `BindToHandler(BHID_SFUIObject)`), as Explorer's search view does.
+- Perf PR: no.
+
+### C2. MEDIUM: negated filter tokens are silently treated as positive (`-ext:tmp` finds only .tmp)
+- `src/query.rs`, `Query::parse`: the keyless branch handles `t.neg`; the keyed branch
+  (`match key.as_str()`) ignores it. `tokens` sets `neg` for `-type:video`,
+  `-ext:tmp`, `-in:node_modules`, `-tag:x`, `-size:>1gb`.
+- Scenario: Gabe cleans up with `size:>1gb -ext:mkv` expecting "big files that aren't
+  mkv", gets only big mkv files, selects all, Delete: he recycles exactly what he
+  meant to keep. MCP `search_files` has the same bug.
+- Fix: support negation per key (exclude kinds/exts/within/tags), or until then
+  report `-key:` as a problem token so the box shows it as not understood.
+- Perf PR: no.
+
+### C3. LOW: other query edge cases
+- `size:<0` becomes `max_size = 0` (matches empty files instead of nothing);
+  `modified:<5m` means 5 months, not minutes (`parse_age`: `m` = month);
+  `ext:tar.gz` never matches (`ext_of` gives `gz`); `?` in a wildcard matches one
+  byte, not one character (`entries.rs:277-299`), so it misses on non-ASCII names.
+- Perf PR: no.
+
+### C4. LOW: label paths aren't fully normalized on Windows
+- `src/labels.rs:121-129` (`norm_path`): lowercases and fixes slashes, but keeps
+  `\\?\` prefixes, 8.3 short names (`C:\PROGRA~1`) and mapped-drive vs UNC spellings.
+  One folder can be tagged under two keys, and a tag seems to vanish when the folder
+  is reached another way. Same family: `fileops::restore_from_trash` matches
+  `original_path() == p` exactly, so undoing a recycle done from an 8.3 or
+  differently-cased path says "aren't in the Recycle Bin anymore".
+- Fix: one `canonical_key(path)` (long name via `GetLongPathNameW` or the final path,
+  strip `\\?\` / `\\?\UNC\`, lowercase) for labels and trash matching.
+- Perf PR: no.
+
+### C5. LOW: drag-and-drop decides move vs copy from the first item only
+- `src/app.rs:644-652` (`DropOn`): `other_drive` compares only `paths[0]`'s prefix
+  with the target. Dragging search results from C: and D: onto a D: folder moves the
+  C: ones too (copy + delete across drives) where Explorer would copy them. The
+  prefix compare is also case- and `\\?\`-sensitive, which errs toward copy (safe).
+- Fix: decide per item.
+- Perf PR: no.
+
+### C6. LOW: a folder whose summary fails stays "pending" while on screen
+- `src/folderinfo.rs:543-565`: when `summarize` returns None (denied, vanished)
+  nothing is sent back, so `slot.pending` stays set and the face shows as working
+  until it scrolls away.
+- Fix: send an empty/denied summary on failure.
+- Perf PR: no.
+
+### C7. LOW: MCP is read-only for user data, but not for trees' own state
+- `src/mcp.rs:299-314` (`scan_for` saves scan caches when `env.save_scans`);
+  `labels_report` with `path` reads the file to hash it. No tool moves, renames,
+  deletes or tags (checked every arm of `call_with`), and the label store is opened
+  `SQLITE_OPEN_READ_ONLY`. Fine, but the instructions say "every tool only reads":
+  drop the cache save in MCP mode or say so.
+- Perf PR: no.
+
+### C8. INFO: 0.4.0 commits on this personal repo carry the work email
+- `git log origin/main`: the 0.4.0 commits are authored by the work identity
+  (`...@qsrsoft.com`) on `Gabriel-is/trees`; only the merge is `Gabriel-is`. The perf
+  branches use the `users.noreply.github.com` address. Set `user.email` in
+  `F:\dev\sift` to the personal noreply address. GitHub also rejects pushes that use
+  the private personal address (this review hit that and used the noreply address).
+
+Skimmed with nothing worth reporting: `treemap.rs` (indexing guarded by non-empty
+checks), `agentcopy.rs` (slices bounded by `len() > top`), `compress.rs` (apart from
+H10), `eggs.rs` (drawing only, no I/O), `faces.rs` (settings and drawing).
+
+---
+
+## Counts
+
+| Severity | Count | IDs |
+|---|---|---|
+| Critical | 0 | |
+| High | 7 | S1, H1, H2, H3, H4, D1, C1 |
+| Medium | 13 | S2, S3, S4, S5, H5, H6, H7, H9, H10, D2, D3, D4, C2 |
+| Low | 15 | S6, S7, S8, S9, S10, H8, D5, D6, D7, D8, C3, C4, C5, C6, C7 |
+| Info | 1 | C8 |
+
+Covered by the perf PRs: H4 (`perf/4-search-merge`, `perf/2-sort`) and H9
+(`perf/3-off-ui`, `perf/6-win-listing`). Everything else is open.
+
+Most likely causes of bug #8, in order: H1 (the 8 s SQLite busy wait and the
+synchronous file hash when a result is selected, especially while scrub writes the
+shared labels DB or the file sits on a sleeping drive), then H2 (shell extensions in
+`QueryContextMenu` on the UI thread). H4 + H5 + H6 make every frame of a 113k-result
+library tab slow enough that either one pushes it past 5 s. H3 if a pin points at the
+NAS or an unplugged drive.
