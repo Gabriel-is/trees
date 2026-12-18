@@ -1153,19 +1153,24 @@ impl App {
         let area = egui::Area::new(egui::Id::new("fallback-menu")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
             frame.show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(max_h).auto_shrink([true, true]).show(ui, |ui| {
-                    ui.set_min_width(230.0);
+                    // A fixed width: an Area's room is the whole screen, so
+                    // "as wide as available" would be the screen.
+                    const W: f32 = 320.0;
+                    ui.set_min_width(W);
+                    ui.set_max_width(W);
+                    ui.visuals_mut().button_frame = false;
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.spacing_mut().button_padding = vec2(10.0, 4.0);
                     let row = |ui: &mut egui::Ui, label: &str, shortcut: &str, color: Color32, enabled: bool| -> bool {
                         let b = egui::Button::new(RichText::new(label).color(if enabled { color } else { th.text_faint }))
                             .shortcut_text(RichText::new(shortcut).color(th.text_faint))
                             .frame(false)
-                            .min_size(vec2(ui.available_width(), 26.0));
+                            .min_size(vec2(W, 26.0));
                         ui.add_enabled(enabled, b).clicked()
                     };
                     let sep = |ui: &mut egui::Ui| {
                         ui.add_space(2.0);
-                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(vec2(W, 1.0), Sense::hover());
                         ui.painter().rect_filled(r.shrink2(vec2(6.0, 0.0)), 0.0, th.line);
                         ui.add_space(2.0);
                     };
