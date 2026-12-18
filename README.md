@@ -109,4 +109,4 @@ The video preview engine comes from [scrub](https://github.com/Gabriel-is/scrub)
 the storage categories, junk rules and cleanup ideas come from the Glass
 widget's storage dashboard. Same author for both.
 
-No license chosen yet.
+AGPL-3.0-only. See [LICENSE](LICENSE).
