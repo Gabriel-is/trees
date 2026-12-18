@@ -260,6 +260,55 @@ press+release on the tree map canvas isn't a click there (a 150 ms press is). Re
 - **Where:** `src/app/treemap.rs`, the curved edge drawing: in a wrapped (Down) grid route through the
   column rail like Rounded does.
 
+#### B7. Dropping files on a folder in the file list does nothing [seen + code]
+- **Repro:** in `hunt-a-files`, drag `Leo.txt` onto the `mood` folder (face or name) and let go.
+- **Expected:** `Leo.txt` moves into `mood`.
+- **Actual:** `mood` lights up as a drop target with the `Leo.txt` chip (`i10-drop-on-folder.jpg`), but on
+  release nothing happens and the file stays put (checked on disk). `grid_view` calls `background()` before
+  the tiles, and egui's `contains_pointer` is true for **every** widget under the pointer (egui 0.31
+  `hit_test.rs`: "All widgets that contains the pointer"), so the background's `dnd_release_payload` takes
+  the payload first, with the current folder as target. `DropOn` then filters out paths whose parent is the
+  target, so it's a silent no-op. Same order in details view. Drag-to-folder is one of the most used
+  Explorer moves.
+- **Where:** `src/browser.rs` `background` (take the payload only when no item is under the pointer, e.g.
+  check `item_rects` at the pointer, or run it after the tiles and skip if one took it).
+
+#### B8. Searching while "What's using space" is open leaves the space screen up [seen]
+- **Repro:** right-click a folder → Analyze, then type `file1` in the search box.
+- **Expected:** the results show (or search stays inside the space screen).
+- **Actual:** the tab title and breadcrumb change to "Search results for file1" and the status bar says 111
+  items, but the space screen keeps covering them until **Back to files** (`i07-search-under-space.jpg`).
+- **Where:** `src/app.rs` search start: set the tab's view back to `TabView::Files`.
+
+#### B9. Ctrl+F (and F3/Ctrl+E) doesn't select the text already in the search box [seen]
+- **Repro:** search `size:>1mb`, click the file area, press Ctrl+F, type `theme:win98`.
+- **Expected:** the new text replaces the old (Explorer and browsers select all on Ctrl+F).
+- **Actual:** it's appended: `size:>1mbtheme:win98`, which runs a broken search. Ctrl+A pressed right after
+  Ctrl+F (same frame) goes to the file list's select-all instead, because `typing` is read before the box
+  gets focus.
+- **Where:** `src/app.rs` `focus_search` handling: select all (`TextEditState` cursor range) when focusing.
+
+#### B10. Tabs can't be dragged to reorder, and have no right-click menu [seen + code]
+- **Repro:** open 3 tabs, drag the first to the end.
+- **Actual:** nothing moves; tabs are `Sense::click()` only, and there's no tab menu (close others,
+  duplicate) and no full-title tooltip for names cut at 22 chars.
+- **Where:** `src/app.rs` `tab_strip`.
+
+#### B11. Scope "Everywhere" keeps the folder breadcrumb, and sticks for later searches [seen]
+- **Repro:** in `hunt-a-files`, search `size:>1mb`, click the scope button (Everywhere).
+- **Actual:** it now searches every drive (25,802 results and climbing), but the path still reads
+  `This PC › F: › dev › scratch › hunt-a-files › Search results…` (`i08-scope-everywhere-crumb.jpg`), and the
+  box's placeholder stays "Search everywhere" in other folders and tabs afterwards, so the next quick search
+  in a small folder walks all drives. Two tooltips (the box's and the button's) also overlap there.
+- **Where:** `src/app.rs` search/breadcrumb (show `This PC › Search…` for an all-drives search); keep scope
+  per search, or reset it on navigation.
+
+#### B12. Insights shows "Looking inside…" forever for search results [seen]
+- **Repro:** search `file1` in `hunt-a-files` with the insights pane open.
+- **Actual:** the pane shows the folder icon, `hunt-a-files` and a spinner "Looking inside…" for the whole
+  session (over 2 minutes, through several searches), never a summary or "pick an item".
+- **Where:** insights pane for `Location::Search` in `src/app/folders.rs` / `src/folderinfo.rs`.
+
 ### Low
 
 #### B5. "N smaller files" isn't smaller [seen]
@@ -271,3 +320,24 @@ press+release on the tree map canvas isn't a click there (a 150 ms press is). Re
 #### B6. "Size 14 bytes (14 bytes)" in the side panel [seen]
 - Under 1 KB the exact-bytes suffix repeats the same number. **Where:** side panel details in
   `src/browser.rs` (only add the "(N bytes)" part when the human size is rounded).
+
+#### B13. Library chips: same-named folders look the same, and chips reorder while results stream in [seen]
+- All videos shows two `nvidia` chips and two `Fortnite` chips with nothing to tell them apart, and as counts
+  grow a new chip (Movies) jumps in at position 2 and pushes the rest right, under the pointer
+  (`i09-library-chips.jpg`). Add the parent folder on a tie; freeze the order while the pointer is over the row.
+  **Where:** chip row in `src/browser.rs` (search results header).
+
+#### B14. Esc doesn't close the Keyboard shortcuts window (Ctrl+/) [seen]
+- Only its × works (`i13-help-esc.jpg`). Same likely for Folder faces. **Where:** `src/app.rs` help window.
+
+#### B15. Search hints: `modified:` label runs into its description [seen]
+- In the hint list the `modified:` key overlaps "when it changed…" (`i11-win98-hints.jpg`, all themes).
+  **Where:** search hint popup layout (fixed key column width is too narrow for `modified:`).
+
+#### B16. Noir egg keeps colored chart and drive bars [seen]
+- `theme:noir` makes folders case files, but the ring legend (blue/orange/green/red) and the red C: bar stay
+  in color (`i12-noir.jpg`). **Where:** egg palette for kind colors in `src/theme.rs`.
+
+#### B17. Small text in the Folder faces editor and tree map [seen]
+- The ◀ ▶ × buttons, the help line in Folder faces, and "click to list"/sizes on tree map cards are below the
+  14 px floor at 100% scale. **Where:** `src/faces.rs` `deck_editor` (`small_button`), `src/app/treemap.rs` `f(12.5)`.
