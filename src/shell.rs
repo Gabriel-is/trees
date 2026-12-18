@@ -203,22 +203,132 @@ pub fn native_menu_ok(paths: &[PathBuf]) -> bool {
 
 /// The shell's right-click menu for these items at the mouse, or
 /// `Unsupported` (use trees' own menu) when they span folders or are too many.
-/// `extended` adds the Shift+right-click extras.
-pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool, share: &ShareItems) -> MenuOutcome {
+/// `extended` adds the Shift+right-click extras; `ours` puts trees' items on
+/// top (when the Windows menu is the right-click menu, not "More options").
+pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool, share: &ShareItems, ours: bool) -> MenuOutcome {
     if !native_menu_ok(paths) {
         return MenuOutcome::Unsupported;
     }
     #[cfg(windows)]
     {
         crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Building);
-        let out = win::context_menu(hwnd, paths, None, extended, share);
+        let out = win::context_menu(hwnd, paths, None, extended, share, ours);
         crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
         out
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, paths, extended, share);
+        let _ = (hwnd, paths, extended, share, ours);
         MenuOutcome::Unsupported
+    }
+}
+
+/// Run one of the Windows menu's commands by its verb (a verb pinned to
+/// trees' menu). Same limits as the menu itself.
+pub fn run_verb(hwnd: isize, paths: &[PathBuf], verb: &str) -> Result<()> {
+    if !native_menu_ok(paths) {
+        return Err(anyhow!("Windows' menu can't act on items from several folders at once"));
+    }
+    #[cfg(windows)]
+    {
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Invoking);
+        let r = win::invoke_verb(hwnd, paths, verb);
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
+        r
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, verb);
+        Err(anyhow!("not available here"))
+    }
+}
+
+/// Verbs trees handles itself (or that point back at trees), so they aren't
+/// offered for pinning: Rename and Delete go through trees (undo works).
+const OWN_VERBS: [&str; 4] = ["rename", "delete", "trees", "sift"];
+
+/// Commands seen in Windows menus this session, as (verb, label), for the
+/// "pin to trees' menu" list. Only those with a canonical verb can be pinned.
+static SEEN_VERBS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn note_verb(verb: &str, label: &str) {
+    if verb.is_empty() || OWN_VERBS.iter().any(|v| v.eq_ignore_ascii_case(verb)) {
+        return;
+    }
+    let label = crate::ctxmenu::clean_label(label);
+    if label.is_empty() {
+        return;
+    }
+    let mut seen = SEEN_VERBS.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|(v, _)| v == verb) && seen.len() < 300 {
+        seen.push((verb.to_string(), label));
+    }
+}
+
+pub fn seen_verbs() -> Vec<(String, String)> {
+    SEEN_VERBS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A verb that points back at trees, or at sift (trees' old name): not shown
+/// in trees' copy of the Windows menu.
+pub fn is_own_verb(verb: &str) -> bool {
+    verb.eq_ignore_ascii_case("trees") || verb.eq_ignore_ascii_case("sift")
+}
+
+/// More than this many items aren't dragged out to other apps (the shell
+/// builds an ID list per item on the UI thread).
+pub const DRAG_OUT_MAX: usize = 5000;
+
+/// Hand files to Windows' drag and drop, so they can be dropped on
+/// Explorer, the desktop, a browser's upload box, Discord... Runs until the
+/// drop or Esc. Returns the drop effect (0 = cancelled). Windows only.
+pub fn drag_out(hwnd: isize, paths: &[PathBuf]) -> Result<u32> {
+    if paths.is_empty() || paths.len() > DRAG_OUT_MAX {
+        return Err(anyhow!("can't drag {} items out at once", paths.len()));
+    }
+    #[cfg(windows)]
+    {
+        win::drag_out(hwnd, paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Err(anyhow!("not available here"))
+    }
+}
+
+/// The mouse is over something other than trees' window (another app, the
+/// desktop, the taskbar), even if trees' window is behind it.
+pub fn pointer_outside_window(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        hwnd != 0 && win::pointer_outside_window(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+/// An "Open in sift" entry left in Explorer's menu by sift (trees' old
+/// name): its command runs sift.exe.
+pub fn is_stale_sift_command(cmd: &str) -> bool {
+    let c = cmd.to_ascii_lowercase().replace('/', "\\");
+    c.contains("\\sift.exe") || c.trim_start_matches('"').starts_with("sift.exe")
+}
+
+/// Remove the current user's stale "Open in sift" entries (hunt A B3: they
+/// outlived the rename when trees was installed for all users, or never by
+/// the installer). Only keys whose command runs sift.exe. Returns how many.
+pub fn remove_stale_sift_verbs() -> usize {
+    #[cfg(windows)]
+    {
+        win::remove_stale_sift_verbs()
+    }
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
 
@@ -227,7 +337,7 @@ pub fn background_menu(hwnd: isize, dir: &Path, extended: bool) -> MenuOutcome {
     #[cfg(windows)]
     {
         crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Building);
-        let out = win::context_menu(hwnd, &[], Some(dir), extended, &ShareItems::default());
+        let out = win::context_menu(hwnd, &[], Some(dir), extended, &ShareItems::default(), false);
         crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
         out
     }
@@ -491,7 +601,48 @@ mod win {
         String::from_utf16_lossy(&buf[..n])
     }
 
-    pub fn context_menu(hwnd: isize, paths: &[PathBuf], background: Option<&Path>, extended: bool, share: &super::ShareItems) -> MenuOutcome {
+    /// Drop repeated entries (two handlers adding the same command, hunt A
+    /// B3) and the entries that point back at trees or sift, and note the
+    /// verbs for pinning. Top level only; submenus are left as they are.
+    unsafe fn tidy(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, cm: &IContextMenu, first: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MFT_SEPARATOR, MF_BYPOSITION, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MIIM_SUBMENU};
+        let n = GetMenuItemCount(Some(menu)).max(0) as u32;
+        let mut items: Vec<(bool, String)> = Vec::new();
+        let mut own: Vec<usize> = Vec::new();
+        for pos in 0..n {
+            let mut buf = [0u16; 260];
+            let mut mii = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_STRING | MIIM_SUBMENU,
+                dwTypeData: windows::core::PWSTR(buf.as_mut_ptr()),
+                cch: buf.len() as u32 - 1,
+                ..Default::default()
+            };
+            if GetMenuItemInfoW(menu, pos, true, &mut mii).is_err() {
+                items.push((false, String::new()));
+                continue;
+            }
+            let sep = mii.fType.0 & MFT_SEPARATOR.0 != 0;
+            let len = (mii.cch as usize).min(buf.len());
+            let label = if sep { String::new() } else { String::from_utf16_lossy(&buf[..len]) };
+            if !sep && mii.hSubMenu.is_invalid() && mii.wID >= first && mii.wID < 0x8000 {
+                let verb = verb_of(cm, mii.wID - first);
+                if super::is_own_verb(&verb) {
+                    own.push(pos as usize);
+                } else {
+                    super::note_verb(&verb, &label);
+                }
+            }
+            items.push((sep, label));
+        }
+        let mut gone = crate::ctxmenu::duplicate_positions(&items, &own);
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        for pos in gone {
+            let _ = DeleteMenu(menu, pos as u32, MF_BYPOSITION);
+        }
+    }
+
+    pub fn context_menu(hwnd: isize, paths: &[PathBuf], background: Option<&Path>, extended: bool, share: &super::ShareItems, ours: bool) -> MenuOutcome {
         let hwnd = hwnd_of(hwnd);
         let Ok((cm, _ids)) = menu_for(hwnd, paths, background) else { return MenuOutcome::Unsupported };
         unsafe {
@@ -505,6 +656,7 @@ mod win {
                 let _ = DestroyMenu(menu);
                 return MenuOutcome::Unsupported;
             }
+            tidy(menu, &cm, FIRST);
             // trees' own items go first, above the shell's.
             const ASK_CLAUDE: u32 = 0x8001;
             const TAGS: u32 = 0x8002;
@@ -516,7 +668,7 @@ mod win {
             const SHARE_OFF: u32 = 0x8008;
             // "Send to trees" devices: SEND_TO + index.
             const SEND_TO: u32 = 0x8100;
-            if background.is_none() {
+            if background.is_none() && ours {
                 use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING};
                 // Inserted at the top one by one, so last first.
                 let one_folder = paths.len() == 1 && paths[0].is_dir();
@@ -784,6 +936,73 @@ mod win {
         }
     }
 
+    /// The shell's own data object for the items (CF_HDROP, shell ID lists,
+    /// file contents for virtual targets), as Explorer hands out. Items from
+    /// one folder come from that folder; a mix (search results) from the
+    /// desktop folder with absolute ID lists, as Explorer's search view does.
+    pub fn drag_out(hwnd: isize, paths: &[PathBuf]) -> Result<u32> {
+        use windows::Win32::System::Com::IDataObject;
+        use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+        use windows::Win32::UI::Shell::SHDoDragDrop;
+        let hwnd = hwnd_of(hwnd);
+        let ids = pidls(paths)?;
+        unsafe {
+            let data: IDataObject = if super::same_folder(paths) {
+                let folder: IShellFolder = SHBindToParent(ids.0[0], None)?;
+                let children: Vec<*const ITEMIDLIST> = ids.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
+                folder.GetUIObjectOf(hwnd, &children, None)?
+            } else {
+                let desktop = SHGetDesktopFolder()?;
+                let abs: Vec<*const ITEMIDLIST> = ids.0.iter().map(|p| *p as *const _).collect();
+                desktop.GetUIObjectOf(hwnd, &abs, None)?
+            };
+            // A null drop source: the shell's default one (Esc cancels, the
+            // button going up drops, drag images from the data object).
+            let effect = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+            // winit took the mouse capture on button-down and counts on seeing
+            // the button-up to give it back; Windows' drag loop ate that. A
+            // release here resets winit's count (WM_CAPTURECHANGED), so clicks
+            // on other windows aren't kept by trees afterwards.
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            Ok(effect?.0)
+        }
+    }
+
+    pub fn pointer_outside_window(h: isize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return false;
+            }
+            let under = WindowFromPoint(pt);
+            under.is_invalid() || GetAncestor(under, GA_ROOT) != hwnd_of(h)
+        }
+    }
+
+    pub fn remove_stale_sift_verbs() -> usize {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{RegDeleteTreeW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+        let mut removed = 0;
+        for key in [r"Software\Classes\Directory\shell\sift", r"Software\Classes\Drive\shell\sift", r"Software\Classes\Directory\Background\shell\sift"] {
+            let sub = HSTRING::from(format!(r"{key}\command"));
+            let mut buf = [0u16; 1024];
+            let mut size = (buf.len() * 2) as u32;
+            let r = unsafe {
+                RegGetValueW(HKEY_CURRENT_USER, &sub, PCWSTR::null(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size))
+            };
+            if r != ERROR_SUCCESS {
+                continue;
+            }
+            let n = (size as usize / 2).min(buf.len());
+            let cmd = String::from_utf16_lossy(&buf[..n]);
+            if super::is_stale_sift_command(cmd.trim_end_matches('\0')) && unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) } == ERROR_SUCCESS {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     #[allow(dead_code)]
     fn _assert_interface<T: Interface>() {}
 }
@@ -807,5 +1026,29 @@ mod menu_tests {
         let many: Vec<PathBuf> = (0..=NATIVE_MENU_MAX).map(|i| p(&format!("/a/{i}"))).collect();
         assert!(!native_menu_ok(&many));
         assert!(native_menu_ok(&many[..NATIVE_MENU_MAX]));
+    }
+
+    #[test]
+    fn only_sift_commands_count_as_stale() {
+        assert!(is_stale_sift_command(r#""C:\Users\g\AppData\Local\Programs\sift\sift.exe" "%V""#));
+        assert!(is_stale_sift_command(r#"C:/Programs/SIFT/SIFT.EXE "%V""#));
+        assert!(is_stale_sift_command(r#""sift.exe" "%V""#));
+        assert!(!is_stale_sift_command(r#""C:\Users\g\AppData\Local\Programs\sift\trees.exe" "%V""#));
+        assert!(!is_stale_sift_command(r#""C:\tools\mysift.exe" "%V""#));
+        assert!(!is_stale_sift_command(""));
+    }
+
+    #[test]
+    fn own_verbs_are_not_offered_for_pinning() {
+        note_verb("rename", "Rename");
+        note_verb("Trees", "Open in trees");
+        note_verb("test.verb.pin", "&Pin me\tCtrl+P");
+        note_verb("test.verb.pin", "again");
+        note_verb("test.verb.blank", "");
+        let seen = seen_verbs();
+        assert!(!seen.iter().any(|(v, _)| v == "rename" || v == "Trees" || v == "test.verb.blank"));
+        assert_eq!(seen.iter().filter(|(v, _)| v == "test.verb.pin").count(), 1);
+        assert!(seen.iter().any(|(v, l)| v == "test.verb.pin" && l == "Pin me"));
+        assert!(is_own_verb("SIFT") && is_own_verb("trees") && !is_own_verb("open"));
     }
 }

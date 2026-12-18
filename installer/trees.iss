@@ -79,11 +79,23 @@ Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\trees"; ValueTyp
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\trees"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\trees.exe,0"; Tasks: explorermenu
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\trees\command"; ValueType: string; ValueName: ""; ValueData: """{app}\trees.exe"" ""%V"""; Tasks: explorermenu
 
-; Old sift registrations.
+; Old sift registrations. HKA is only one hive (HKCU for a per-user install,
+; HKLM for all users), and sift may have been installed the other way, so
+; "Open in sift" stayed in Explorer's menu (hunt A B3). Clear both; HKLM
+; only when this install can write it. trees.exe also removes the per-user
+; ones that still point at sift.exe (shell::remove_stale_sift_verbs).
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\sift.exe"; Flags: deletekey dontcreatekey
 Root: HKA; Subkey: "Software\Classes\Directory\shell\sift"; Flags: deletekey dontcreatekey
 Root: HKA; Subkey: "Software\Classes\Drive\shell\sift"; Flags: deletekey dontcreatekey
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\sift"; Flags: deletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\sift.exe"; Flags: deletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\sift"; Flags: deletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\sift"; Flags: deletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\sift"; Flags: deletekey dontcreatekey
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\sift.exe"; Flags: deletekey dontcreatekey; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\Directory\shell\sift"; Flags: deletekey dontcreatekey; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\Drive\shell\sift"; Flags: deletekey dontcreatekey; Check: IsAdminInstallMode
+Root: HKLM; Subkey: "Software\Classes\Directory\Background\shell\sift"; Flags: deletekey dontcreatekey; Check: IsAdminInstallMode
 
 [Run]
 Filename: "{app}\trees.exe"; Description: "{cm:LaunchProgram,trees}"; Flags: nowait postinstall skipifsilent

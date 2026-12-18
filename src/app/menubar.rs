@@ -34,6 +34,9 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         ("Arrows, Home, End, PgUp, PgDn", "Move (Shift: select)"),
         ("Letters", "Jump to a name"),
         ("Esc", "Clear search or selection"),
+        ("Right-click", "trees' menu (View → Right-click menu… sets it up)"),
+        ("Alt+right-click", "The Windows menu, with every app's extras"),
+        ("Shift+right-click", "Info card (on empty space: the Windows folder menu)"),
     ]),
     ("Previews", &[
         ("Space", "Play / pause the preview pane"),
@@ -181,6 +184,9 @@ impl App {
                 }
                 if item(ui, true, "Folder faces…", "") {
                     self.fui.decks_open = true;
+                }
+                if item(ui, true, "Right-click menu…", "") {
+                    self.menu_prefs_open = true;
                 }
                 ui.menu_button("Folder columns (details)", |ui| {
                     self.extra_cols_menu(ui);

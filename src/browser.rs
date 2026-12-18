@@ -72,9 +72,15 @@ impl App {
             ViewMode::Grid => self.grid_view(ui, ctx),
             ViewMode::Details => self.details_view(ui, ctx),
         }
-        // A label follows the pointer while dragging files.
+        // A label follows the pointer while dragging files. Past the
+        // window's edge (over another app, the desktop) Windows' own drag and
+        // drop takes over, so the files can be dropped anywhere Explorer's
+        // can (BUGS-wed #1). Inside trees, egui's drag stays in charge.
         if let Some(p) = egui::DragAndDrop::payload::<DragFiles>(ctx) {
-            if let Some(pos) = ctx.pointer_latest_pos() {
+            if ctx.input(|i| i.pointer.primary_down()) && crate::shell::pointer_outside_window(self.hwnd) {
+                egui::DragAndDrop::clear_payload(ctx);
+                self.actions.push(Action::DragOut(p.0.clone()));
+            } else if let Some(pos) = ctx.pointer_latest_pos() {
                 let n = p.0.len();
                 let text = if n == 1 { p.0[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { format!("{n} items") };
                 let copy = ctx.input(|i| i.modifiers.ctrl);
@@ -1110,87 +1116,161 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------ plain menu (no shell menu)
+    // ------------------------------------------------------------ trees' right-click menu
 
+    /// trees' own right-click menu (BUGS-wed #6): drawn in the current theme
+    /// (light, dark, skins, egg themes), in the order and with the items set
+    /// in View → Right-click menu…, and "More options" for Windows' menu.
+    /// Also what shows where Windows' menu can't (items from several
+    /// folders, too many items, not Windows).
     pub fn fallback_menu(&mut self, ctx: &egui::Context) {
+        use crate::ctxmenu::{Ctx, Item, Row};
         let Some((paths, pos)) = self.fallback.clone() else { return };
+        let th = self.theme;
         let mut close = false;
+        let mut out: Vec<Action> = Vec::new();
         let dir = self.tab_ref().loc.folder().map(Path::to_path_buf);
-        let (share_on, devices) = (self.settings.share_on, crate::share::devices());
+        let first = paths.first().cloned();
+        let first_dir = first.as_ref().is_some_and(|p| p.is_dir());
+        let c = Ctx {
+            n: paths.len(),
+            first_dir,
+            first_video: first.as_ref().is_some_and(|p| entries::kind_of(&entries::ext_of(&p.to_string_lossy()), false) == Kind::Video),
+            scrub: self.scrub.is_some(),
+            windows: cfg!(windows),
+            native_ok: crate::shell::native_menu_ok(&paths),
+        };
+        let rows = if paths.is_empty() { Vec::new() } else { self.settings.menu.layout(&c) };
+        let (share_on, devices) = if rows.contains(&Row::Item(Item::SendTo)) { (self.settings.share_on, crate::share::devices()) } else { (false, Vec::new()) };
+        let pinned_here = first.as_ref().is_some_and(|p| self.settings.pinned.contains(p));
+        let has_clip = self.clip.is_some();
+        let verbs = self.settings.menu.verbs.clone();
         // The open "Send to" submenu (clicks there aren't "outside").
         let mut sub_rect: Option<egui::Rect> = None;
-        let area = egui::Area::new(egui::Id::new("fallback-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-            egui::Frame::menu(&ctx.style()).show(ui, |ui| {
-                ui.set_min_width(200.0);
-                let mut item = |ui: &mut egui::Ui, label: &str, shortcut: &str, a: Option<Action>| {
-                    let enabled = a.is_some();
-                    if ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut).frame(false)).clicked() {
-                        match a {
-                            Some(Action::MenuPaths(f)) => self.actions.push(f(paths.to_vec())),
-                            Some(a) => self.actions.push(a),
-                            None => {}
+        let mut customize = false;
+        let max_h = (ctx.screen_rect().height() - 24.0).max(120.0);
+        let frame = egui::Frame::menu(&ctx.style()).fill(th.card).stroke(Stroke::new(1.0_f32, th.line)).corner_radius(8).inner_margin(egui::Margin::symmetric(4, 5));
+        let area = egui::Area::new(egui::Id::new("fallback-menu")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(max_h).auto_shrink([true, true]).show(ui, |ui| {
+                    ui.set_min_width(230.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+                    let row = |ui: &mut egui::Ui, label: &str, shortcut: &str, color: Color32, enabled: bool| -> bool {
+                        let b = egui::Button::new(RichText::new(label).color(if enabled { color } else { th.text_faint }))
+                            .shortcut_text(RichText::new(shortcut).color(th.text_faint))
+                            .frame(false)
+                            .min_size(vec2(ui.available_width(), 26.0));
+                        ui.add_enabled(enabled, b).clicked()
+                    };
+                    let sep = |ui: &mut egui::Ui| {
+                        ui.add_space(2.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                        ui.painter().rect_filled(r.shrink2(vec2(6.0, 0.0)), 0.0, th.line);
+                        ui.add_space(2.0);
+                    };
+                    if paths.is_empty() {
+                        // The folder's empty space.
+                        let mut pick = |ui: &mut egui::Ui, label: &str, key: &str, a: Option<Action>| {
+                            let on = a.is_some();
+                            if row(ui, label, key, th.text, on) {
+                                out.extend(a);
+                                close = true;
+                            }
+                        };
+                        pick(ui, "Paste", "Ctrl+V", has_clip.then_some(Action::Paste));
+                        pick(ui, "New folder", "Ctrl+Shift+N", dir.as_ref().map(|_| Action::NewFolder));
+                        pick(ui, "New text document", "", dir.as_ref().map(|_| Action::NewTextFile));
+                        sep(ui);
+                        pick(ui, "Open terminal here", "", dir.clone().map(Action::Terminal));
+                        pick(ui, "What's using space here", "", dir.clone().map(Action::Analyze));
+                        sep(ui);
+                        pick(ui, "Info", "", dir.clone().map(Action::Info));
+                        if cfg!(windows) {
+                            pick(ui, "Properties", "", dir.clone().map(|d| Action::Properties(vec![d])));
+                            pick(ui, "More options (Windows menu)", "Shift+right-click", dir.as_ref().map(|_| Action::BackgroundNative { extended: false }));
                         }
-                        close = true;
-                    }
-                };
-                if paths.is_empty() {
-                    let has_clip = self.clip.is_some();
-                    item(ui, "Paste", "Ctrl+V", has_clip.then_some(Action::Paste));
-                    item(ui, "New folder", "Ctrl+Shift+N", dir.as_ref().map(|_| Action::NewFolder));
-                    item(ui, "New text document", "", dir.as_ref().map(|_| Action::NewTextFile));
-                    ui.separator();
-                    item(ui, "Open terminal here", "", dir.clone().map(Action::Terminal));
-                    item(ui, "What's using space here", "", dir.clone().map(Action::Analyze));
-                    item(ui, "Info", "", dir.clone().map(Action::Info));
-                } else {
-                    let first = paths[0].clone();
-                    item(ui, "Open", "Enter", Some(Action::Open(first.clone())));
-                    item(ui, "Ask Claude about this", "", Some(Action::MenuPaths(Action::AskClaude)));
-                    item(ui, "Tags…", "", Some(Action::MenuPaths(|paths| Action::TagPicker { paths, pos: None })));
-                    if first.is_dir() && paths.len() == 1 {
-                        ui.separator();
-                        item(ui, "Tree map", "", Some(Action::TreeMap(first.clone())));
-                        item(ui, "Open whole subtree", "", Some(Action::Subtree(first.clone())));
-                        item(ui, "Analyze (what's using space)", "", Some(Action::Analyze(first.clone())));
-                    }
-                    item(ui, "Compression estimate", "", Some(Action::MenuPaths(Action::Compress)));
-                    if paths.len() == 1 && !first.is_dir() {
-                        ui.separator();
-                        item(ui, "Copy share link", "", Some(Action::ShareLink(first.clone())));
-                        ui.menu_button("Send to", |ui| {
-                            if !share_on {
-                                ui.add_enabled(false, egui::Button::new("Turn on Tools → Share on home network"));
-                            } else if devices.is_empty() {
-                                ui.add_enabled(false, egui::Button::new("No other trees found yet"));
+                    } else if let Some(first) = &first {
+                        for r in &rows {
+                            match r {
+                                Row::Separator => sep(ui),
+                                Row::Verb(v) => {
+                                    let Some(pv) = verbs.get(*v) else { continue };
+                                    let label = if pv.label.is_empty() { &pv.verb } else { &pv.label };
+                                    if row(ui, label, "", th.text, true) {
+                                        out.push(Action::ShellVerb { paths: paths.to_vec(), verb: pv.verb.clone() });
+                                        close = true;
+                                    }
+                                }
+                                Row::Item(Item::SendTo) => {
+                                    let resp = ui.menu_button(Item::SendTo.label(), |ui| {
+                                        if !share_on {
+                                            ui.add_enabled(false, egui::Button::new("Turn on Tools → Share on home network"));
+                                        } else if devices.is_empty() {
+                                            ui.add_enabled(false, egui::Button::new("No other trees found yet"));
+                                        }
+                                        for d in &devices {
+                                            if ui.button(&d.name).clicked() {
+                                                out.push(Action::SendTo { path: first.clone(), device: d.id.clone() });
+                                                close = true;
+                                            }
+                                        }
+                                        sub_rect = Some(ui.min_rect().expand(8.0));
+                                    });
+                                    let _ = resp;
+                                }
+                                Row::Item(i) => {
+                                    let label = match i {
+                                        Item::Pin if pinned_here => "Unpin from sidebar",
+                                        _ => i.label(),
+                                    };
+                                    let color = if *i == Item::DeleteForever { th.danger } else { th.text };
+                                    if row(ui, label, i.shortcut(), color, true) {
+                                        close = true;
+                                        let f = first.clone();
+                                        out.push(match i {
+                                            Item::Open => Action::Open(f),
+                                            Item::OpenNewTab => Action::OpenNewTab(f),
+                                            Item::OpenInScrub => Action::OpenInScrub(f),
+                                            Item::OpenWith => Action::OpenWith(f),
+                                            Item::AskClaude => Action::AskClaude(paths.to_vec()),
+                                            Item::Tags => Action::TagPicker { paths: paths.to_vec(), pos: None },
+                                            Item::TreeMap => Action::TreeMap(f),
+                                            Item::Subtree => Action::Subtree(f),
+                                            Item::Analyze => Action::Analyze(f),
+                                            Item::Compress => Action::Compress(paths.to_vec()),
+                                            Item::ShareLink => Action::ShareLink(f),
+                                            Item::SendTo => continue,
+                                            Item::Terminal => Action::Terminal(f),
+                                            Item::Pin if pinned_here => Action::Unpin(f),
+                                            Item::Pin => Action::Pin(f),
+                                            Item::Cut => Action::Cut,
+                                            Item::Copy => Action::Copy,
+                                            Item::CopyPath => Action::CopyPath(paths.to_vec()),
+                                            Item::Rename => Action::Rename(f),
+                                            Item::Recycle => Action::Recycle(paths.to_vec()),
+                                            Item::DeleteForever => Action::DeleteForever(paths.to_vec()),
+                                            Item::Properties => Action::Properties(paths.to_vec()),
+                                            Item::Info => Action::Info(f),
+                                            Item::MoreOptions => Action::NativeMenu { extended: false, ours: false },
+                                        });
+                                    }
+                                }
                             }
-                            for d in &devices {
-                                item(ui, &d.name, "", Some(Action::SendTo { path: first.clone(), device: d.id.clone() }));
-                            }
-                            sub_rect = Some(ui.min_rect().expand(8.0));
-                        });
+                        }
+                        sep(ui);
+                        if row(ui, "Customize this menu…", "", th.text_weak, true) {
+                            customize = true;
+                            close = true;
+                        }
                     }
-                    if first.is_dir() {
-                        ui.separator();
-                        item(ui, "Open in new tab", "", Some(Action::OpenNewTab(first.clone())));
-                        item(ui, "Open terminal here", "", Some(Action::Terminal(first.clone())));
-                        item(ui, "Pin to sidebar", "", Some(Action::Pin(first.clone())));
-                    }
-                    if entries::kind_of(&entries::ext_of(&first.to_string_lossy()), false) == Kind::Video && self.scrub.is_some() {
-                        item(ui, "Open in scrub", "", Some(Action::OpenInScrub(first.clone())));
-                    }
-                    ui.separator();
-                    item(ui, "Cut", "Ctrl+X", Some(Action::Cut));
-                    item(ui, "Copy", "Ctrl+C", Some(Action::Copy));
-                    item(ui, "Copy path", "Ctrl+Shift+C", Some(Action::MenuPaths(Action::CopyPath)));
-                    ui.separator();
-                    item(ui, "Rename", "F2", Some(Action::Rename(first.clone())));
-                    item(ui, "Move to trash", "Del", Some(Action::MenuPaths(Action::Recycle)));
-                    item(ui, "Delete permanently", "Shift+Del", Some(Action::MenuPaths(Action::DeleteForever)));
-                    ui.separator();
-                    item(ui, "Info", "Shift+right-click", Some(Action::Info(first)));
-                }
+                });
             });
         });
+        self.actions.extend(out);
+        if customize {
+            self.menu_prefs_open = true;
+        }
         let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.pointer_latest_pos().is_some_and(|p| !area.response.rect.contains(p) && !sub_rect.is_some_and(|r| r.contains(p)));
         if close || outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.fallback = None;
