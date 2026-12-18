@@ -787,3 +787,25 @@ mod win {
     #[allow(dead_code)]
     fn _assert_interface<T: Interface>() {}
 }
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn native_menu_only_for_one_folder_and_a_sane_count() {
+        let p = |s: &str| PathBuf::from(s);
+        if cfg!(windows) {
+            assert!(native_menu_ok(&[p(r"D:\A\clip.mp4"), p(r"d:\a\Notes.txt")]));
+            assert!(!native_menu_ok(&[p(r"D:\A\clip.mp4"), p(r"E:\B\notes.txt")]));
+            assert!(!native_menu_ok(&[p(r"D:\A\clip.mp4"), p(r"D:\A\sub\x.txt")]));
+        } else {
+            assert!(native_menu_ok(&[p("/a/clip.mp4"), p("/a/notes.txt")]));
+            assert!(!native_menu_ok(&[p("/a/clip.mp4"), p("/b/notes.txt")]));
+        }
+        assert!(!native_menu_ok(&[]));
+        let many: Vec<PathBuf> = (0..=NATIVE_MENU_MAX).map(|i| p(&format!("/a/{i}"))).collect();
+        assert!(!native_menu_ok(&many));
+        assert!(native_menu_ok(&many[..NATIVE_MENU_MAX]));
+    }
+}

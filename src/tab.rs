@@ -1138,4 +1138,52 @@ mod tests {
         t.move_focus(0, false);
         assert_eq!(t.selected.len(), 1);
     }
+
+    #[test]
+    fn selection_cache_follows_every_change() {
+        let mut t = tab_with(&["a", "b", "c", "d"]);
+        for e in &mut t.entries {
+            e.size = 10;
+        }
+        t.entries[3].is_dir = true;
+        t.refilter(false);
+        t.click(0, false, false);
+        assert_eq!(t.selection_stats(), SelStats { count: 1, files: 1, bytes: 10 });
+        assert_eq!(t.single_selected().unwrap().name, "a");
+        // Same size selection, different item: still right.
+        t.click(1, false, false);
+        assert_eq!(t.single_selected().unwrap().name, "b");
+        t.select_all();
+        assert_eq!(t.selection_stats(), SelStats { count: 4, files: 3, bytes: 30 });
+        assert!(t.single_selected().is_none());
+        // The filter hides some: only shown items count.
+        t.filter = "a".into();
+        t.refilter(false);
+        assert_eq!(t.selection_stats().count, 1);
+        // A re-sort in place moves indices; the answer follows the paths.
+        t.filter.clear();
+        t.refilter(false);
+        t.click(0, false, false);
+        let before = t.single_selected().unwrap().path.clone();
+        t.entries.reverse();
+        t.refilter(false);
+        assert_eq!(t.single_selected().unwrap().path, before);
+        t.selected.clear();
+        assert_eq!(t.selection_stats(), SelStats::default());
+    }
+
+    #[test]
+    fn facets_fed_in_batches_match_one_pass() {
+        let files: Vec<PathBuf> = (0..40).map(|i| PathBuf::from(format!("/v/Shows/S{}/e{i}.mkv", i % 4))).chain((0..7).map(|i| PathBuf::from(format!("/w/clips/c{i}.mp4")))).collect();
+        let whole = folder_facets(files.iter().map(|p| (p.as_path(), 5)), 14);
+        let mut f = FacetCounts::default();
+        for chunk in files.chunks(9) {
+            for p in chunk {
+                f.add(p, 5);
+            }
+        }
+        assert_eq!(f.fed, files.len());
+        assert_eq!(f.pick(14), whole);
+        assert_eq!(whole[0], (PathBuf::from("/v/Shows"), 40, 200));
+    }
 }

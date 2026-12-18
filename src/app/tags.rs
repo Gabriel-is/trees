@@ -596,3 +596,59 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("trees-tagsui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn next(rx: &Receiver<Reply>) -> Reply {
+        rx.recv_timeout(Duration::from_secs(10)).expect("worker reply")
+    }
+
+    #[test]
+    fn only_the_newest_selection_is_looked_up() {
+        let sel = |n: &str| Job::Sel { path: PathBuf::from(n), modified: None, is_dir: false, gen: 0 };
+        let jobs = coalesce(vec![sel("a"), Job::Fav { hashes: vec![], on: true }, sel("b"), sel("c")]);
+        assert_eq!(jobs.len(), 2);
+        assert!(matches!(&jobs[1], Job::Sel { path, .. } if path == Path::new("c")));
+    }
+
+    #[test]
+    fn worker_answers_and_doesnt_reload_without_a_changes_file() {
+        let d = tmp("worker");
+        let db = d.join("labels.db");
+        let file = d.join("clip.mp4");
+        std::fs::write(&file, b"some video bytes").unwrap();
+        let (jtx, jrx) = std::sync::mpsc::channel();
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        let open_path = db.clone();
+        // No labels.db.changed file: the stamp stays None.
+        std::thread::spawn(move || worker(move || Labels::open_at(&open_path), || None, jrx, rtx, || {}));
+        assert!(matches!(next(&rrx), Reply::Opened(Ok(false))));
+        assert!(matches!(next(&rrx), Reply::Lists { .. }));
+        // Tag the file through the worker, then look it up.
+        jtx.send(Job::NewTag { name: "trip".into(), items: vec![(file.clone(), Some(labels::hash_file(&file).unwrap()))] }).unwrap();
+        assert!(matches!(next(&rrx), Reply::NewTag(_)));
+        match next(&rrx) {
+            Reply::Lists { tags, .. } => assert_eq!(tags.len(), 1),
+            _ => panic!("expected lists after a write"),
+        }
+        jtx.send(Job::Sel { path: file.clone(), modified: None, is_dir: false, gen: 1 }).unwrap();
+        match next(&rrx) {
+            Reply::Sel(s) => assert_eq!(s.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["trip"]),
+            _ => panic!("expected the selection"),
+        }
+        // The old loop re-read everything every 2 s when there was no
+        // changes file; now nothing more arrives.
+        assert!(rrx.recv_timeout(Duration::from_millis(2600)).is_err());
+        drop(jtx);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
