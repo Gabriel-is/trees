@@ -189,6 +189,14 @@ pub fn serve_with(addr: SocketAddr, handler: Arc<Handler>, workers: usize, queue
         let handler = handler.clone();
         std::thread::Builder::new().name(format!("share-http-{i}")).spawn(move || worker(&rx, &*handler))?;
     }
+    // Turned-away connections are answered on their own thread (one, with a
+    // short queue) so the accept loop never waits on a slow client.
+    let (busy_tx, busy_rx) = sync_channel::<TcpStream>(BUSY_QUEUE);
+    std::thread::Builder::new().name("share-busy".into()).spawn(move || {
+        while let Ok(conn) = busy_rx.recv() {
+            busy(conn);
+        }
+    })?;
     let s = stop.clone();
     std::thread::Builder::new().name("share-server".into()).spawn(move || {
         for conn in listener.incoming() {
@@ -202,7 +210,8 @@ pub fn serve_with(addr: SocketAddr, handler: Arc<Handler>, workers: usize, queue
             };
             match tx.try_send(conn) {
                 Ok(()) => {}
-                Err(TrySendError::Full(conn)) => busy(conn),
+                // Past even that: just close.
+                Err(TrySendError::Full(conn)) => drop(busy_tx.try_send(conn)),
                 Err(TrySendError::Disconnected(_)) => break,
             }
         }
@@ -211,13 +220,29 @@ pub fn serve_with(addr: SocketAddr, handler: Arc<Handler>, workers: usize, queue
     Ok(Arc::new(Server { addr: bound, stop }))
 }
 
-/// Every worker is busy and the queue is full: say so and close.
+/// Turned-away connections waiting for their 503.
+const BUSY_QUEUE: usize = 64;
+
+/// Every worker is busy and the queue is full: say so and close. The
+/// request is read (briefly, a little) before closing: closing a socket
+/// with unread bytes sends a reset, and Windows then throws away the 503
+/// before the client reads it.
 fn busy(mut conn: TcpStream) {
     let _ = conn.set_write_timeout(Some(Duration::from_secs(1)));
     let body = br#"{"error":"busy, try again in a moment"}"#;
     let _ = write!(conn, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 2\r\nConnection: close\r\n\r\n", body.len());
     let _ = conn.write_all(body);
     let _ = conn.shutdown(Shutdown::Write);
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
+    let until = Instant::now() + Duration::from_millis(400);
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while Instant::now() < until && total < 64 * 1024 {
+        match conn.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
+    }
 }
 
 fn worker(rx: &Mutex<Receiver<TcpStream>>, handler: &Handler) {
