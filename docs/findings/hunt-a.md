@@ -21,7 +21,7 @@ Severity: **High** = crash, data loss or a stall. **Med** = a feature is wrong o
 
 ## High
 
-### A1. Renaming to some names with accents crashes trees (panic in `invalid_name`) [code]
+### A1. Renaming to some names with accents crashes trees (panic in `invalid_name`) [code, then seen 2026-12-18]
 - **Repro:** in `F:\dev\scratch\hunt-a-files`, F2 on `Leo.txt`, type `Leó.txt` (or `Joé`, `Zoë`, `Noé`, `abé.txt`),
   then Enter.
 - **Expected:** the file is renamed.
@@ -109,7 +109,7 @@ Severity: **High** = crash, data loss or a stall. **Med** = a feature is wrong o
   `before = span.0`, so the named month or year is left out.
 - **Where:** `src/query.rs` `Query::parse`, the `"modified" | "changed" | "date"` arm.
 
-### A6. Type-ahead can never start with "m" [code]
+### A6. Type-ahead can never start with "m" [code, then seen 2026-12-18]
 - **Repro:** in a folder with `Music`, `mood`, `movie.mp4` (all in `hunt-a-files`), with no hover video,
   type `m` or quickly `mo`.
 - **Expected:** jumps to `Music` / `mood` (Explorer does).
@@ -341,3 +341,23 @@ press+release on the tree map canvas isn't a click there (a 150 ms press is). Re
 #### B17. Small text in the Folder faces editor and tree map [seen]
 - The ◀ ▶ × buttons, the help line in Folder faces, and "click to list"/sizes on tree map cards are below the
   14 px floor at 100% scale. **Where:** `src/faces.rs` `deck_editor` (`small_button`), `src/app/treemap.rs` `f(12.5)`.
+
+### Confirmed by clicking (earlier [code] findings)
+- **A1 seen:** F2 on `hunt-a-files\Leo.txt`, typed `Leó`, Enter: the window vanished at once (process gone,
+  file not renamed). Still the top crash.
+- **A3 seen again:** after the relaunch the three tabs from the crashed session were gone (and the crash
+  meant they were never saved either; see A1 + BUGS-wed #8, no panic hook).
+- **A6 seen:** with nothing playing, typing `m` or `mo` selects nothing; `n` jumps to `notes.md`.
+- **A10 seen again:** in the relaunch `a.txt` had the TXT badge (Sublime icon before), `big.bin` a blank page.
+
+### Housekeeping for the coordinator
+- `open_application("Trees")` (to focus the hunt window) **launched the installed trees**
+  (`%LOCALAPPDATA%\Programs\trees\trees.exe`, PID 23332) on Gabe's real config. Auto mode blocked me from
+  stopping it, so it is still running; close it from its window when convenient.
+- B1 launched Sublime Text (`hunt-a-files\a.txt`, PID 41632) and a windowless scrub for `clip.ts`
+  (PID 36568, the 14-byte fake .ts). Both are still running for the same reason.
+- My hunt PIDs 46128 (crashed in the A1 test) and 46256 (closed from its window) are gone.
+
+### Not reached in this pass
+Shift+wheel on folder faces and Ctrl+wheel zoom (the tool's modifiers don't reach egui), native menus on
+search results (the result rows use the same `item_response` path, so B2 applies), drag *out* of the app.
