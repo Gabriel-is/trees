@@ -45,7 +45,7 @@ pub const DECODABLE_IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", 
 const AUDIO_EXT: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "aiff", "aif", "wma", "alac", "mid", "midi"];
 const DOC_EXT: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt", "ods", "odp", "epub", "csv", "log"];
 const CODE_EXT: &[&str] = &[
-    "rs", "py", "js", "ts", "tsx", "jsx", "json", "toml", "yaml", "yml", "html", "css", "c", "h", "cpp", "hpp", "cs", "go", "java", "kt",
+    "rs", "py", "js", "ts", "mts", "cts", "tsx", "jsx", "json", "toml", "yaml", "yml", "html", "css", "c", "h", "cpp", "hpp", "cs", "go", "java", "kt",
     "swift", "rb", "php", "sh", "ps1", "bat", "cmd", "sql", "xml", "ini", "cfg", "lua",
 ];
 const ARCHIVE_EXT: &[&str] = &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "cab"];
@@ -79,6 +79,16 @@ pub fn kind_of(ext: &str, is_dir: bool) -> Kind {
     } else {
         Kind::Other
     }
+}
+
+/// `kind_of` for a file whose path is known: a `.ts` / `.mts` is a video only
+/// if it is a transport stream, else TypeScript (see `tsniff.rs`). Reads
+/// nothing on the UI thread.
+pub fn kind_at(path: &Path, name: &str, ext: &str, is_dir: bool) -> Kind {
+    if !is_dir && crate::tsniff::ambiguous(ext) && !path.as_os_str().is_empty() {
+        return crate::tsniff::kind(path, name);
+    }
+    kind_of(ext, is_dir)
 }
 
 /// Lower-cased extension of a file name ("" when there's none, or for
@@ -127,7 +137,7 @@ impl Entry {
         let ext = if is_dir { String::new() } else { ext_of(&name) };
         let (hidden, readonly) = attrs(&name, meta);
         Entry {
-            kind: kind_of(&ext, is_dir),
+            kind: kind_at(&path, &name, &ext, is_dir),
             size: if is_dir { 0 } else { meta.len() },
             modified: meta.modified().ok(),
             created: meta.created().ok(),
@@ -262,7 +272,7 @@ mod win_list {
                     let is_dir = a & ATTR_DIRECTORY != 0;
                     let ext = if is_dir { String::new() } else { ext_of(&name) };
                     Some(Entry {
-                        kind: kind_of(&ext, is_dir),
+                        kind: kind_at(&path, &name, &ext, is_dir),
                         size: if is_dir { 0 } else { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 },
                         modified: Some(filetime(fd.ftLastWriteTime.dwLowDateTime, fd.ftLastWriteTime.dwHighDateTime)),
                         created: Some(filetime(fd.ftCreationTime.dwLowDateTime, fd.ftCreationTime.dwHighDateTime)),

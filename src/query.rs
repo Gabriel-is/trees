@@ -45,6 +45,11 @@ pub struct Query {
     pub not_sizes: Vec<(Option<u64>, Option<u64>)>,
     /// [after, before) date ranges to leave out.
     pub not_dates: Vec<(Option<i64>, Option<i64>)>,
+    /// `-tag:`, `-person:`, `-fav`: files carrying these are left out (the
+    /// app resolves them in the label store, like the positive ones).
+    pub not_tags: Vec<String>,
+    pub not_people: Vec<String>,
+    pub not_fav: bool,
     /// Tokens that didn't make sense ("size:huge"), for a hint.
     pub problems: Vec<String>,
 }
@@ -58,6 +63,9 @@ pub struct Facts<'a> {
     /// Unix seconds.
     pub modified: Option<i64>,
     pub is_dir: bool,
+    /// The kind, when the caller knows better than the extension (a `.ts`
+    /// that's TypeScript, not video). None: from the extension.
+    pub kind: Option<Kind>,
 }
 
 const KEYS: &[(&str, &str)] = &[
@@ -276,11 +284,15 @@ impl Query {
                     continue;
                 }
                 let low = v.to_lowercase();
-                if t.neg {
+                let fav_word = matches!(low.as_str(), "fav" | "favs" | "favorite" | "favourite" | "favorites" | "favourites");
+                if t.neg && fav_word && !t.quoted {
+                    // "fav" means favourites, so "-fav" leaves them out.
+                    q.not_fav = true;
+                } else if t.neg {
                     q.exclude.push(low);
                 } else if t.quoted {
                     q.phrases.push(low);
-                } else if matches!(low.as_str(), "fav" | "favs" | "favorite" | "favourite" | "favorites" | "favourites") {
+                } else if fav_word {
                     q.fav = true;
                 } else {
                     q.words.push(low);
@@ -307,14 +319,11 @@ impl Query {
         q
     }
 
-    /// Move a parsed filter's conditions into the leave-out lists. False
-    /// for the ones that need the label store (tags, people, favourites):
-    /// those can't be left out yet, so the box shows them as not understood
-    /// instead of quietly searching for them.
+    /// Move a parsed filter's conditions into the leave-out lists.
     fn leave_out(&mut self, sub: Query) -> bool {
-        if !sub.tags.is_empty() || !sub.people.is_empty() || sub.fav {
-            return false;
-        }
+        self.not_tags.extend(sub.tags);
+        self.not_people.extend(sub.people);
+        self.not_fav |= sub.fav;
         self.not_kinds.extend(sub.kinds);
         self.not_exts.extend(sub.exts);
         self.not_within.extend(sub.within);
@@ -370,6 +379,8 @@ fn apply_key(q: &mut Query, key: &str, v: &str, low: String, now: i64) -> bool {
                     } else {
                         let (op, rest) = comparison(&low);
                         match parse_size(rest) {
+                            // Nothing is smaller than 0 bytes (review C3: it matched empty files).
+                            Some(0) if op == "<" => false,
                             Some(n) => {
                                 match op {
                                     ">" => q.min_size = Some(n.saturating_add(1)),
@@ -390,9 +401,12 @@ fn apply_key(q: &mut Query, key: &str, v: &str, low: String, now: i64) -> bool {
                 "modified" | "changed" | "date" => {
                     let (op, rest) = comparison(&low);
                     if let Some(span) = parse_span(rest, now) {
+                        // Hunt A A5: ">=" and "<=" take the named month or year in.
                         match op {
-                            "<" | "<=" => q.before = Some(span.0),
-                            ">" | ">=" => q.after = Some(span.1),
+                            "<" => q.before = Some(span.0),
+                            "<=" => q.before = Some(span.1),
+                            ">" => q.after = Some(span.1),
+                            ">=" => q.after = Some(span.0),
                             _ => {
                                 q.after = Some(span.0);
                                 q.before = Some(span.1);
@@ -446,7 +460,7 @@ impl Query {
 
     /// Tags, people or favourites: the app has to look those up.
     pub fn needs_labels(&self) -> bool {
-        !self.tags.is_empty() || !self.people.is_empty() || self.fav
+        !self.tags.is_empty() || !self.people.is_empty() || self.fav || !self.not_tags.is_empty() || !self.not_people.is_empty() || self.not_fav
     }
 
     /// Only plain words (the old kind of search).
@@ -464,15 +478,25 @@ impl Query {
     /// Test one item (everything but tags, people and favourites, which
     /// the caller checks against the files it looked up).
     pub fn matches(&self, f: &Facts) -> bool {
-        self.matches_name(f.name, f.is_dir) && self.matches_meta(f) && self.matches_within(f.rel_dir)
+        self.matches_name_kind(f.name, f.is_dir, f.kind) && self.matches_meta(f) && self.matches_within(f.rel_dir)
+    }
+
+    /// `type:` filters are in use, so the caller should work out the real
+    /// kind (`entries::kind_at`) for `Facts::kind`.
+    pub fn uses_kinds(&self) -> bool {
+        !self.kinds.is_empty() || !self.not_kinds.is_empty()
     }
 
     /// Like `matches`, without `in:` (for a plain folder listing).
     pub fn matches_here(&self, f: &Facts) -> bool {
-        self.matches_name(f.name, f.is_dir) && self.matches_meta(f)
+        self.matches_name_kind(f.name, f.is_dir, f.kind) && self.matches_meta(f)
     }
 
     pub fn matches_name(&self, name: &str, is_dir: bool) -> bool {
+        self.matches_name_kind(name, is_dir, None)
+    }
+
+    fn matches_name_kind(&self, name: &str, is_dir: bool, known: Option<Kind>) -> bool {
         if is_dir && self.folders_excluded() {
             return false;
         }
@@ -492,14 +516,16 @@ impl Query {
         }
         if !self.kinds.is_empty() || !self.exts.is_empty() || !self.not_kinds.is_empty() || !self.not_exts.is_empty() {
             let ext = if is_dir { String::new() } else { entries::ext_of(name) };
-            let kind = entries::kind_of(&ext, is_dir);
+            let kind = known.unwrap_or_else(|| entries::kind_of(&ext, is_dir));
             if !self.kinds.is_empty() && !self.kinds.contains(&kind) {
                 return false;
             }
-            if !self.exts.is_empty() && !self.exts.iter().any(|e| *e == ext) {
+            // "tar.gz": a two-part extension matches the name's end (review C3).
+            let ext_is = |e: &String| *e == ext || (!is_dir && e.contains('.') && n.strip_suffix(e.as_str()).is_some_and(|rest| rest.ends_with('.') && rest.len() > 1));
+            if !self.exts.is_empty() && !self.exts.iter().any(ext_is) {
                 return false;
             }
-            if self.not_kinds.contains(&kind) || (!is_dir && self.not_exts.iter().any(|e| *e == ext)) {
+            if self.not_kinds.contains(&kind) || (!is_dir && self.not_exts.iter().any(ext_is)) {
                 return false;
             }
         }
@@ -622,7 +648,7 @@ mod tests {
     const NOW: i64 = 1_780_000_000; // mid 2026
 
     fn f<'a>(name: &'a str, dir: &'a Path, size: u64, modified: i64) -> Facts<'a> {
-        Facts { name, rel_dir: dir, size, modified: Some(modified), is_dir: false }
+        Facts { name, rel_dir: dir, size, modified: Some(modified), is_dir: false, kind: None }
     }
 
     #[test]
@@ -660,7 +686,7 @@ mod tests {
         assert!(!q.matches(&f("clip.mp4", root, 1, NOW)));
         assert!(q.matches(&f("clip.txt", root, 1, NOW)));
         let q = Query::parse("clip -type:folder", NOW);
-        assert!(!q.matches(&Facts { name: "clip", rel_dir: root, size: 0, modified: Some(NOW), is_dir: true }));
+        assert!(!q.matches(&Facts { name: "clip", rel_dir: root, size: 0, modified: Some(NOW), is_dir: true, kind: None }));
         assert!(q.matches(&f("clip.txt", root, 1, NOW)));
         let q = Query::parse("clip -size:>1gb", NOW);
         assert!(!q.matches(&f("clip.mp4", root, 2 * gb, NOW)));
@@ -680,12 +706,20 @@ mod tests {
         // Not positive any more.
         let q = Query::parse("clip -ext:mkv", NOW);
         assert!(q.exts.is_empty() && q.kinds.is_empty() && q.within.is_empty());
-        // Labels can't be left out yet: shown as not understood, never searched for.
-        for t in ["-tag:x", "-person:ann", "-is:fav"] {
+        // Labels left out: never searched for, and understood.
+        for t in ["-tag:x", "-person:ann", "-is:fav", "-fav"] {
             let q = Query::parse(&format!("clip {t}"), NOW);
             assert!(q.tags.is_empty() && q.people.is_empty() && !q.fav, "{t}");
-            assert_eq!(q.problems, [t.trim_start_matches('-').to_string()].map(|s| format!("-{s}")), "{t}");
+            assert!(q.problems.is_empty(), "{t}: {:?}", q.problems);
+            assert!(q.needs_labels(), "{t}");
+            assert!(q.exclude.is_empty(), "{t} is not a name word");
         }
+        let q = Query::parse("clip -tag:\"Summer trip\" -person:Ann -is:fav", NOW);
+        assert_eq!(q.not_tags, ["Summer trip"]);
+        assert_eq!(q.not_people, ["Ann"]);
+        assert!(q.not_fav);
+        // A quoted "fav" is still a name word.
+        assert_eq!(Query::parse("clip -\"fav\"", NOW).exclude, ["fav"]);
         // A bad negated value is a problem too.
         assert_eq!(Query::parse("-size:huge", NOW).problems, ["-size:huge"]);
     }
@@ -755,6 +789,20 @@ mod tests {
         assert_eq!(q.before, Some(local_day(2025, 1, 1).unwrap()));
         let q = Query::parse("changed:2026", NOW);
         assert_eq!(q.after, Some(local_day(2026, 1, 1).unwrap()));
+        // Hunt A A5: >= and <= include the named span.
+        let q = Query::parse("modified:>=2026-12", NOW);
+        assert_eq!((q.after, q.before), (Some(local_day(2026, 12, 1).unwrap()), None));
+        let q = Query::parse("modified:>2026-12", NOW);
+        assert_eq!(q.after, Some(local_day(2027, 1, 1).unwrap()));
+        let q = Query::parse("modified:<=2026", NOW);
+        assert_eq!((q.after, q.before), (None, Some(local_day(2027, 1, 1).unwrap())));
+        let q = Query::parse("modified:<2026", NOW);
+        assert_eq!(q.before, Some(local_day(2026, 1, 1).unwrap()));
+        let dec = local_day(2026, 12, 15).unwrap();
+        let root = Path::new("");
+        assert!(Query::parse("modified:>=2026-12", NOW).matches(&f("a", root, 1, dec)));
+        assert!(Query::parse("modified:<=2026", NOW).matches(&f("a", root, 1, dec)));
+        assert!(!Query::parse("modified:<2026", NOW).matches(&f("a", root, 1, dec)));
     }
 
     #[test]
@@ -775,12 +823,12 @@ mod tests {
         assert!(q.matches(&f("big.iso", &root, 2 << 30, NOW)));
         assert!(!q.matches(&f("small.iso", &root, 1 << 20, NOW)));
         // Folders have no size of their own here: a size filter skips them.
-        assert!(!q.matches(&Facts { name: "dir", rel_dir: &root, size: 5 << 30, modified: None, is_dir: true }));
+        assert!(!q.matches(&Facts { name: "dir", rel_dir: &root, size: 5 << 30, modified: None, is_dir: true, kind: None }));
 
         let q = Query::parse("modified:<7d", NOW);
         assert!(q.matches(&f("new.txt", &root, 1, NOW - 86_400)));
         assert!(!q.matches(&f("old.txt", &root, 1, NOW - 30 * 86_400)));
-        assert!(!q.matches(&Facts { name: "unknown.txt", rel_dir: &root, size: 1, modified: None, is_dir: false }));
+        assert!(!q.matches(&Facts { name: "unknown.txt", rel_dir: &root, size: 1, modified: None, is_dir: false, kind: None }));
 
         let q = Query::parse("in:dcim ext:jpg", NOW);
         assert!(q.matches(&f("a.jpg", &deep, 1, NOW)));
@@ -790,8 +838,22 @@ mod tests {
         assert!(q.matches_here(&f("a.jpg", &root, 1, NOW)));
 
         let q = Query::parse("type:folder photos", NOW);
-        assert!(q.matches(&Facts { name: "Photos", rel_dir: &root, size: 0, modified: None, is_dir: true }));
+        assert!(q.matches(&Facts { name: "Photos", rel_dir: &root, size: 0, modified: None, is_dir: true, kind: None }));
         assert!(!q.matches(&f("photos.zip", &root, 1, NOW)));
+
+        // Review C3: two-part extensions, and nothing under 0 bytes.
+        assert!(Query::parse("ext:tar.gz", NOW).matches(&f("backup.TAR.GZ", &root, 1, NOW)));
+        assert!(!Query::parse("ext:tar.gz", NOW).matches(&f("backup.gz", &root, 1, NOW)));
+        assert!(!Query::parse("ext:tar.gz", NOW).matches(&f(".tar.gz", &root, 1, NOW)));
+        assert!(!Query::parse("x -ext:tar.gz", NOW).matches(&f("x.tar.gz", &root, 1, NOW)));
+        assert_eq!(Query::parse("size:<0", NOW).problems, ["size:<0"]);
+
+        // A known kind beats the extension (a TypeScript .ts isn't a video).
+        let code_ts = Facts { name: "index.ts", rel_dir: &root, size: 1, modified: Some(NOW), is_dir: false, kind: Some(Kind::Code) };
+        assert!(!Query::parse("type:video", NOW).matches(&code_ts));
+        assert!(Query::parse("type:code", NOW).matches(&code_ts));
+        assert!(Query::parse("index -type:video", NOW).matches(&code_ts));
+        assert!(Query::parse("type:video", NOW).uses_kinds() && Query::parse("x -kind:code", NOW).uses_kinds() && !Query::parse("x", NOW).uses_kinds());
 
         // Wildcards still work, and filters alone match.
         assert!(Query::parse("*.mkv", NOW).matches(&f("x.mkv", &root, 1, NOW)));

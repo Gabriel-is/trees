@@ -21,6 +21,8 @@ use super::http::{Method, Request, Response};
 use super::{links, pages, pair, Hub};
 
 pub const KEY_HEADER: &str = "X-Trees-Key";
+/// Offers waiting for Accept / Decline at most.
+pub const MAX_OFFERS: usize = 20;
 const COOKIE: &str = "trees_key";
 
 /// Starts serving on `addr` (a fixed pool of workers, see `http`).
@@ -121,8 +123,10 @@ fn small_json(req: &mut Request<'_>) -> Value {
 
 fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
     let ip = req.remote_addr().ip();
-    // Only the home network and this computer, and only while sharing is on.
-    if !super::peer_ok(ip) {
+    // Only this computer and devices on the subnet the server listens on
+    // (not every private address: a VPN's or a WSL switch's network isn't
+    // home), and only while sharing is on.
+    if !super::peer_ok_on(ip, req.local_addr().ip(), &super::local_subnets()) {
         return json_reply(403, json!({"error": "home network only"}));
     }
     if !hub.on.load(Ordering::SeqCst) {
@@ -136,8 +140,14 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
     if route == "/favicon.ico" {
         return Response::new(404, Vec::new());
     }
-    // Share links carry their own token.
+    // Share links carry their own token. Reading only.
     if let Some(rest) = route.strip_prefix("/s/") {
+        if !matches!(req.method(), Method::Get | Method::Head) {
+            return Response::new(405, Vec::new()).with_header("Allow", "GET, HEAD");
+        }
+        if hub.guard.lock().is_ok_and(|g| g.links_blocked(ip, Instant::now())) {
+            return json_reply(429, json!({"error": "too many links that don't exist; wait a while"}));
+        }
         let (token, file) = match rest.split_once('/') {
             Some((t, "file")) => (t, true),
             Some(_) => ("", false),
@@ -145,7 +155,10 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
         };
         let link = hub.links.lock().ok().and_then(|l| l.get(token, links::now_secs()).cloned());
         let Some(link) = link.filter(|l| l.path.is_file()) else {
-            fail(hub, ip);
+            // A dead or mistyped link locks only links, and leniently.
+            if let Ok(mut g) = hub.guard.lock() {
+                g.link_miss(ip, Instant::now());
+            }
             return html_reply(404, pages::gone_page());
         };
         if file {
@@ -267,11 +280,17 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
 fn take_offer(hub: &Hub, args: &Value, ip: IpAddr) -> Response {
     match super::receive::offer_from(args, ip) {
         Ok(offer) => {
-            if let Ok(mut o) = hub.offers.lock() {
+            let taken = hub.offers.lock().is_ok_and(|mut o| {
                 o.retain(|x| x.url != offer.url);
-                if o.len() < 20 {
+                let room = o.len() < MAX_OFFERS;
+                if room {
                     o.push(offer);
                 }
+                room
+            });
+            if !taken {
+                // Say so: the sender would otherwise wait for an answer forever.
+                return json_reply(429, json!({"error": "too many offers waiting here; try again later"}));
             }
             hub.repaint();
             json_reply(200, json!({"ok": true}))
@@ -291,7 +310,9 @@ fn serve_file(hub: &Hub, req: &Request<'_>, link: &links::Link) -> Response {
         return html_reply(404, pages::gone_page());
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let range = get_header(req, "Range").map(|h| parse_range(&h, len));
+    // Several ranges at once: answer with the whole file (allowed, and safer
+    // than sending only the first part as if it were all that was asked).
+    let range = get_header(req, "Range").filter(|h| !h.contains(',')).map(|h| parse_range(&h, len));
     let (status, start, end) = match range {
         Some(Some((s, e))) => (206, s, e),
         // A range that can't be met.
@@ -472,13 +493,28 @@ mod tests {
     fn wrong_keys_get_an_address_locked_out() {
         let (hub, server, addr, dir) = start_test_hub("lockout");
         let base = format!("http://{addr}");
-        // Wrong tokens count as tries too (they're cheap to send, no delay).
+        let f = dir.join("ok.bin");
+        std::fs::write(&f, b"fine").unwrap();
+        let good = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        let dead = |n: u32| {
+            for _ in 0..n {
+                let _ = ureq::get(&format!("{base}/s/0123456789abcdef0123456789abcdef")).call();
+            }
+        };
+        // Hunt B S7: a few dead or mistyped links (an expired link opened
+        // again and again) lock nothing: valid links and the key still work.
+        dead(crate::share::MAX_FAILS * 2);
+        assert_eq!(ureq::get(&format!("{base}/s/{}/file", good.token)).call().unwrap().status(), 200);
+        assert_eq!(ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "TESTKEY234").call().unwrap().status(), 200);
+        // A scan of tokens locks the links, but not the key routes.
+        dead(crate::share::MAX_LINK_MISSES);
+        assert!(matches!(ureq::get(&format!("{base}/s/{}/file", good.token)).call(), Err(ureq::Error::Status(429, _))));
+        assert_eq!(ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "TESTKEY234").call().unwrap().status(), 200);
+        // Wrong keys lock everything, even the right key, for a while.
         for _ in 0..crate::share::MAX_FAILS {
-            let _ = ureq::get(&format!("{base}/s/0123456789abcdef0123456789abcdef")).call();
+            let _ = ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "WRONGKEY99").call();
         }
-        // Even the right key is refused for a while now.
         assert!(matches!(ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "TESTKEY234").call(), Err(ureq::Error::Status(429, _))));
-        let _ = hub;
         server.unblock();
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -535,9 +571,9 @@ mod tests {
             let r = raw(addr, &format!("{route} HTTP/1.1\r\nHost: x\r\n{key}Content-Length: 1000000000000000\r\n\r\n"), b"abc", Duration::ZERO);
             assert!(r.contains(want), "{route}: {r}");
         }
-        // Locked out by now (the 401s and 404 counted): 429, same body claim.
+        // Locked out by wrong keys: 429, same body claim.
         for _ in 0..crate::share::MAX_FAILS {
-            let _ = raw(addr, &format!("GET {link_less} HTTP/1.1\r\n\r\n"), b"", Duration::ZERO);
+            let _ = raw(addr, "GET /api/info HTTP/1.1\r\n\r\n", b"", Duration::ZERO);
         }
         let r = raw(addr, "GET /api/info HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n", b"", Duration::ZERO);
         assert!(r.contains("429"), "{r}");
@@ -588,6 +624,57 @@ mod tests {
         assert_eq!(r.status(), 200);
         assert_eq!(std::fs::read(hub.downloads.join("b.bin")).unwrap().len(), body.len());
         assert_eq!(leftovers(&hub), vec!["b.bin".to_string()]);
+        server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Hunt B S10: share links are for reading; several ranges get the whole file.
+    #[test]
+    fn share_links_only_read_and_multi_ranges_get_everything() {
+        let (hub, server, addr, dir) = start_test_hub("methods");
+        let f = dir.join("n.bin");
+        let data: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+        std::fs::write(&f, &data).unwrap();
+        let link = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        let url = format!("http://{addr}/s/{}/file", link.token);
+        for m in ["POST", "PUT", "DELETE"] {
+            match ureq::request(m, &url).call() {
+                Err(ureq::Error::Status(405, r)) => assert_eq!(r.header("Allow"), Some("GET, HEAD")),
+                other => panic!("{m} answered {:?}", other.map(|r| r.status())),
+            }
+        }
+        assert_eq!(hub.links.lock().unwrap().links[0].downloads, 0, "nothing was served");
+        let r = ureq::get(&url).set("Range", "bytes=0-1,4-6").call().unwrap();
+        assert_eq!(r.status(), 200);
+        let mut got = Vec::new();
+        r.into_reader().read_to_end(&mut got).unwrap();
+        assert_eq!(got, data);
+        assert_eq!(ureq::get(&url).set("Range", "bytes=4-6").call().unwrap().status(), 206);
+        server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Hunt B S9: offers past the cap are refused, not answered "ok" and dropped.
+    #[test]
+    fn offers_past_the_cap_are_refused() {
+        let (hub, server, addr, dir) = start_test_hub("offers");
+        let post = |i: usize| {
+            let t = format!("{:032x}", i + 1);
+            let body = json!({"from": "Laptop", "name": format!("f{i}.bin"), "size": 1, "url": format!("http://127.0.0.1:47640/s/{t}/file")});
+            match ureq::post(&format!("http://{addr}/api/offer")).set(KEY_HEADER, "TESTKEY234").send_string(&body.to_string()) {
+                Ok(r) => r.status(),
+                Err(ureq::Error::Status(c, _)) => c,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        for i in 0..MAX_OFFERS {
+            assert_eq!(post(i), 200, "offer {i}");
+        }
+        assert_eq!(post(MAX_OFFERS), 429);
+        assert_eq!(hub.offers.lock().unwrap().len(), MAX_OFFERS);
+        // The same link offered again replaces its waiting offer.
+        assert_eq!(post(3), 200);
+        assert_eq!(hub.offers.lock().unwrap().len(), MAX_OFFERS);
         server.unblock();
         std::fs::remove_dir_all(&dir).ok();
     }

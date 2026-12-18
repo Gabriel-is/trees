@@ -8,8 +8,11 @@
 //! walk's results as they come in rather than starting a second one.
 //!
 //! Lists older than a minute are refreshed in the background (the old one
-//! keeps answering until the new one is complete); files deleted since are
-//! dropped when results are shown, files added show up after the refresh.
+//! keeps answering until the new one is complete). Sooner than that, a
+//! search of a folder (up to `REVALIDATE_MAX_DIRS` folders below it) checks
+//! each folder's modified time first and re-reads the ones that changed, and
+//! every folder listing the app reads is copied into the cached walks, so a
+//! file saved a moment ago is found (hunt A A18).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -60,6 +63,11 @@ pub struct Walk {
     superseded: AtomicBool,
     /// Searches reading this walk right now.
     users: AtomicUsize,
+    /// Wall-clock time the walk started: a folder modified after this may
+    /// have changed since it was read.
+    started_wall: SystemTime,
+    /// Folders checked since (see `revalidate`): (scope, as of when).
+    validated: Mutex<Vec<(PathBuf, SystemTime)>>,
 }
 
 /// A search's hold on its walk (see `Walk::superseded`).
@@ -89,6 +97,8 @@ impl Walk {
             finished: Mutex::new(None),
             superseded: AtomicBool::new(false),
             users: AtomicUsize::new(0),
+            started_wall: SystemTime::now(),
+            validated: Mutex::new(Vec::new()),
         });
         let w2 = w.clone();
         std::thread::spawn(move || {
@@ -132,16 +142,28 @@ fn visit(s: &rayon::Scope<'_>, walk: Arc<Walk>, dir: PathBuf) {
     if walk.abandoned() {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let Some(items) = read_items(&dir, |p| {
+        let w = walk.clone();
+        s.spawn(move |s| visit(s, w, p));
+    }) else {
+        return;
+    };
+    walk.scanned.fetch_add(items.len() as u64, Ordering::Relaxed);
+    walk.chunks.lock().unwrap().push(Arc::new(Chunk { dir, items }));
+}
+
+/// One folder's items; `subdir` is called for each folder to walk into.
+/// None if the folder can't be read.
+fn read_items(dir: &Path, mut subdir: impl FnMut(PathBuf)) -> Option<Vec<Item>> {
+    let rd = std::fs::read_dir(dir).ok()?;
     let mut items = Vec::new();
     for de in rd.flatten() {
         let Ok(ft) = de.file_type() else { continue };
         let name = de.file_name().to_string_lossy().into_owned();
         let is_link = ft.is_symlink();
         let is_dir = ft.is_dir();
-        if is_dir && !is_link && !skip_dir(&dir, &name) {
-            let (p, w) = (de.path(), walk.clone());
-            s.spawn(move |s| visit(s, w, p));
+        if is_dir && !is_link && !skip_dir(dir, &name) {
+            subdir(de.path());
         }
         // On Windows this comes from the folder listing itself (no extra open).
         let meta = de.metadata().ok();
@@ -156,8 +178,120 @@ fn visit(s: &rayon::Scope<'_>, walk: Arc<Walk>, dir: PathBuf) {
             is_link,
         });
     }
-    walk.scanned.fetch_add(items.len() as u64, Ordering::Relaxed);
-    walk.chunks.lock().unwrap().push(Arc::new(Chunk { dir, items }));
+    Some(items)
+}
+
+/// Walk folders the cached walk hasn't seen (made since), one thread.
+fn visit_new(walk: &Walk, dir: PathBuf, known: &std::collections::HashSet<PathBuf>) {
+    let mut todo = vec![dir];
+    while let Some(d) = todo.pop() {
+        let mut subs = Vec::new();
+        let Some(items) = read_items(&d, |p| subs.push(p)) else { continue };
+        todo.extend(subs.into_iter().filter(|p| !known.contains(p)));
+        walk.scanned.fetch_add(items.len() as u64, Ordering::Relaxed);
+        walk.chunks.lock().unwrap().push(Arc::new(Chunk { dir: d, items }));
+    }
+}
+
+/// Put a fresh copy of one folder's contents into `walk` (replacing the
+/// old one, if it has one).
+fn replace_chunk(walk: &Walk, chunk: Chunk) {
+    let mut chunks = walk.chunks.lock().unwrap();
+    match chunks.iter().position(|c| c.dir.as_os_str() == chunk.dir.as_os_str()) {
+        Some(i) => chunks[i] = Arc::new(chunk),
+        None => chunks.push(Arc::new(chunk)),
+    }
+}
+
+/// A folder search over a cached walk checks at most this many folders'
+/// modified times first (one stat each, in parallel); bigger scopes wait
+/// for the minute refresh and the listings the app reads.
+const REVALIDATE_MAX_DIRS: usize = 20_000;
+/// Checking again sooner than this is skipped (typing runs a search per pause).
+const REVALIDATE_EVERY: Duration = Duration::from_secs(1);
+/// File system times can lag or be coarse (FAT: 2 s): re-read a little early.
+const MTIME_SLACK: Duration = Duration::from_secs(2);
+
+/// Re-read the folders below `scope` that changed since `walk` (or the last
+/// check) read them: a folder's modified time moves when an item in it is
+/// added, removed or renamed. New subfolders are walked too.
+fn revalidate(walk: &Walk, scope: &Path) {
+    if !walk.done.load(Ordering::Acquire) {
+        return;
+    }
+    let now = SystemTime::now();
+    let checked = walk.validated.lock().unwrap().iter().filter(|(p, _)| scope.starts_with(p)).map(|(_, t)| *t).max();
+    if checked.is_some_and(|t| now.duration_since(t).is_ok_and(|d| d < REVALIDATE_EVERY)) {
+        return;
+    }
+    let since = checked.unwrap_or(walk.started_wall);
+    // (index in `chunks`, folder): chunks are only ever replaced or added, so indexes hold.
+    let dirs: Vec<(usize, PathBuf)> = {
+        let chunks = walk.chunks.lock().unwrap();
+        let mut v = Vec::new();
+        for (i, c) in chunks.iter().enumerate().filter(|(_, c)| c.dir.starts_with(scope)) {
+            if v.len() >= REVALIDATE_MAX_DIRS {
+                return;
+            }
+            v.push((i, c.dir.clone()));
+        }
+        v
+    };
+    let cutoff = since.checked_sub(MTIME_SLACK).unwrap_or(since);
+    let changed: Vec<&(usize, PathBuf)> = dirs
+        .par_iter()
+        .filter(|(_, d)| match std::fs::metadata(d) {
+            Ok(m) => m.modified().map_or(true, |t| t >= cutoff),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
+        .collect();
+    if !changed.is_empty() {
+        let known: std::collections::HashSet<PathBuf> = dirs.iter().map(|(_, d)| d.clone()).collect();
+        for (i, d) in changed {
+            let mut subs = Vec::new();
+            // Gone: an empty folder, so its files stop showing.
+            let items = read_items(d, |p| subs.push(p)).unwrap_or_default();
+            walk.chunks.lock().unwrap()[*i] = Arc::new(Chunk { dir: d.clone(), items });
+            for s in subs.into_iter().filter(|p| !known.contains(p)) {
+                visit_new(walk, s, &known);
+            }
+        }
+    }
+    let mut v = walk.validated.lock().unwrap();
+    v.retain(|(p, _)| !p.starts_with(scope));
+    v.push((scope.to_path_buf(), now));
+}
+
+/// Some cached walk holds `dir` (worth `refresh_dir` after reading it).
+pub fn covered(dir: &Path) -> bool {
+    let c = CACHE.lock().unwrap();
+    let any = [&c.pc, &c.pc_next, &c.folder].into_iter().flatten().any(|w| w.covers(dir));
+    any
+}
+
+/// The app just read `dir` (a folder listing): copy it into every cached
+/// walk that covers it, so a search right after sees what's there now.
+pub fn refresh_dir(dir: &Path, entries: &[Entry]) {
+    let walks: Vec<Arc<Walk>> = {
+        let c = CACHE.lock().unwrap();
+        [&c.pc, &c.pc_next, &c.folder].into_iter().flatten().filter(|w| w.done.load(Ordering::Acquire) && w.covers(dir)).cloned().collect()
+    };
+    if walks.is_empty() {
+        return;
+    }
+    let items = || -> Vec<Item> {
+        entries
+            .iter()
+            .map(|e| Item { name: e.name.clone().into_boxed_str(), size: e.size, modified: e.modified, is_dir: e.is_dir, hidden: e.hidden, readonly: e.readonly, is_link: e.is_link })
+            .collect()
+    };
+    for w in walks {
+        let known: std::collections::HashSet<PathBuf> = w.chunks.lock().unwrap().iter().filter(|c| c.dir.starts_with(dir)).map(|c| c.dir.clone()).collect();
+        replace_chunk(&w, Chunk { dir: dir.to_path_buf(), items: items() });
+        for e in entries.iter().filter(|e| e.is_dir && !e.is_link && !known.contains(&e.path) && !skip_dir(dir, &e.name)) {
+            visit_new(&w, e.path.clone(), &known);
+        }
+    }
 }
 
 /// Folders a name search never needs to enter.
@@ -261,6 +395,8 @@ pub struct Matcher {
     all_files: bool,
     /// Every set must hold the file (or a folder above it).
     labels: Vec<LabelSet>,
+    /// No set may hold the file or a folder above it (`-tag:`, `-fav`...).
+    not_labels: Vec<LabelSet>,
 }
 
 impl Matcher {
@@ -269,7 +405,7 @@ impl Matcher {
     }
 
     pub fn from_query(q: Query) -> Matcher {
-        Matcher { q, kind: None, all_files: false, labels: Vec::new() }
+        Matcher { q, kind: None, all_files: false, labels: Vec::new(), not_labels: Vec::new() }
     }
 
     pub fn of_kind(kind: entries::Kind) -> Matcher {
@@ -284,6 +420,12 @@ impl Matcher {
     /// Only files in all of these sets (tags, people, favourites).
     pub fn with_labels(mut self, sets: Vec<LabelSet>) -> Matcher {
         self.labels = sets;
+        self
+    }
+
+    /// Leave out files in any of these sets (`-tag:`, `-person:`, `-fav`).
+    pub fn without_labels(mut self, sets: Vec<LabelSet>) -> Matcher {
+        self.not_labels = sets;
         self
     }
 
@@ -308,21 +450,24 @@ impl Matcher {
             return !it.is_dir;
         }
         if let Some(k) = self.kind {
-            return !it.is_dir && entries::kind_of(&entries::ext_of(&it.name), false) == k;
+            return !it.is_dir && item_kind(dir, it) == k;
         }
         if self.q.is_empty() {
             return false;
         }
         let modified = it.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
-        let facts = query::Facts { name: &it.name, rel_dir: rel, size: it.size, modified, is_dir: it.is_dir };
+        // The real kind only when a type: filter asks (it may read a .ts file's first bytes).
+        let kind = self.q.uses_kinds().then(|| item_kind(dir, it));
+        let facts = query::Facts { name: &it.name, rel_dir: rel, size: it.size, modified, is_dir: it.is_dir, kind };
         if !self.q.matches(&facts) {
             return false;
         }
-        if self.labels.is_empty() {
+        if self.labels.is_empty() && self.not_labels.is_empty() {
             return true;
         }
         let full = dir.join(&*it.name);
-        self.labels.iter().all(|set| full.ancestors().any(|a| set.contains(a)))
+        let held = |set: &LabelSet| full.ancestors().any(|a| set.contains(a));
+        self.labels.iter().all(held) && !self.not_labels.iter().any(held)
     }
 }
 /// What a running search reports back to its tab.
@@ -363,6 +508,9 @@ fn run(m: Matcher, walk: Arc<Walk>, scope: Option<PathBuf>, cap: usize, tx: Send
         let hold = Using::new(walk);
         let walk = &hold.0;
         let t0 = Instant::now();
+        if let Some(s) = &scope {
+            revalidate(walk, s);
+        }
         let mut seen = 0;
         let mut found = 0usize;
         loop {
@@ -418,12 +566,24 @@ fn run(m: Matcher, walk: Arc<Walk>, scope: Option<PathBuf>, cap: usize, tx: Send
     progress
 }
 
+/// A walked item's kind: a `.ts` is checked for being a real video
+/// (BUGS-wed #7). Search threads only, never the UI thread.
+fn item_kind(dir: &Path, it: &Item) -> entries::Kind {
+    let ext = if it.is_dir { String::new() } else { entries::ext_of(&it.name) };
+    let k = entries::kind_of(&ext, it.is_dir);
+    if crate::tsniff::ambiguous(&ext) {
+        return crate::tsniff::kind(&dir.join(&*it.name), &it.name);
+    }
+    k
+}
+
 fn to_entry(dir: &Path, it: &Item) -> Entry {
     let name = it.name.to_string();
     let ext = if it.is_dir { String::new() } else { entries::ext_of(&name) };
+    let path = dir.join(&*it.name);
     Entry {
-        path: dir.join(&*it.name),
-        kind: entries::kind_of(&ext, it.is_dir),
+        kind: entries::kind_at(&path, &name, &ext, it.is_dir),
+        path,
         size: it.size,
         modified: it.modified,
         created: None,
@@ -538,6 +698,90 @@ mod tests {
     }
 
     #[test]
+    fn typescript_is_not_video() {
+        // BUGS-wed #7: All videos listed index.d.ts from node_modules.
+        let d = std::env::temp_dir().join(format!("trees-search-ts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("web/node_modules/escape")).unwrap();
+        std::fs::create_dir_all(d.join("rec")).unwrap();
+        std::fs::write(d.join("web/node_modules/escape/index.d.ts"), "declare const x: 1;").unwrap();
+        std::fs::write(d.join("web/app.ts"), "export {}").unwrap();
+        let mut ts = vec![0u8; 188 * 4];
+        for i in 0..4 {
+            ts[i * 188] = 0x47;
+        }
+        std::fs::write(d.join("rec/news.ts"), &ts).unwrap();
+        std::fs::write(d.join("rec/movie.mkv"), "x").unwrap();
+        let scope = Some(d.clone());
+        let in_project = crate::tsniff::code_tree(&d);
+        let vids = collect_with(Matcher::of_kind(entries::Kind::Video), scope.clone(), &[]);
+        assert!(!vids.iter().any(|n| n == "index.d.ts" || n == "app.ts"), "{vids:?}");
+        assert!(vids.iter().any(|n| n == "movie.mkv"));
+        if !in_project {
+            assert_eq!(vids, ["movie.mkv", "news.ts"]);
+            assert_eq!(collect_with(Matcher::new("type:video ext:ts"), scope.clone(), &[]), ["news.ts"]);
+        }
+        let code = collect_with(Matcher::new("type:code ext:ts"), scope.clone(), &[]);
+        assert!(code.contains(&"index.d.ts".to_string()) && code.contains(&"app.ts".to_string()), "{code:?}");
+        // Results carry the right kind (the Type column reads it).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = start("app", scope, &[], tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let t = Instant::now();
+        while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let got: Vec<Entry> = rx.try_iter().flatten().collect();
+        let app = got.iter().find(|e| e.name == "app.ts").unwrap();
+        assert_eq!(app.kind, entries::Kind::Code);
+        assert_eq!(entries::type_label(app), "TS source");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn names_in(w: Arc<Walk>, scope: &Path, m: Matcher) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = run(m, w, Some(scope.to_path_buf()), 1000, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let t = Instant::now();
+        while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut v: Vec<String> = rx.try_iter().flatten().map(|e| e.name).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn new_files_show_up_before_the_refresh() {
+        // Hunt A A18: a file saved a moment ago wasn't found for a minute.
+        let d = std::env::temp_dir().join(format!("trees-search-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::write(d.join("a/old-hunt.txt"), "x").unwrap();
+        std::fs::write(d.join("a/gone-hunt.txt"), "x").unwrap();
+        let w = walk_of(&d);
+        assert_eq!(names_in(w.clone(), &d, Matcher::new("hunt")), ["gone-hunt.txt", "old-hunt.txt"]);
+        std::fs::write(d.join("a/fresh-hunt.txt"), "x").unwrap();
+        std::fs::remove_file(d.join("a/gone-hunt.txt")).unwrap();
+        std::fs::create_dir_all(d.join("a/new/deeper")).unwrap();
+        std::fs::write(d.join("a/new/deeper/deep-hunt.txt"), "x").unwrap();
+        // The search checks folder times first (the last check was long enough ago).
+        w.validated.lock().unwrap().clear();
+        assert_eq!(names_in(w.clone(), &d, Matcher::new("hunt")), ["deep-hunt.txt", "fresh-hunt.txt", "old-hunt.txt"]);
+        // A folder listing the app read goes straight in, too.
+        std::fs::write(d.join("listed-hunt.txt"), "x").unwrap();
+        {
+            CACHE.lock().unwrap().folder = Some(w.clone());
+        }
+        let listing = entries::list_dir(&d).unwrap();
+        assert!(covered(&d));
+        refresh_dir(&d, &listing);
+        let chunks = w.chunks.lock().unwrap();
+        let top = chunks.iter().find(|c| c.dir == d).unwrap();
+        assert!(top.items.iter().any(|it| &*it.name == "listed-hunt.txt"));
+        drop(chunks);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn superseded_walk_stops_only_when_unused() {
         let w = Walk::start(vec![]);
         assert!(!w.abandoned());
@@ -585,7 +829,12 @@ mod tests {
         let set: LabelSet = Arc::new([d.join("Photos")].into_iter().collect());
         assert_eq!(collect_with(Matcher::new("tag:trip").with_labels(vec![set]), scope.clone(), &[]), ["Photos", "beach.jpg"]);
         let none: LabelSet = Arc::new(Default::default());
-        assert!(collect_with(Matcher::new("fav").with_labels(vec![none]), scope, &[]).is_empty());
+        assert!(collect_with(Matcher::new("fav").with_labels(vec![none]), scope.clone(), &[]).is_empty());
+        // Left out: the tagged folder and everything in it.
+        let set: LabelSet = Arc::new([d.join("Photos")].into_iter().collect());
+        assert_eq!(collect_with(Matcher::new("type:image,video -tag:trip").without_labels(vec![set]), scope.clone(), &[]), ["ep1 sample.mkv", "ep1.mkv", "ep2.mkv"]);
+        let star: LabelSet = Arc::new([d.join("ep2.mkv")].into_iter().collect());
+        assert_eq!(collect_with(Matcher::new("ext:mkv -fav").without_labels(vec![star]), scope, &[]), ["ep1 sample.mkv", "ep1.mkv"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

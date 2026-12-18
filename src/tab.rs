@@ -199,6 +199,10 @@ pub struct Search {
     /// The folder a typed search started from: results come grouped,
     /// this folder first, then deeper folders, then everywhere else.
     pub origin: Option<PathBuf>,
+    /// Searched every drive (the scope button, or This PC) rather than
+    /// below the tab's folder. Kept per search, so the breadcrumb and the
+    /// status bar don't read the box's current scope.
+    pub everywhere: bool,
 }
 
 impl Drop for Search {
@@ -429,8 +433,17 @@ impl Tab {
         let d = dir.clone();
         let (sort, prev) = (self.sort_hint, self.fingerprint.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(read_listing(&d, sort, prev.as_deref()));
+            let res = read_listing(&d, sort, prev.as_deref());
+            // Searches answered from a cached walk see this folder as it is now (hunt A A18).
+            let copy = match &res {
+                Ok(l) if crate::search::covered(&d) => Some(l.entries.clone()),
+                _ => None,
+            };
+            let _ = tx.send(res);
             c.request_repaint();
+            if let Some(v) = copy {
+                crate::search::refresh_dir(&d, &v);
+            }
         });
         self.loading = Some(rx);
         self.watch(&dir, ctx);
@@ -572,6 +585,7 @@ impl Tab {
                         size: if e.is_dir { 0 } else { e.size },
                         modified: e.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64),
                         is_dir: e.is_dir,
+                        kind: Some(e.kind),
                     }))
                     && under.as_ref().is_none_or(|u| e.path.starts_with(u))
             })
@@ -833,6 +847,7 @@ impl Tab {
             library: None,
             listing: false,
             origin: None,
+            everywhere: false,
         });
     }
 
@@ -844,6 +859,10 @@ impl Tab {
         if scope.is_none() && roots.is_empty() {
             return;
         }
+        let scope_all = scope.is_none();
+        // Results always show in the file list: a search typed while the
+        // space screen or the tree map is up mustn't stay hidden under it.
+        self.view = TabView::Files;
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let p = crate::search::start_with(m, scope, roots, tx, cancel.clone(), ctx.clone());
@@ -853,7 +872,7 @@ impl Tab {
         self.selected.clear();
         self.focus = None;
         self.error = None;
-        self.search = Some(Search { query, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: None, listing: false, origin: here });
+        self.search = Some(Search { query, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: None, listing: false, origin: here, everywhere: scope_all });
     }
 
     /// Every file below this tab's folder in one flat list, which the box
@@ -872,7 +891,7 @@ impl Tab {
         self.filter.clear();
         self.lib_folder = None;
         let title = format!("Everything in {}", self.loc.title());
-        self.search = Some(Search { query: title, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: None, listing: true, origin: None });
+        self.search = Some(Search { query: title, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: None, listing: true, origin: None, everywhere: false });
     }
 
     /// Every file of `kind` on every drive (`roots`), as a list you can
@@ -892,7 +911,7 @@ impl Tab {
         self.lib_folder = None;
         self.facets = FacetCounts::default();
         self.lib_cache = None;
-        self.search = Some(Search { query: title.to_string(), rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: Some(kind), listing: true, origin: None });
+        self.search = Some(Search { query: title.to_string(), rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: Some(kind), listing: true, origin: None, everywhere: true });
     }
 }
 
@@ -927,7 +946,6 @@ pub fn friendly_io(e: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entries::Kind;
 
     fn tab_with(names: &[&str]) -> Tab {
         let mut t = Tab::new(Location::Computer);
@@ -943,8 +961,8 @@ mod tests {
                 hidden: n.starts_with('.'),
                 readonly: false,
                 is_link: false,
-                ext: String::new(),
-                kind: Kind::Other,
+                ext: entries::ext_of(n),
+                kind: entries::kind_of(&entries::ext_of(n), false),
             })
             .collect();
         t.refilter(false);
@@ -1105,6 +1123,7 @@ mod tests {
                 library: None,
                 listing: false,
                 origin: Some(origin.clone()),
+                everywhere: false,
             });
             for chunk in all.chunks(250) {
                 tx.send(chunk.to_vec()).unwrap();

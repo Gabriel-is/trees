@@ -157,6 +157,8 @@ pub fn start(kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Arc<
     let job = p.clone();
     std::thread::Builder::new()
         .name("trees-fileop".into())
+        // Copies walk folders recursively: room for very deep trees.
+        .stack_size(64 << 20)
         .spawn(move || {
             run(&job, kind, &sources, dest.as_deref());
             job.finished.store(true, Ordering::Release);
@@ -172,7 +174,7 @@ fn run(p: &Progress, kind: OpKind, sources: &[PathBuf], dest: Option<&Path>) {
             // One call for the batch: on Windows that's one shell operation,
             // so Explorer's "Undo delete" and the Recycle Bin see it together.
             *p.current.lock().unwrap() = format!("{} items", sources.len());
-            match trash::delete_all(sources) {
+            match bin::delete_all(sources) {
                 Ok(()) => {
                     p.done_items.store(sources.len() as u64, Ordering::Relaxed);
                     p.done.lock().unwrap().extend(sources.iter().map(|s| (s.clone(), PathBuf::new())));
@@ -281,7 +283,7 @@ fn transfer(p: &Progress, kind: OpKind, src: &Path, dest_dir: &Path) -> Result<(
         return Ok(());
     }
     // Copy (or a move across drives: copy, then remove the original).
-    copy_tree(p, src, &target)?;
+    copy_new(p, src, &target)?;
     if p.cancelled() {
         // Don't leave a half-copied file looking finished.
         let _ = if target.is_dir() { fs::remove_dir_all(&target) } else { fs::remove_file(&target) };
@@ -313,16 +315,13 @@ fn replace(p: &Progress, kind: OpKind, src: &Path, dest_dir: &Path, target: &Pat
     *p.current.lock().unwrap() = display_name(src);
     let renamed = kind == OpKind::Move && fs::rename(src, &stage).is_ok();
     if !renamed {
-        if let Err(e) = copy_tree(p, src, &stage) {
-            remove_staged(&stage);
-            return Err(e);
-        }
+        copy_new(p, src, &stage)?;
         if p.cancelled() {
             remove_staged(&stage);
             return Ok(());
         }
     }
-    if let Err(e) = trash::delete(target) {
+    if let Err(e) = bin::delete(target) {
         // Put things back the way they were; the old item is untouched.
         if renamed {
             let _ = fs::rename(&stage, src);
@@ -368,10 +367,39 @@ fn merge_dir(p: &Progress, kind: OpKind, src: &Path, target: &Path) -> Result<()
     Ok(())
 }
 
+/// Copies `src` to a new `dst` (nothing may be there yet). Every folder and
+/// file is created new, never into or over something already there, so if
+/// the copy fails halfway everything at `dst` is ours and is removed: a half
+/// copy never stays behind looking finished (review D2). The original is
+/// untouched either way.
+fn copy_new(p: &Progress, src: &Path, dst: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if !meta.is_dir() {
+        return copy_file(p, src, dst, &meta); // removes its own partial file
+    }
+    // Fails if anything is at `dst` (then there's nothing of ours to clean).
+    fs::create_dir(dst).with_context(|| format!("can't create {}", dst.display()))?;
+    let r = (|| -> Result<()> {
+        for e in fs::read_dir(src)? {
+            if p.cancelled() {
+                return Ok(());
+            }
+            let e = e?;
+            copy_tree(p, &e.path(), &dst.join(e.file_name()))?;
+        }
+        Ok(())
+    })();
+    if r.is_err() {
+        remove_staged(dst);
+    }
+    r
+}
+
+/// The recursive part of `copy_new`: `dst` is inside a folder it created.
 fn copy_tree(p: &Progress, src: &Path, dst: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if meta.is_dir() {
-        fs::create_dir_all(dst)?;
+        fs::create_dir(dst).with_context(|| format!("can't create {}", dst.display()))?;
         for e in fs::read_dir(src)? {
             if p.cancelled() {
                 return Ok(());
@@ -385,24 +413,40 @@ fn copy_tree(p: &Progress, src: &Path, dst: &Path) -> Result<()> {
     }
 }
 
-/// Chunked copy so progress moves and cancel works inside big files.
+/// Chunked copy so progress moves and cancel works inside big files. The
+/// copy is created new (a file that appeared at `dst` since the check is
+/// never truncated), and a copy that fails halfway is removed, not left
+/// under the real name looking finished (review D2).
 fn copy_file(p: &Progress, src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<()> {
     *p.current.lock().unwrap() = display_name(src);
     let mut from = fs::File::open(src)?;
-    let mut to = fs::File::create(dst)?;
+    let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst).with_context(|| format!("can't create {}", dst.display()))?;
     let mut buf = vec![0u8; 1 << 20];
-    loop {
-        if p.cancelled() {
+    let copied = (|| -> Result<bool> {
+        loop {
+            if p.cancelled() {
+                return Ok(false);
+            }
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                return Ok(true);
+            }
+            to.write_all(&buf[..n])?;
+            p.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    })();
+    match copied {
+        Ok(true) => {}
+        Ok(false) => {
             drop(to);
             let _ = fs::remove_file(dst);
             return Ok(());
         }
-        let n = from.read(&mut buf)?;
-        if n == 0 {
-            break;
+        Err(e) => {
+            drop(to);
+            let _ = fs::remove_file(dst); // ours: created new above
+            return Err(e);
         }
-        to.write_all(&buf[..n])?;
-        p.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
     // Keep the original's dates and read-only flag, as Explorer does.
     if let Ok(m) = meta.modified() {
@@ -478,15 +522,15 @@ impl Undo {
                         }
                         if fs::rename(&now, &orig).is_err() {
                             let p = Progress::new(OpKind::Move);
-                            copy_tree(&p, &now, &orig)?;
+                            copy_new(&p, &now, &orig)?;
                             if now.is_dir() { fs::remove_dir_all(&now)? } else { fs::remove_file(&now)? }
                         }
                     }
                 }
             }
             // Undoing a copy recycles the copies rather than deleting them.
-            Undo::Copied(paths) => trash::delete_all(paths.iter().filter(|p| p.exists()))?,
-            Undo::Created(p) => trash::delete(p)?,
+            Undo::Copied(paths) => bin::delete_all(paths.iter().filter(|p| p.exists()))?,
+            Undo::Created(p) => bin::delete(&p)?,
             Undo::Recycled(paths) => restore_from_trash(&paths)?,
             Undo::Replaced { undo, recycled } => {
                 // First take the new items away (that frees the names), then
@@ -494,9 +538,9 @@ impl Undo {
                 // Pick the Recycle Bin entries now: undoing a copy recycles
                 // the new items under the same paths, and those must not be
                 // the ones that come back.
-                let picks = trash_picks(&recycled)?;
+                let picks = bin::picks(&recycled)?;
                 undo.apply()?;
-                restore_picks(picks)?;
+                bin::restore(picks)?;
             }
         }
         Ok(())
@@ -508,7 +552,122 @@ fn plural(n: usize) -> &'static str {
 }
 
 fn restore_from_trash(paths: &[PathBuf]) -> Result<()> {
-    restore_picks(trash_picks(paths)?)
+    bin::restore(bin::picks(paths)?)
+}
+
+/// The Recycle Bin, as file operations and undo use it. Tests get a
+/// stand-in folder instead, so running them never fills the real Recycle
+/// Bin with test files (or restores something of the user's).
+mod bin {
+    use super::*;
+
+    #[cfg(not(test))]
+    pub use real::*;
+    #[cfg(test)]
+    pub use fake::*;
+
+    #[cfg(not(test))]
+    mod real {
+        use super::*;
+
+        pub type Pick = super::super::TrashPick;
+
+        pub fn delete_all<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Result<()> {
+            trash::delete_all(paths)?;
+            Ok(())
+        }
+
+        pub fn delete(path: &Path) -> Result<()> {
+            trash::delete(path)?;
+            Ok(())
+        }
+
+        pub fn picks(paths: &[PathBuf]) -> Result<Vec<Pick>> {
+            super::super::trash_picks(paths)
+        }
+
+        pub fn restore(picks: Vec<Pick>) -> Result<()> {
+            super::super::restore_picks(picks)
+        }
+    }
+
+    #[cfg(test)]
+    pub mod fake {
+        use super::*;
+        use std::sync::atomic::AtomicU64;
+
+        #[derive(Clone, Debug)]
+        pub struct Pick {
+            pub orig: PathBuf,
+            pub stored: PathBuf,
+            seq: u64,
+        }
+
+        static BIN: Mutex<Vec<Pick>> = Mutex::new(Vec::new());
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        /// Where "recycled" test items go: beside the tests' own folders
+        /// (the same drive, so it's a rename).
+        pub fn store() -> PathBuf {
+            std::env::temp_dir().join(format!("trees-ops-bin-{}", std::process::id()))
+        }
+
+        pub fn delete_all<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Result<()> {
+            for p in paths {
+                delete(p.as_ref())?;
+            }
+            Ok(())
+        }
+
+        pub fn delete(path: &Path) -> Result<()> {
+            if fs::symlink_metadata(path).is_err() {
+                bail!("{} doesn't exist", path.display());
+            }
+            fs::create_dir_all(store())?;
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let stored = store().join(seq.to_string());
+            fs::rename(path, &stored)?;
+            BIN.lock().unwrap().push(Pick { orig: path.to_path_buf(), stored, seq });
+            Ok(())
+        }
+
+        pub fn picks(paths: &[PathBuf]) -> Result<Vec<Pick>> {
+            let bin = BIN.lock().unwrap();
+            let picks: Vec<Pick> = paths.iter().filter_map(|p| bin.iter().filter(|it| it.orig == *p).max_by_key(|it| it.seq).cloned()).collect();
+            if picks.is_empty() {
+                bail!("those items aren't in the Recycle Bin anymore");
+            }
+            Ok(picks)
+        }
+
+        pub fn restore(picks: Vec<Pick>) -> Result<()> {
+            for pk in picks {
+                if fs::symlink_metadata(&pk.orig).is_ok() {
+                    bail!("{} exists again", pk.orig.display());
+                }
+                fs::rename(&pk.stored, &pk.orig)?;
+                BIN.lock().unwrap().retain(|it| it.seq != pk.seq);
+            }
+            Ok(())
+        }
+
+        /// What was "recycled" from inside `dir` and is still in the bin.
+        pub fn holding(dir: &Path) -> Vec<PathBuf> {
+            BIN.lock().unwrap().iter().filter(|it| it.orig.starts_with(dir)).map(|it| it.orig.clone()).collect()
+        }
+
+        /// Empties the stand-in bin of `dir`'s items (test files only).
+        pub fn purge(dir: &Path) {
+            BIN.lock().unwrap().retain(|it| {
+                if it.orig.starts_with(dir) {
+                    super::super::remove_staged(&it.stored);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
 }
 
 #[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -583,6 +742,28 @@ pub fn empty_recycle_bin() -> Result<()> {
     bail!("not supported on this system")
 }
 
+/// A cloud placeholder (OneDrive Files On-Demand, iCloud, Dropbox online-only
+/// and the like): reading its content would download it. Hashing, sampling
+/// and previews must skip these unless the user opens the file.
+#[cfg(windows)]
+pub fn is_cloud_only(md: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    is_cloud_only_attrs(md.file_attributes())
+}
+
+#[cfg(not(windows))]
+pub fn is_cloud_only(_md: &fs::Metadata) -> bool {
+    false
+}
+
+/// The same from raw Windows file attributes.
+pub fn is_cloud_only_attrs(attrs: u32) -> bool {
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    attrs & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
 /// Rename in place, checking the name first. Returns the new path.
 pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf> {
     if let Some(why) = crate::entries::invalid_name(new_name) {
@@ -625,6 +806,12 @@ mod tests {
         d
     }
 
+    /// Removes a test's folder and empties the stand-in Recycle Bin of its items.
+    fn done(d: &Path) {
+        bin::purge(d);
+        fs::remove_dir_all(d).unwrap();
+    }
+
     fn wait(p: &Progress) {
         while !p.finished.load(Ordering::Acquire) {
             if let Some(_) = p.pending_conflict() {
@@ -649,7 +836,7 @@ mod tests {
         assert_eq!(p.done_bytes.load(Ordering::Relaxed), 3_000_002);
         assert!((p.fraction() - 1.0).abs() < 1e-6);
         // Undo recycles the copy (skip on CI machines without a trash).
-        fs::remove_dir_all(&d).unwrap();
+        done(&d);
     }
 
     #[test]
@@ -659,7 +846,7 @@ mod tests {
         let p = start(OpKind::Copy, vec![d.join("x.txt")], Some(d.clone()));
         wait(&p);
         assert!(d.join("x (2).txt").exists());
-        fs::remove_dir_all(&d).unwrap();
+        done(&d);
     }
 
     #[test]
@@ -672,7 +859,7 @@ mod tests {
         assert!(d.join("to/m.txt").exists() && !d.join("m.txt").exists());
         Undo::for_job(&p).unwrap().apply().unwrap();
         assert!(d.join("m.txt").exists() && !d.join("to/m.txt").exists());
-        fs::remove_dir_all(&d).unwrap();
+        done(&d);
     }
 
     #[test]
@@ -683,7 +870,7 @@ mod tests {
         wait(&p);
         assert_eq!(p.errors.lock().unwrap().len(), 1);
         assert!(!d.join("a/b/a").exists());
-        fs::remove_dir_all(&d).unwrap();
+        done(&d);
     }
 
     #[test]
@@ -717,7 +904,7 @@ mod tests {
         assert_eq!(fs::read_to_string(d.join("dst/1.txt")).unwrap(), "old");
         assert_eq!(fs::read_to_string(d.join("dst/2.txt")).unwrap(), "old");
         assert_eq!(fs::read_dir(d.join("dst")).unwrap().count(), 2, "no staging files left");
-        fs::remove_dir_all(&d).unwrap();
+        done(&d);
     }
 
     /// Answer every clash with `c` (for all) and wait for the job.
@@ -749,7 +936,7 @@ mod tests {
         assert_eq!(p.errors.lock().unwrap().len(), 1);
         assert_eq!(fs::read_to_string(d.join("dst/notes")).unwrap(), "keep me");
         assert!(d.join("src2/notes").is_dir());
-        fs::remove_dir_all(&d).unwrap();
+        done(&d);
     }
 
     #[test]
@@ -766,7 +953,7 @@ mod tests {
         Undo::for_job(&p).unwrap().apply().unwrap();
         assert_eq!(fs::read_to_string(d.join("src/a.txt")).unwrap(), "new");
         assert_eq!(fs::read_to_string(d.join("dst/a.txt")).unwrap(), "old");
-        fs::remove_dir_all(&d).unwrap();
+        done(&d);
     }
 
     #[test]
@@ -785,7 +972,7 @@ mod tests {
             assert!(!d.join("dst/F/new.txt").exists(), "{kind:?}");
             assert!(d.join("src/F/new.txt").exists(), "{kind:?}");
         }
-        fs::remove_dir_all(&d).unwrap();
+        done(&d);
     }
 
     #[test]
@@ -801,6 +988,83 @@ mod tests {
         assert!(d.join("a.txt").exists());
         assert_eq!(new_folder(&d).unwrap(), d.join("New folder"));
         assert_eq!(new_folder(&d).unwrap(), d.join("New folder (2)"));
-        fs::remove_dir_all(&d).unwrap();
+        done(&d);
+    }
+
+    #[test]
+    fn cloud_placeholders_are_recognised() {
+        assert!(is_cloud_only_attrs(0x40_0000 | 0x20), "OneDrive online-only (RECALL_ON_DATA_ACCESS)");
+        assert!(is_cloud_only_attrs(0x4_0000), "RECALL_ON_OPEN");
+        assert!(is_cloud_only_attrs(0x1000), "OFFLINE");
+        assert!(!is_cloud_only_attrs(0x20 | 0x1 | 0x2), "archive, read-only, hidden: a normal file");
+        assert!(!is_cloud_only_attrs(0x80_0000 | 0x20), "pinned (always keep on this device) is local");
+        let d = tmp("cloud");
+        fs::write(d.join("local.txt"), "here").unwrap();
+        assert!(!is_cloud_only(&fs::metadata(d.join("local.txt")).unwrap()));
+        done(&d);
+    }
+
+    #[test]
+    fn tests_never_use_the_real_recycle_bin() {
+        // Undo of a copy and Replace both "recycle": in tests that's the
+        // stand-in bin beside the test folders, never the drive's Recycle Bin.
+        let d = tmp("fakebin");
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::create_dir_all(d.join("dst")).unwrap();
+        fs::write(d.join("src/c.txt"), "copy me").unwrap();
+        let p = start(OpKind::Copy, vec![d.join("src/c.txt")], Some(d.join("dst")));
+        wait(&p);
+        Undo::for_job(&p).unwrap().apply().unwrap();
+        assert!(!d.join("dst/c.txt").exists());
+        assert_eq!(bin::holding(&d), vec![d.join("dst/c.txt")]);
+        assert!(bin::store().starts_with(std::env::temp_dir()));
+        // Restoring works the same way as with the real bin.
+        bin::restore(bin::picks(&[d.join("dst/c.txt")]).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(d.join("dst/c.txt")).unwrap(), "copy me");
+        assert!(bin::holding(&d).is_empty());
+        assert!(bin::picks(&[d.join("nothing.txt")]).is_err());
+        done(&d);
+        assert!(bin::holding(&d).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_fails_halfway_leaves_nothing_behind() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Review D2: a failed copy used to leave the files copied so far, and
+        // one cut-off file, under the real names.
+        let d = tmp("halfcopy");
+        fs::create_dir_all(d.join("src/F/inner")).unwrap();
+        fs::write(d.join("src/F/a.bin"), vec![1u8; 300_000]).unwrap();
+        fs::write(d.join("src/F/inner/b.txt"), "b").unwrap();
+        fs::write(d.join("src/F/inner/z-locked.bin"), "locked").unwrap();
+        fs::create_dir_all(d.join("dst")).unwrap();
+        // Nobody else may open it while this handle is open: the copy can't read it.
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(d.join("src/F/inner/z-locked.bin")).unwrap();
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let p = start(kind, vec![d.join("src/F")], Some(d.join("dst")));
+            wait(&p);
+            assert_eq!(p.errors.lock().unwrap().len(), 1, "{kind:?}");
+            assert!(!d.join("dst/F").exists(), "{kind:?}: no half copy");
+            assert_eq!(fs::read_dir(d.join("dst")).unwrap().count(), 0, "{kind:?}");
+            // The original is all there.
+            assert_eq!(fs::metadata(d.join("src/F/a.bin")).unwrap().len(), 300_000);
+            assert!(d.join("src/F/inner/b.txt").exists());
+        }
+        drop(lock);
+        // A single file: the clash appears after the check; nothing is truncated.
+        let pr = Progress::new(OpKind::Copy);
+        fs::write(d.join("dst/x.txt"), "someone else's").unwrap();
+        fs::write(d.join("src/x.txt"), "mine").unwrap();
+        let meta = fs::metadata(d.join("src/x.txt")).unwrap();
+        assert!(copy_file(&pr, &d.join("src/x.txt"), &d.join("dst/x.txt"), &meta).is_err());
+        assert_eq!(fs::read_to_string(d.join("dst/x.txt")).unwrap(), "someone else's");
+        // And a folder copy never merges into one that appeared.
+        fs::create_dir_all(d.join("dst/G")).unwrap();
+        fs::write(d.join("dst/G/theirs.txt"), "t").unwrap();
+        fs::create_dir_all(d.join("src/G")).unwrap();
+        assert!(copy_new(&pr, &d.join("src/G"), &d.join("dst/G")).is_err());
+        assert_eq!(fs::read_to_string(d.join("dst/G/theirs.txt")).unwrap(), "t");
+        done(&d);
     }
 }

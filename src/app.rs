@@ -214,6 +214,8 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
+        // From here on, telling a .ts video from TypeScript never reads the disk on this thread.
+        crate::tsniff::mark_ui_thread();
         let mut settings = Settings::load();
         let mut theme = Theme::named(&settings.theme, settings.dark);
         crate::theme::install_fonts(&cc.egui_ctx);
@@ -715,7 +717,8 @@ impl App {
                     // Video and audio open in scrub when it's installed
                     // (Windows would hand an MP3 to Media Player).
                     let ext = entries::ext_of(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-                    let media = matches!(entries::kind_of(&ext, false), entries::Kind::Video | entries::Kind::Audio);
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let media = matches!(entries::kind_at(&p, &name, &ext, false), entries::Kind::Video | entries::Kind::Audio);
                     let r = if media && shell::scrub_exe().is_some() { shell::open_in_scrub(&p) } else { shell::open(&p) };
                     if let Err(e) = r {
                         self.toast(format!("{e:#}"));
@@ -1005,7 +1008,7 @@ impl App {
     // ------------------------------------------------------------ keyboard
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        let typing = ctx.wants_keyboard_input();
+        let mut typing = ctx.wants_keyboard_input();
         let (m, pressed, text) = ctx.input(|i| {
             let keys: Vec<Key> = i.events.iter().filter_map(|e| match e {
                 egui::Event::Key { key, pressed: true, .. } => Some(*key),
@@ -1054,6 +1057,9 @@ impl App {
                 }
                 (Key::F, true, _, _) | (Key::E, true, _, _) | (Key::F3, false, _, _) => {
                     self.focus_search = true;
+                    // The box has the keys from here on, even later in this
+                    // frame (Ctrl+F then Ctrl+A mustn't select every file).
+                    typing = true;
                     continue;
                 }
                 _ => {}
@@ -1133,7 +1139,8 @@ impl App {
             }
         }
         // Type-ahead: letters jump to a matching name.
-        if !typing && !cmd && !m.alt && !text.is_empty() && !text.contains(' ') && !(text.len() == 1 && "mM".contains(&text)) {
+        let hover_playing = self.hover.as_ref().is_some_and(|p| p.path.is_some());
+        if !typing && !cmd && !m.alt && type_ahead_takes(&text, hover_playing) {
             let now = self.now;
             self.tab().type_ahead(&text, now);
         }
@@ -1429,7 +1436,9 @@ impl App {
         child.spacing_mut().item_spacing.x = 0.0;
         let loc = self.tab_ref().loc.clone();
         let mut crumbs: Vec<(String, Location)> = vec![("This PC".into(), Location::Computer)];
-        if let Location::Folder(p) = &loc {
+        // A search of every drive sits under This PC, not the folder it was typed in.
+        let all_drives = self.tab_ref().search.as_ref().is_some_and(|s| s.everywhere);
+        if let (Location::Folder(p), false) = (&loc, all_drives) {
             crumbs.extend(entries::crumbs(p).into_iter().map(|(l, p)| (l, Location::Folder(p))));
         }
         if let Some(s) = &self.tab_ref().search {
@@ -1836,7 +1845,7 @@ impl App {
                 if let Some(w) = crate::agentcopy::buttons(ui, th.text_faint) {
                     let shown: Vec<&Entry> = t.visible.iter().filter_map(|&i| t.entries.get(i)).collect();
                     let done = s.done.load(std::sync::atomic::Ordering::Relaxed);
-                    let scope = if self.sui.everywhere { None } else { s.origin.as_deref().or(t.loc.folder()) };
+                    let scope = if s.everywhere { None } else { s.origin.as_deref().or(t.loc.folder()) };
                     let c = crate::agentcopy::search_results(&s.query, scope, &shown, shown.len(), done);
                     copied = Some(crate::agentcopy::copy(ui.ctx(), &c, w));
                 }
@@ -2000,6 +2009,13 @@ pub fn truncate(s: &str, max: usize) -> String {
         t.push('…');
         t
     }
+}
+
+/// Typed letters that should jump to a name (type-ahead). A lone M is the
+/// hover-mute key only while a hover preview is playing (hunt A A6: it used
+/// to block every name starting with M).
+pub fn type_ahead_takes(text: &str, hover_playing: bool) -> bool {
+    !text.is_empty() && !text.contains(' ') && !(hover_playing && text.len() == 1 && "mM".contains(text))
 }
 
 fn ctx_copy_mcp(ctx: &egui::Context) {

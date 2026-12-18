@@ -3796,6 +3796,7 @@ dependencies = [
  "dirs",
  "eframe",
  "getrandom 0.2.17",
+ "if-addrs",
  "image",
  "libloading",
  "lz4_flex",

@@ -40,6 +40,7 @@ mod surface;
 mod tab;
 mod textfit;
 mod treemap;
+mod tsniff;
 mod update;
 mod theme;
 mod thumbs;

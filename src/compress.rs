@@ -219,12 +219,19 @@ pub fn run(job: &Job) -> Option<Estimate> {
     let mut by_ext: HashMap<String, Acc> = HashMap::new();
     let mut partial = false;
     let mut stack: Vec<PathBuf> = Vec::new();
-    let add = |p: &Path, size: u64, by_ext: &mut HashMap<String, Acc>| {
+    let add = |p: &Path, md: &std::fs::Metadata, by_ext: &mut HashMap<String, Acc>| {
+        let size = md.len();
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let ext = entries::ext_of(&name);
         let a = by_ext.entry(ext).or_default();
         a.files += 1;
         a.bytes += size;
+        job.files.fetch_add(1, Ordering::Relaxed);
+        // Sampling a cloud-only file would download it (review H10).
+        // Online-only files are counted but never picked.
+        if crate::fileops::is_cloud_only(md) {
+            return;
+        }
         // Keep a spread of sizes: the biggest few, plus whatever came first.
         if a.picks.len() < FILES_PER_TYPE * 2 {
             a.picks.push((size, p.to_path_buf()));
@@ -233,12 +240,13 @@ pub fn run(job: &Job) -> Option<Estimate> {
                 *min = (size, p.to_path_buf());
             }
         }
-        job.files.fetch_add(1, Ordering::Relaxed);
     };
-    for p in &job.paths {
-        match std::fs::symlink_metadata(p) {
-            Ok(m) if m.is_dir() => stack.push(p.clone()),
-            Ok(m) if m.is_file() => add(p, m.len(), &mut by_ext),
+    for p in roots(&job.paths) {
+        // A link the user picked (a junction to a folder) is followed; links
+        // met inside the walk are not (hunt B B6).
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_dir() => stack.push(p),
+            Ok(m) if m.is_file() => add(&p, &m, &mut by_ext),
             _ => partial = true,
         }
     }
@@ -258,7 +266,7 @@ pub fn run(job: &Job) -> Option<Estimate> {
             if ft.is_dir() {
                 stack.push(de.path());
             } else if let Ok(m) = de.metadata() {
-                add(&de.path(), m.len(), &mut by_ext);
+                add(&de.path(), &m, &mut by_ext);
             }
         }
         if job.files.load(Ordering::Relaxed) >= MAX_FILES {
@@ -300,6 +308,36 @@ pub fn run(job: &Job) -> Option<Estimate> {
     e.partial = partial;
     e.seconds = t0.elapsed().as_secs_f64();
     Some(e)
+}
+
+/// The paths to walk: each once, and none inside another (hunt B B4: a
+/// folder plus its subfolder, or the same folder twice, was counted twice).
+/// Compared by where they really are (links, `..`, case and `\\?\` spellings
+/// resolved); paths that can't be resolved are kept as given.
+pub fn roots(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let key = |p: &Path| -> PathBuf {
+        let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = c.to_string_lossy().into_owned();
+        let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
+        PathBuf::from(if cfg!(windows) { s.to_lowercase() } else { s })
+    };
+    let mut keyed: Vec<(PathBuf, &PathBuf)> = paths.iter().map(|p| (key(p), p)).collect();
+    // Shortest first, so a folder comes before anything inside it.
+    keyed.sort_by_key(|(k, _)| k.components().count());
+    let mut kept: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (k, p) in keyed {
+        if !kept.iter().any(|(kk, _)| k.starts_with(kk)) {
+            kept.push((k, p.clone()));
+        }
+    }
+    // Back in the order they were given.
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if kept.iter().any(|(_, kp)| kp == p) && !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
 }
 
 /// Compress a chunk from the start of a file and one from its middle:
@@ -411,6 +449,64 @@ mod tests {
         // Cancelled: no result.
         job.cancel.store(true, Ordering::Relaxed);
         assert!(run(&job).is_none());
+
+        // Hunt B B4: the folder, a subfolder of it and the folder again count once.
+        let est = |paths: Vec<PathBuf>| {
+            let job = Job { paths, cancel: AtomicBool::new(false), done: AtomicBool::new(false), files: AtomicU64::new(0), sampled: AtomicU64::new(0), result: Mutex::new(None) };
+            run(&job).unwrap()
+        };
+        let one = est(vec![d.clone()]);
+        let spelled = PathBuf::from(d.to_string_lossy().to_uppercase()).join("sub").join("..");
+        let many = est(vec![d.clone(), d.join("sub"), d.clone(), d.join("sub").join("b.log"), spelled]);
+        assert_eq!((many.files, many.bytes), (one.files, one.bytes));
+        assert_eq!(many.paths.len(), 5, "the estimate still names what was asked for");
+        // Two separate folders both count.
+        let two = est(vec![d.join("sub"), d.join("noise.bin")]);
+        assert_eq!((two.files, two.bytes), (2, 500_000));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn roots_drop_repeats_and_nested_paths() {
+        let d = std::env::temp_dir().join(format!("trees-compress-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::create_dir_all(d.join("ab")).unwrap();
+        let r = roots(&[d.join("a/b"), d.join("a"), d.join("ab"), d.join("a")]);
+        assert_eq!(r, vec![d.join("a"), d.join("ab")], "a/b is inside a; ab is not (components, not text)");
+        // Paths that don't exist are kept as given (the walk marks them partial).
+        assert_eq!(roots(&[d.join("missing")]), vec![d.join("missing")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_given_as_the_root_is_followed() {
+        // Hunt B B6: "Nothing to compress here." for a junction the user picked.
+        let d = std::env::temp_dir().join(format!("trees-compress-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("real")).unwrap();
+        let text: Vec<u8> = b"compress me please\n".iter().copied().cycle().take(100_000).collect();
+        std::fs::write(d.join("real/t.log"), &text).unwrap();
+        let link = d.join("link");
+        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(d.join("real")).output().map(|o| o.status.success()).unwrap_or(false);
+        assert!(ok, "mklink /J failed");
+        let est = |paths: Vec<PathBuf>| {
+            let job = Job { paths, cancel: AtomicBool::new(false), done: AtomicBool::new(false), files: AtomicU64::new(0), sampled: AtomicU64::new(0), result: Mutex::new(None) };
+            run(&job).unwrap()
+        };
+        let e = est(vec![link.clone()]);
+        assert_eq!((e.files, e.bytes, e.partial), (1, 100_000, false));
+        assert!(e.saved() > 50_000);
+        // The junction and its target together: counted once.
+        let both = est(vec![link.clone(), d.join("real")]);
+        assert_eq!(both.files, 1);
+        // A junction met inside the walk is still not followed.
+        let inside = est(vec![d.clone()]);
+        assert_eq!(inside.files, 1, "real/t.log only, not again through link");
+        // Remove the junction itself, never what it points to.
+        std::fs::remove_dir(&link).unwrap();
+        assert!(d.join("real/t.log").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

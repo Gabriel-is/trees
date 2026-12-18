@@ -40,7 +40,7 @@ pub fn offer_from(args: &Value, peer: IpAddr) -> Result<Offer, String> {
         return Err("not a trees share link".into());
     }
     let size = args["size"].as_u64().ok_or("`size` needed")?;
-    let from: String = args["from"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
+    let from = super::clean_label(args["from"].as_str().unwrap_or(""), 40);
     let from = if from.is_empty() { "Another computer".to_string() } else { from };
     let name = super::safe_name(args["name"].as_str().unwrap_or(""));
     Ok(Offer { id: super::links::new_token()[..12].to_string(), from, name, size, url: url.to_string() })
@@ -89,7 +89,7 @@ impl Transfer {
         self.state.lock().map(|s| s.clone()).unwrap_or(TState::Paused("?".into()))
     }
 
-    fn set(&self, s: TState) {
+    pub(super) fn set(&self, s: TState) {
         if let Ok(mut x) = self.state.lock() {
             *x = s;
         }
@@ -260,7 +260,12 @@ pub fn save_unfinished(cfg: &Path, list: &[Offer]) {
     }
     let _ = std::fs::create_dir_all(cfg);
     if let Ok(t) = serde_json::to_string_pretty(list) {
-        let _ = std::fs::write(file, t);
+        // Write beside it, then swap in: a crash or the installer closing
+        // trees mid-write never leaves a cut-off list.
+        let tmp = cfg.join(format!("{UNFINISHED}.tmp"));
+        if std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -304,6 +309,13 @@ mod tests {
         assert!(offer_from(&not_link, peer).is_err());
         let no_size = serde_json::json!({"name": "a", "url": format!("http://192.168.1.7:47640/s/{t}/file")});
         assert!(offer_from(&no_size, peer).is_err());
+        // Hunt B S6: names and sender names can't reorder what the prompt shows.
+        let spoof = serde_json::json!({"from": "Mac\u{202E}inim", "name": "photo\u{202E}gpj.exe", "size": 1, "url": format!("http://192.168.1.7:47640/s/{t}/file")});
+        let o = offer_from(&spoof, peer).unwrap();
+        assert_eq!(o.name, "photogpj.exe");
+        assert_eq!(o.from, "Macinim");
+        let blank = serde_json::json!({"from": "\u{200B}\u{202E}", "name": "a", "size": 1, "url": format!("http://192.168.1.7:47640/s/{t}/file")});
+        assert_eq!(offer_from(&blank, peer).unwrap().from, "Another computer");
     }
 
     #[test]
@@ -348,7 +360,12 @@ mod tests {
         let dir = test_dir("unfinished");
         let o = Offer { id: "a".into(), from: "Mac".into(), name: "x.bin".into(), size: 5, url: "http://10.0.0.2:47640/s/0123456789abcdef0123456789abcdef/file".into() };
         save_unfinished(&dir, &[o.clone()]);
-        assert_eq!(load_unfinished(&dir), vec![o]);
+        assert_eq!(load_unfinished(&dir), vec![o.clone()]);
+        assert!(!dir.join("share_receives.json.tmp").exists(), "written beside, then swapped in");
+        // Saving again replaces the list.
+        let o2 = Offer { id: "b".into(), ..o.clone() };
+        save_unfinished(&dir, &[o.clone(), o2.clone()]);
+        assert_eq!(load_unfinished(&dir), vec![o, o2]);
         save_unfinished(&dir, &[]);
         assert!(load_unfinished(&dir).is_empty());
         std::fs::remove_dir_all(&dir).ok();

@@ -50,6 +50,8 @@ pub struct Request<'a> {
     url: String,
     headers: Vec<(String, String)>,
     remote: SocketAddr,
+    /// The address this connection came in on (the server's own).
+    local: SocketAddr,
     body_len: Option<u64>,
     /// Body bytes not read yet.
     left: u64,
@@ -69,6 +71,10 @@ impl<'a> Request<'a> {
 
     pub fn remote_addr(&self) -> SocketAddr {
         self.remote
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -183,6 +189,14 @@ pub fn serve_with(addr: SocketAddr, handler: Arc<Handler>, workers: usize, queue
         let handler = handler.clone();
         std::thread::Builder::new().name(format!("share-http-{i}")).spawn(move || worker(&rx, &*handler))?;
     }
+    // Turned-away connections are answered on their own thread (one, with a
+    // short queue) so the accept loop never waits on a slow client.
+    let (busy_tx, busy_rx) = sync_channel::<TcpStream>(BUSY_QUEUE);
+    std::thread::Builder::new().name("share-busy".into()).spawn(move || {
+        while let Ok(conn) = busy_rx.recv() {
+            busy(conn);
+        }
+    })?;
     let s = stop.clone();
     std::thread::Builder::new().name("share-server".into()).spawn(move || {
         for conn in listener.incoming() {
@@ -196,7 +210,8 @@ pub fn serve_with(addr: SocketAddr, handler: Arc<Handler>, workers: usize, queue
             };
             match tx.try_send(conn) {
                 Ok(()) => {}
-                Err(TrySendError::Full(conn)) => busy(conn),
+                // Past even that: just close.
+                Err(TrySendError::Full(conn)) => drop(busy_tx.try_send(conn)),
                 Err(TrySendError::Disconnected(_)) => break,
             }
         }
@@ -205,13 +220,29 @@ pub fn serve_with(addr: SocketAddr, handler: Arc<Handler>, workers: usize, queue
     Ok(Arc::new(Server { addr: bound, stop }))
 }
 
-/// Every worker is busy and the queue is full: say so and close.
+/// Turned-away connections waiting for their 503.
+const BUSY_QUEUE: usize = 64;
+
+/// Every worker is busy and the queue is full: say so and close. The
+/// request is read (briefly, a little) before closing: closing a socket
+/// with unread bytes sends a reset, and Windows then throws away the 503
+/// before the client reads it.
 fn busy(mut conn: TcpStream) {
     let _ = conn.set_write_timeout(Some(Duration::from_secs(1)));
     let body = br#"{"error":"busy, try again in a moment"}"#;
     let _ = write!(conn, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 2\r\nConnection: close\r\n\r\n", body.len());
     let _ = conn.write_all(body);
     let _ = conn.shutdown(Shutdown::Write);
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
+    let until = Instant::now() + Duration::from_millis(400);
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while Instant::now() < until && total < 64 * 1024 {
+        match conn.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
+    }
 }
 
 fn worker(rx: &Mutex<Receiver<TcpStream>>, handler: &Handler) {
@@ -382,6 +413,7 @@ fn drain(reader: &mut impl Read, mut left: u64, max: u64) -> bool {
 
 fn connection(conn: TcpStream, handler: &Handler) {
     let Ok(remote) = conn.peer_addr() else { return };
+    let Ok(local) = conn.local_addr() else { return };
     let _ = conn.set_nodelay(true);
     let _ = conn.set_write_timeout(Some(WRITE_TIMEOUT));
     let Ok(read_half) = conn.try_clone() else { return };
@@ -417,7 +449,7 @@ fn connection(conn: TcpStream, handler: &Handler) {
         let expects_continue = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Expect") && v.eq_ignore_ascii_case("100-continue"));
         let _ = conn.set_read_timeout(Some(BODY_TIMEOUT));
         let head_only = method == Method::Head;
-        let mut req = Request { method, url, headers, remote, body_len, left: body_len.unwrap_or(0), expects_continue, reader: &mut reader, writer: &conn };
+        let mut req = Request { method, url, headers, remote, local, body_len, left: body_len.unwrap_or(0), expects_continue, reader: &mut reader, writer: &conn };
         let resp = handler(&mut req);
         let left = req.left;
         // A body the client is still waiting to send (100-continue never

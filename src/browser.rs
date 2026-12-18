@@ -43,7 +43,7 @@ impl App {
             let (title, body) = if tab.search.is_some() {
                 {
                 let s = tab.search.as_ref().unwrap();
-                let everywhere = tab.loc == Location::Computer || (s.origin.is_some() && !s.listing && self.sui.everywhere);
+                let everywhere = tab.loc == Location::Computer || (!s.listing && s.everywhere);
                 let base = if s.listing { "Nothing here.".to_string() } else if everywhere { "Nothing on this PC matches.".to_string() } else { "Nothing below this folder matches. The folder button in the search box searches every drive.".to_string() };
                 ("No results", base)
             }

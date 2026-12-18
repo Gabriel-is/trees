@@ -268,6 +268,7 @@ mod tests {
             library: None,
             listing: false,
             origin: Some(PathBuf::from("/bench")),
+            everywhere: false,
         });
         let (mut worst, mut total) = (Duration::ZERO, Duration::ZERO);
         for chunk in all.chunks(1000) {
