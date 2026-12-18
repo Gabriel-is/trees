@@ -675,7 +675,7 @@ Shift+click reads everything again.");
                                     ui.add_space(14.0);
                                     let shown = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
                                     let r = ui.add(egui::Label::new(RichText::new(truncate(&shown, 90)).color(th.text_weak)).sense(Sense::click())).on_hover_text(p.display().to_string());
-                                    if r.double_clicked() {
+                                    if crate::clickguard::double_clicked(&r, ("copies", p)) {
                                         reveal = Some(p.clone());
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -697,7 +697,7 @@ Shift+click reads everything again.");
                                 ui.label(RichText::new(human_size(*b)).color(th.text_weak).monospace());
                                 let name = p.display().to_string();
                                 let r = ui.add(egui::Label::new(RichText::new(truncate(&name, 90)).color(th.text)).sense(Sense::click())).on_hover_text(&name);
-                                if r.double_clicked() {
+                                if crate::clickguard::double_clicked(&r, ("tip-item", p)) {
                                     reveal = Some(p.clone());
                                 }
                                 if !note.is_empty() {
@@ -762,7 +762,7 @@ Shift+click reads everything again.");
                     self.hover_wanted = Some(p.clone());
                     popup = Some((p.clone(), r.left_bottom() + vec2(60.0, 2.0)));
                 }
-                if resp.double_clicked() {
+                if crate::clickguard::double_clicked(&resp, ("largest", p)) {
                     self.actions.push(Action::Open(p.clone()));
                 }
                 if resp.secondary_clicked() && ctx.input(|i| i.modifiers.shift) {
@@ -982,7 +982,7 @@ fn sunburst(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], rect: R
         if resp.clicked() && *is_dir && !special {
             events.push(MapEvent::Drill(full.clone()));
         }
-        if resp.double_clicked() && !is_dir && !special {
+        if crate::clickguard::double_clicked(&resp, ("sunburst", &full)) && !is_dir && !special {
             events.push(MapEvent::Open(full.clone()));
         }
         if resp.secondary_clicked() && !special {
@@ -1023,7 +1023,7 @@ fn children_list(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], ev
             if resp.clicked() && ch.is_dir && !special {
                 events.push(MapEvent::Drill(full.clone()));
             }
-            if resp.double_clicked() && !ch.is_dir && !special {
+            if crate::clickguard::double_clicked(&resp, ("map-list", &full)) && !ch.is_dir && !special {
                 events.push(MapEvent::Open(full.clone()));
             }
             if ch.unseen {

@@ -11,6 +11,7 @@ mod agentcopy;
 mod app;
 mod browser;
 mod claude;
+mod clickguard;
 mod compress;
 mod crashlog;
 mod dircache;
