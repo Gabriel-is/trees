@@ -51,7 +51,47 @@ Severity: **High** = crash, data loss or a stall. **Med** = a feature is wrong o
   An empty argument (`trees.exe ""`) does the same and opens Home (seen: screenshot `12-tabs.png` run 1).
 - **Where:** `src/app.rs` `App::new` (start/tabs branch) and `on_exit`.
 
+### A17. The 50,000-result cap doesn't hold once the drives' list is cached (extra detail for BUGS-wed #8) [code]
+- **Repro:** search anything on This PC once (this warms the cached walk of every drive), then click
+  Libraries → All videos (or search `type:video` on This PC).
+- **Expected:** at most `MAX_RESULTS` (50,000) results, then "capped".
+- **Actual:** `start_with` takes **every** finished chunk in one go (`walk.chunks[seen..]`), filters them all and
+  sends one batch, and only *then* checks `found >= MAX_RESULTS`. With a finished walk the first batch is all
+  the matches, so Gabe got 113,832 results in one batch, and the UI thread had to take and sort all of them at
+  once. That fits the hang in #8.
+- **Where:** `src/search.rs` `start_with`: take chunks in slices, and truncate the batch to
+  `MAX_RESULTS - found`.
+
 ## Med
+
+### A18. Search misses files made in the last minute [code]
+- **Repro:** search `hunt` in `F:\dev\scratch` (this caches a walk). Within 60 s, make
+  `F:\dev\scratch\hunt-a-files\fresh-hunt.txt` (Ctrl+Shift+N style, or in another app), then search `fresh-hunt`.
+- **Expected:** it's found.
+- **Actual:** `folder_walk` reuses the cached walk (the PC walk, or the last folder walk) while it's under
+  `REFRESH_AFTER` (60 s), so the new file isn't in it. Deleted files keep showing too. "I just saved it and
+  search can't see it" is a bad first impression.
+- **Where:** `src/search.rs` `folder_walk` / `Walk::stale`. Invalidate (or rescan) the dirs trees itself
+  changed (fileops, rename, new folder), and the current folder when its listing reloads.
+
+### A19. Old walks can't be cancelled, so searching several big folders runs several full walks at once [code]
+- **Repro:** search in `C:\Users`, then straight away in `F:\dev`, then in `E:\`.
+- **Expected:** the walks you've moved away from stop.
+- **Actual:** `Walk::start` spawns a 16-thread rayon walk with no cancel flag; `folder_walk` just replaces
+  `c.folder`, and the old walk keeps reading the disk until it's done. The search's `cancel` only stops the
+  matcher thread. On spinning drives (the dying E:) that's a lot of seeking.
+- **Where:** `src/search.rs` `Walk` / `visit` (needs an `AtomicBool` checked in `visit`).
+
+### A20. Pinned folders and groups call `is_dir()` on the UI thread every frame [code]
+- **Repro:** pin a folder on the NAS or a USB disk, then let the NAS sleep or pull the disk (an offline SMB
+  server that still resolves takes seconds to answer).
+- **Expected:** the sidebar greys the pin out without blocking.
+- **Actual:** `sidebar` runs `p.is_dir()` for each pinned path (app.rs ~1344), for group members (~1482,
+  ~1554) and for Places (~1322) on every frame. One check on an offline share took 2.8 s here
+  (`\\hunt-a-nohost\share`). Windows caches the negative answer for an unknown host, so my test didn't stall
+  (`13-deadpin.png`), but a sleeping or half-down NAS doesn't get that cache. Probable cause for "Not
+  responding".
+- **Where:** `src/app.rs` `sidebar`: check existence in the background (with the drives poll) and cache it.
 
 ### A4. `-type:` / `-ext:` / any negated filter token is treated as a positive filter [code]
 - **Repro:** in a folder, search `-ext:ts` or `-type:video` or `-in:node_modules`.
@@ -144,3 +184,22 @@ Severity: **High** = crash, data loss or a stall. **Med** = a feature is wrong o
 ### A16. Wildcard `?` matches one byte, not one character [code]
 - `entries::wildcard`/`glob` work on bytes, so `caf?` doesn't match `café` (é is 2 bytes), but `caf??` does.
   **Where:** `src/entries.rs` `glob`; iterate over chars.
+
+### A21. Ctrl+Minus / Ctrl+Plus scale the whole UI (egui's default keyboard zoom) [code]
+- egui's `zoom_with_keyboard` is on by default and nothing turns it off. So Ctrl+- (a browser habit) shrinks
+  all text under the 14 px floor, nothing in the menus shows it, and only Ctrl+0 resets it.
+  **Where:** `App::new`: `ctx.options_mut(|o| o.zoom_with_keyboard = false)`, or make it a real, persisted
+  View → Zoom.
+
+### A22. Tree map card names are cut by character count, not width [code]
+- `chars = ((card_w - pad - 20) / 7.6)` (app/treemap.rs ~382) assumes about 7.6 px per char, so wide (CJK,
+  emoji) or all-caps names overflow the card, and narrow names get cut early. Use the galley width (egui
+  elides with `LayoutJob` wrap/`max_rows`).
+
+---
+
+## Not reached (needs input; for the next hunt with computer-use)
+Right-click menus, the decks editor, Shift+wheel on faces, hover peek, unified search and scope button,
+libraries, tree map Across/Down/Auto and line styles, "+N more" cards, zoom/pan, and the What's using space
+screen were only read in code (A17-A22), not clicked. The tree map and space screens can't be opened from
+settings alone.
