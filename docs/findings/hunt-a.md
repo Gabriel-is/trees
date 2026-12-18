@@ -203,3 +203,71 @@ Right-click menus, the decks editor, Shift+wheel on faces, hover peek, unified s
 libraries, tree map Across/Down/Auto and line styles, "+N more" cards, zoom/pan, and the What's using space
 screen were only read in code (A17-A22), not clicked. The tree map and space screens can't be opened from
 settings alone.
+
+---
+
+## Interactive pass (2026-12-18, computer-use)
+
+Same build and config. This time with real clicks and keys on the hunt window (top monitor). Screenshots
+`F:\dev\scratch\hunt-a\i*.jpg`. Tool limits, so not findings: modifier+click (Ctrl/Shift+click,
+Ctrl+wheel) from the tool didn't reach egui as modifiers (keys like Ctrl+A did), and an instant
+press+release on the tree map canvas isn't a click there (a 150 ms press is). Real mice are fine.
+
+### High
+
+#### B1. Clicking two different items within 0.3 s opens the second one [seen + code]
+- **Repro:** in `hunt-a-files`, click `Leo.txt`, then within 0.3 s click `a.txt` (or Ctrl+click several
+  files quickly to multi-select, or click a popup's close button and then a file).
+- **Expected:** `a.txt` gets selected.
+- **Actual:** `a.txt` opens in its default app (Sublime opened here; later `clip.ts` started scrub the same
+  way). egui's `double_clicked()` only checks time (`max_double_click_delay` 0.3 s), not that both clicks hit
+  the same spot (egui 0.31 `input_state` ~l.970), and `item_response` acts on `resp.double_clicked()`. On an
+  .exe or a script that **runs it**. Quick Ctrl+click multi-select is the common way to hit it.
+- **Where:** `src/browser.rs` `item_response` (and the tree map, `app/treemap.rs` ~605): keep the last clicked
+  index + time and only open when the double click lands on the same item (or check
+  `pointer.press_origin` distance).
+
+### Med
+
+#### B2. The native context menu runs mid-frame and nothing repaints afterwards [seen + code]
+- **Repro:** select `clip.ts`, right-click folder `sub1`, pick **Tree map** (or **Analyze**). Don't move the mouse.
+- **Expected:** `sub1` is highlighted while the menu is up; the tree map opens when you pick it.
+- **Actual:** the menu shows over the *old* frame (`clip.ts` still highlighted, `i05-rclick-sel-stale.jpg`).
+  After picking, the window stays as it was: `sub1` highlighted but the side panel and status bar still
+  show `clip.ts` ("1 selected · 14 bytes", `i06-sidepanel-stale.jpg`), and the tree map/space screen only
+  appear 2-4 s later or on the next mouse move. With **Analyze** the whole window went blank grey for
+  over a second first (`i02-space-blank-window.jpg`). A hover peek stayed up with the pointer elsewhere.
+  Clicks sent right after closing the menu with Esc were lost, then seemed to arrive together, which is
+  how B1 got hit the second time.
+- **Where:** `src/app.rs` `apply` → `Action::ContextMenu` / `BackgroundMenu` call `shell::context_menu`
+  (TrackPopupMenu, modal) inside `update`. Defer it to the start of the next frame (after a repaint with
+  the new selection), and `ctx.request_repaint()` after it returns.
+
+#### B3. Shell menu entries show twice for files and folders [seen]
+- **Repro:** right-click `a.txt` or `sub1`.
+- **Actual:** "Unlock with File Locksmith" and "Rename with PowerRename" are each listed twice
+  (`i04-folder-menu-dupes.jpg`). `Leo.txt` showed them once. The menu also still has **Open in sift**
+  next to **Open in trees**: the 0.3 verb is left over after the rename.
+- **Where:** `src/shell.rs` `context_menu` (looks like both the item's and a second handler's
+  `QueryContextMenu` add their verbs; dedupe by verb/command string); installer/first run should remove
+  the old `sift` verb keys.
+
+#### B4. Tree map: Curved lines in Down layout cross other cards [seen]
+- **Repro:** tree map of `hunt-a-files\sub1`, **Down**, Lines: **Curved**.
+- **Actual:** curves to the second and third rows go from the root across `253 smaller files` and
+  across neighbouring cards in the row (`i01-treemap-down-curved.jpg`). Rounded and Straight use the
+  rails and look right.
+- **Where:** `src/app/treemap.rs`, the curved edge drawing: in a wrapped (Down) grid route through the
+  column rail like Rounded does.
+
+### Low
+
+#### B5. "N smaller files" isn't smaller [seen]
+- `sub1` has 300 files of 3 bytes. Tree map and "What's using space" show `253 smaller files` next to
+  cards of the same size (`i03-space-sub1.jpg`), and which names get cards is arbitrary on ties
+  (file1, file10, file100… shown, file2…file9 hidden). Say "253 more files" when sizes tie, and
+  tie-break by natural name order. **Where:** `src/space/scan.rs` / `tmap` aggregate naming and sort.
+
+#### B6. "Size 14 bytes (14 bytes)" in the side panel [seen]
+- Under 1 KB the exact-bytes suffix repeats the same number. **Where:** side panel details in
+  `src/browser.rs` (only add the "(N bytes)" part when the human size is rounded).
