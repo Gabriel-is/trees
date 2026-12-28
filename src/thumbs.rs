@@ -208,6 +208,19 @@ mod tests {
         assert!(waits[1] < waits[2] && waits[2] < waits[3], "backing off");
         assert!(waits[4].is_none() && waits[5].is_none(), "then the drawn icon stays");
     }
+
+    #[test]
+    fn ffmpeg_only_opens_the_local_file() {
+        for (name, skip) in [("-y.mp4", true), ("http://x/a.mp4", false), ("concat:a|b.mp4", true)] {
+            let a = super::frame_args(std::path::Path::new(name), skip);
+            let at = |s: &str| a.iter().position(|x| x == s).unwrap();
+            assert_eq!(a[at("-protocol_whitelist") + 1], "file");
+            assert!(at("-protocol_whitelist") < at("-i"), "an input option");
+            assert_eq!(a[at("-i") + 1], format!("file:{name}").as_str());
+            assert!(!a.iter().any(|x| x == name));
+            assert_eq!(a.iter().any(|x| x == "-ss"), skip);
+        }
+    }
 }
 
 fn make(req: &Request, ffmpeg: Option<&Path>) -> Option<ColorImage> {
@@ -237,12 +250,29 @@ pub fn load_preview_image(path: &Path, px: u32) -> Option<ColorImage> {
     }))
 }
 
+/// ffmpeg's arguments for one small PNG frame of `path` on stdout. Input
+/// options go before `-i`: only local files may be opened (a playlist or
+/// reference movie could name an address), and `file:` in front of the path
+/// means it's never read as an option or another protocol.
+fn frame_args(path: &Path, skip_in: bool) -> Vec<std::ffi::OsString> {
+    let mut a: Vec<std::ffi::OsString> = ["-v", "error", "-protocol_whitelist", "file"].map(Into::into).into();
+    if skip_in {
+        a.extend(["-ss", "8"].map(Into::into));
+    }
+    let mut input = std::ffi::OsString::from("file:");
+    input.push(path);
+    a.push("-i".into());
+    a.push(input);
+    a.extend(["-frames:v", "1", "-vf"].map(Into::into));
+    a.push(format!("scale={THUMB_PX}:-2").into());
+    a.extend(["-f", "image2pipe", "-vcodec", "png", "-"].map(Into::into));
+    a
+}
+
 fn video_frame(ffmpeg: &Path, path: &Path) -> Option<ColorImage> {
     // A frame a little way in (the first is often black), scaled down.
     let out = std::process::Command::new(ffmpeg)
-        .args(["-v", "error", "-ss", "8", "-i"])
-        .arg(path)
-        .args(["-frames:v", "1", "-vf", &format!("scale={THUMB_PX}:-2"), "-f", "image2pipe", "-vcodec", "png", "-"])
+        .args(frame_args(path, true))
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -250,9 +280,7 @@ fn video_frame(ffmpeg: &Path, path: &Path) -> Option<ColorImage> {
     let bytes = if out.stdout.is_empty() {
         // Shorter than 8 s: take the first frame.
         std::process::Command::new(ffmpeg)
-            .args(["-v", "error", "-i"])
-            .arg(path)
-            .args(["-frames:v", "1", "-vf", &format!("scale={THUMB_PX}:-2"), "-f", "image2pipe", "-vcodec", "png", "-"])
+            .args(frame_args(path, false))
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()

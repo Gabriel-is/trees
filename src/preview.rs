@@ -332,6 +332,10 @@ mod tests {
         assert_eq!((info.width, info.height), (Some(320), Some(240)));
         assert!((info.duration.unwrap() - 3.0).abs() < 0.2);
         assert_eq!(info.audio_tracks.len(), 1);
+        // A playlist posing as a video isn't followed, not even to a local file.
+        let list = dir.join("list.mp4");
+        std::fs::write(&list, format!("#EXTM3U\n#EXTINF:3,\n{}\n", clip.display())).unwrap();
+        assert!(probe(&list).is_none_or(|i| i.width.is_none()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

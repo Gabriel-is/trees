@@ -78,6 +78,12 @@ pub struct Settings {
     pub share_key: String,
     /// This computer's name on the network; empty = the computer's name.
     pub share_name: String,
+    /// The networks sharing was turned on in (share/netid.rs); on any other
+    /// it's paused.
+    pub share_networks: Vec<String>,
+    /// `share_networks` is in use. False in settings from before it existed:
+    /// sharing that's already on then adopts the network it's on, once.
+    pub share_networks_set: bool,
     /// trees' own right-click menu: order, hidden items, pinned Windows verbs (ctxmenu.rs).
     pub menu: crate::ctxmenu::MenuPrefs,
     /// Folders of the pinned tabs (they open first, as pinned).
@@ -226,6 +232,8 @@ impl Default for Settings {
             share_on: false,
             share_key: String::new(),
             share_name: String::new(),
+            share_networks: Vec::new(),
+            share_networks_set: false,
             menu: Default::default(),
             pinned_tabs: Vec::new(),
             keep_saved_tabs: false,
@@ -533,6 +541,7 @@ mod tests {
         assert!(s.insights);
         assert_eq!(s.details_extra, vec![ExtraCol::FolderSize]);
         assert!(s.face_decks.rules.is_empty());
+        assert!(s.share_networks.is_empty() && !s.share_networks_set);
         // And the new fields round-trip.
         let mut s = Settings::default();
         s.details_extra = vec![ExtraCol::Items, ExtraCol::TypeMix];

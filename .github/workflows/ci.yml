@@ -6,24 +6,34 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only by default; only the release job (version tags) may write.
+# Actions are pinned by commit: a tag can be moved to other code.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
           components: clippy
       - run: cargo test
       - run: cargo clippy -- -D clippy::correctness
 
   windows:
     runs-on: windows-latest
-    permissions:
-      contents: write   # attach the zip to the release on version tags
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
       - run: cargo test
       # Folder-open benchmarks (docs/perf-design.md): reported in the job
       # summary, never failing the build (hosted runners are noisy).
@@ -59,11 +69,11 @@ jobs:
           # The updater checks this before installing (src/update.rs).
           $exe = "dist/trees-$v-windows-x64-setup.exe"
           "$((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower())  trees-$v-windows-x64-setup.exe" | Out-File -Encoding ascii -NoNewline "$exe.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: trees-windows-x64
           path: dist/trees
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: trees-windows-x64-setup
           path: dist/*-setup.exe*
@@ -73,14 +83,38 @@ jobs:
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
           Rename-Item dist/trees "trees-$v-windows-x64"
           Compress-Archive "dist/trees-$v-windows-x64" "dist/trees-$v-windows-x64.zip"
-      # A release made on GitHub with a v* tag gets the zip, the installer and
-      # its checksum attached here (the updater looks for the last two).
-      - name: Attach to release
+      # Handed to the release job below, which builds nothing itself.
+      - name: Keep the release files
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+            dist/*-setup.exe.sha256
+
+  # A release made on GitHub with a v* tag gets the zip, the installer and
+  # its checksum attached here (the updater needs the last two). The only job
+  # that can write to the repo, and it runs no code from it.
+  release:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: dist
+      - name: Attach to release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
             dist/*.zip
             dist/*-setup.exe
             dist/*-setup.exe.sha256
+          fail_on_unmatched_files: true
           prerelease: true

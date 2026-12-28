@@ -66,10 +66,9 @@ pub fn download_page(name: &str, size: u64, href: &str, from: &str, expires: u64
 }
 
 /// The phone page: upload into trees' Downloads, and download what's shared.
-/// `key` goes in the page (it was opened with it) so uploads can send it in
-/// a header rather than relying on the cookie.
-pub fn phone_page(name: &str, key: &str) -> String {
-    let key_js = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
+/// The phone is signed in by its cookie; uploads also send a header that
+/// another site's page can't.
+pub fn phone_page(name: &str) -> String {
     let body = format!(
         r#"<div class="card"><h2>Send to {name}</h2>
 <div class="weak">Files go into the Downloads folder on {name}.</div>
@@ -77,9 +76,11 @@ pub fn phone_page(name: &str, key: &str) -> String {
 <div id="ups"></div></div>
 <div class="card"><h2>Shared from {name}</h2><div id="links" class="weak">Loading…</div></div>
 <script>
-const KEY = {key_js};
+// The sign-in code has been used: keep it out of the history.
+history.replaceState(null, '', '/phone');
 function size(n) {{ const u=['bytes','KB','MB','GB','TB']; let i=0; while(n>=1024&&i<u.length-1){{n/=1024;i++;}} return (i?n.toFixed(1):n)+' '+u[i]; }}
-function esc(s) {{ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }}
+// For text and for quoted attributes alike.
+function esc(s) {{ return String(s).replace(/[&<>"'`]/g, c=>'&#'+c.charCodeAt(0)+';'); }}
 document.getElementById('pick').addEventListener('change', e => {{ for (const f of e.target.files) upload(f); e.target.value=''; }});
 function upload(f) {{
   const row=document.createElement('div'); row.className='row';
@@ -88,7 +89,7 @@ function upload(f) {{
   const bar=row.querySelector('.bar > div'), note=row.querySelector('.weak');
   const x=new XMLHttpRequest();
   x.open('PUT','/api/upload?name='+encodeURIComponent(f.name));
-  x.setRequestHeader('X-Trees-Key', KEY);
+  x.setRequestHeader('{header}', '1');
   x.upload.onprogress=ev=>{{ if(ev.lengthComputable) bar.style.width=(100*ev.loaded/ev.total)+'%'; }};
   x.onload=()=>{{ if(x.status==200){{ bar.style.width='100%'; note.textContent='Sent'; }} else {{ let m='Failed'; try{{m=JSON.parse(x.responseText).error;}}catch(_){{}} note.textContent=m; }} }};
   x.onerror=()=>{{ note.textContent='Failed: connection lost'; }};
@@ -101,12 +102,13 @@ fetch('/api/links').then(r=>r.json()).then(j=>{{
 }}).catch(()=>{{ document.getElementById('links').textContent='Couldn\'t load the list.'; }});
 </script>"#,
         name = escape(name),
+        header = super::server::PHONE_HEADER,
     );
     page(&format!("trees on {name}"), &body)
 }
 
 pub fn pair_page() -> String {
-    page("trees", "<div class=\"card\"><h1>Scan the code again</h1><div class=\"weak\">Open trees on the computer, then Tools → Phone, and scan the QR code with this phone's camera.</div></div>")
+    page("trees", "<div class=\"card\"><h1>Scan the code again</h1><div class=\"weak\">This phone isn't signed in, or its code was already used or ran out. Open trees on the computer, then Tools → Phone, and scan the QR code with this phone's camera.</div></div>")
 }
 
 pub fn gone_page() -> String {
@@ -124,6 +126,11 @@ mod tests {
         assert!(p.contains("&lt;script&gt;"));
         assert!(p.contains(&human_size(2048)));
         assert!(p.contains("Desk &quot;PC&quot;"));
-        assert!(phone_page("<b>", "KEY").contains("&lt;b&gt;"));
+        let p = phone_page("<b>");
+        assert!(p.contains("&lt;b&gt;") && !p.contains("<b>"));
+        // Values that land inside attributes, built here or in the page's script.
+        let p = download_page("a", 1, "/s/x\" onclick=\"y", "'", 0);
+        assert!(p.contains("href=\"/s/x&quot; onclick=&quot;y\"") && p.contains("&#39;"));
+        assert!(phone_page("PC").contains(r#"replace(/[&<>"'`]/g"#));
     }
 }

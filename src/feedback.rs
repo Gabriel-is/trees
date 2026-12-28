@@ -153,9 +153,10 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("sendrecv", "Accept: progress shows in the status bar, the file lands in Downloads (a new name if one exists), and Show in folder selects it"),
         ("sendresume", "Stop a big receive halfway (or turn Wi-Fi off), then Resume: it carries on from where it stopped instead of starting over; closing trees mid-way leaves it paused in Shared links"),
         ("passon", "A received file's Pass it on (status bar or Shared links) sends it to another trees"),
-        ("sendkey", "Different home keys: sending says the other computer uses a different key; Tools → Shared links → Use a key fixes it"),
+        ("sendkey", "Tools → Shared links → Use a key refuses keys that are easy to guess (1234567890, PASSWORD123) and says why"),
+        ("sharenet", "With sharing on, join another network (a phone hotspot): trees says sharing is paused there and nothing answers; Share on this network too turns it on; back home it carries on by itself"),
         ("phone", "Tools → Phone shows a QR code; the phone's camera opens a page that uploads files into Downloads (with progress) and lists what's shared"),
-        ("phonekey", "Open the phone page without the key (or with New key made): it asks to scan the code again; many wrong tries lock that device out for a while"),
+        ("phonekey", "A scanned code works once and for a few minutes: opening the same link on a second phone asks to scan again. Tools → Shared links lists signed-in phones; Forget (or Phone → New code, for all) signs them out at once"),
     ]),
     ("Install and updates", &[
         ("installer", "trees-…-setup.exe installs without asking for admin; trees is in the Start menu, and right-click a folder → Open in trees works"),

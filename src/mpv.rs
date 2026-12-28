@@ -112,6 +112,24 @@ struct Api {
     _lib: Library,
 }
 
+/// Set on every player before it starts. trees plays files just because the
+/// mouse is over them, so a file must not be able to run a script, start a
+/// downloader, or make mpv open anything else (other files, the network).
+const LOCKDOWN: &[(&str, &str)] = &[
+    ("config", "no"),
+    ("load-scripts", "no"),
+    ("ytdl", "no"),
+    // Playlists, reference movies, linked chapters: don't follow them.
+    ("access-references", "no"),
+    ("load-unsafe-playlists", "no"),
+    // And if a demuxer opens something by itself, only local files.
+    ("demuxer-lavf-o", "protocol_whitelist=file"),
+];
+/// Options of features a libmpv can be built without (scripting): when it
+/// doesn't know them there is nothing to turn off.
+const LOCKDOWN_OPTIONAL: &[&str] = &["load-scripts", "ytdl"];
+const ERROR_OPTION_NOT_FOUND: c_int = -5;
+
 static API: OnceLock<Api> = OnceLock::new();
 
 fn candidates() -> Vec<PathBuf> {
@@ -120,12 +138,14 @@ fn candidates() -> Vec<PathBuf> {
         v.push(PathBuf::from(p));
     }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    let vendor = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/mpv");
     if cfg!(windows) {
         if let Some(dir) = exe_dir {
             v.push(dir.join("libmpv-2.dll"));
         }
-        v.push(vendor.join("libmpv-2.dll"));
+        // The checkout's copy, for development only: a released trees must
+        // not load a DLL from the path it happened to be built in.
+        #[cfg(any(debug_assertions, test))]
+        v.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/mpv/libmpv-2.dll"));
         // scrub's installer puts libmpv next to scrub.exe (per-user or per-machine).
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             v.push(PathBuf::from(local).join("Programs").join("scrub").join("libmpv-2.dll"));
@@ -269,6 +289,7 @@ impl Mpv {
             bail!("mpv_create failed (out of memory?)");
         }
         let m = Self { api, handle };
+        m.lock_down()?;
         // Diagnostics only: TREES_MUTE=1, test runs make no sound.
         if std::env::var_os("TREES_MUTE").is_some() {
             let _ = m.set_option("ao", "null");
@@ -288,6 +309,18 @@ impl Mpv {
         }
         let msg = unsafe { CStr::from_ptr((self.api.error_string)(rc)) };
         Err(anyhow!("{what}: {}", msg.to_string_lossy()))
+    }
+
+    fn lock_down(&self) -> Result<()> {
+        for (name, value) in LOCKDOWN {
+            let (n, v) = (cstr(name)?, cstr(value)?);
+            let rc = unsafe { (self.api.set_option_string)(self.handle, n.as_ptr(), v.as_ptr()) };
+            if rc == ERROR_OPTION_NOT_FOUND && LOCKDOWN_OPTIONAL.contains(name) {
+                continue;
+            }
+            self.check(rc, &format!("option {name}={value}"))?;
+        }
+        Ok(())
     }
 
     pub fn set_option(&self, name: &str, value: &str) -> Result<()> {
@@ -484,5 +517,34 @@ impl Drop for RenderContext {
             (self.api.render_set_update_callback)(self.ctx, None, ptr::null_mut());
             (self.api.render_free)(self.ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_player_is_locked_down() {
+        let has = |k: &str, v: &str| LOCKDOWN.contains(&(k, v));
+        assert!(has("config", "no") && has("load-scripts", "no") && has("ytdl", "no") && has("access-references", "no"));
+        assert!(LOCKDOWN.iter().any(|(k, v)| *k == "demuxer-lavf-o" && *v == "protocol_whitelist=file"));
+        // Only scripting may be missing from a build; the rest must take.
+        assert_eq!(LOCKDOWN_OPTIONAL, ["load-scripts", "ytdl"]);
+    }
+
+    /// Needs libmpv: the options really are accepted and in effect.
+    #[test]
+    #[ignore]
+    fn libmpv_takes_the_lockdown() {
+        let m = Mpv::new().unwrap();
+        m.set_option("vo", "null").unwrap();
+        m.set_option("ao", "null").unwrap();
+        m.initialize().unwrap();
+        assert_eq!(m.get_property("access-references").as_deref(), Some("no"));
+        assert_eq!(m.get_property("config").as_deref(), Some("no"));
+        assert_eq!(m.get_property("demuxer-lavf-o").as_deref(), Some("protocol_whitelist=file"));
+        assert_ne!(m.get_property("ytdl").as_deref(), Some("yes"));
+        assert_ne!(m.get_property("load-scripts").as_deref(), Some("yes"));
     }
 }
