@@ -29,6 +29,7 @@ jobs:
       # summary, never failing the build (hosted runners are noisy).
       - name: Benchmarks
         continue-on-error: true
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $out = cargo test --release perfbench -- --ignored --nocapture --test-threads=1 2>&1 | Out-String

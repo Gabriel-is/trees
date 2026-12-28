@@ -157,8 +157,13 @@ pub struct Fingerprint {
     items: Vec<(u64, Option<std::time::SystemTime>)>,
 }
 
+/// Hashed the way paths compare (`C:/x/a` and `C:\x\a` are the same file), so
+/// a path typed with forward slashes still finds its entry.
 pub fn path_hash(p: &Path) -> u64 {
-    xxhash_rust::xxh3::xxh3_64(p.as_os_str().as_encoded_bytes())
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    p.hash(&mut h);
+    h.finish()
 }
 
 impl Fingerprint {
@@ -836,6 +841,15 @@ mod tests {
         assert_eq!(t.focus, Some(2));
         t.type_ahead("c", 5.0);
         assert_eq!(t.focus, Some(3));
+    }
+
+    #[test]
+    fn path_hash_agrees_with_path_equality() {
+        assert_eq!(path_hash(Path::new("x/a.txt")), path_hash(Path::new("x//a.txt")));
+        assert_ne!(path_hash(Path::new("x/a.txt")), path_hash(Path::new("x/b.txt")));
+        if cfg!(windows) {
+            assert_eq!(path_hash(Path::new("C:/x/a.txt")), path_hash(Path::new(r"C:\x\a.txt")));
+        }
     }
 
     #[test]

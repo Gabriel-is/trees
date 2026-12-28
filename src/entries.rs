@@ -207,17 +207,20 @@ mod win_list {
     const ATTR_SYSTEM: u32 = 0x4;
     const ATTR_DIRECTORY: u32 = 0x10;
     const ATTR_REPARSE: u32 = 0x400;
-    const TAG_SYMLINK: u32 = 0xA000000C;
-    const TAG_MOUNT_POINT: u32 = 0xA0000003;
+    /// Set on every reparse tag that stands for another path (symlinks,
+    /// junctions, WSL links); clear on cloud files. The test `std` uses.
+    const TAG_NAME_SURROGATE: u32 = 0x2000_0000;
     /// 100 ns intervals between 1601-01-01 (FILETIME) and 1970-01-01.
     const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
 
     pub fn filetime(lo: u32, hi: u32) -> SystemTime {
         let t = ((hi as u64) << 32) | lo as u64;
+        // Seconds and the rest apart: 100 ns ticks times 100 overflow a u64 past 2554.
+        let span = |ticks: u64| std::time::Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
         if t >= EPOCH_DIFF {
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos((t - EPOCH_DIFF) * 100)
+            SystemTime::UNIX_EPOCH.checked_add(span(t - EPOCH_DIFF)).unwrap_or(SystemTime::UNIX_EPOCH)
         } else {
-            SystemTime::UNIX_EPOCH - std::time::Duration::from_nanos((EPOCH_DIFF - t) * 100)
+            SystemTime::UNIX_EPOCH.checked_sub(span(EPOCH_DIFF - t)).unwrap_or(SystemTime::UNIX_EPOCH)
         }
     }
 
@@ -242,13 +245,13 @@ mod win_list {
             }
         };
         let mut out = Vec::new();
-        loop {
+        let done = loop {
             let n = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
             let wname = &fd.cFileName[..n];
             if wname != [b'.' as u16] && wname != [b'.' as u16, b'.' as u16] {
                 let name = String::from_utf16_lossy(wname);
                 let a = fd.dwFileAttributes;
-                let is_link = a & ATTR_REPARSE != 0 && matches!(fd.dwReserved0, TAG_SYMLINK | TAG_MOUNT_POINT);
+                let is_link = a & ATTR_REPARSE != 0 && fd.dwReserved0 & TAG_NAME_SURROGATE != 0;
                 let path = if name.contains('\u{FFFD}') {
                     // Not valid UTF-16: keep the real name in the path.
                     let os: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(wname);
@@ -280,13 +283,17 @@ mod win_list {
                 }
             }
             // SAFETY: `h` is a live find handle and `fd` is valid to write.
-            if unsafe { FindNextFileW(h, &mut fd) }.is_err() {
-                break;
+            if let Err(e) = unsafe { FindNextFileW(h, &mut fd) } {
+                // Anything but "no more files" (a share that went away) means
+                // the list is cut short: say so instead of showing part of it.
+                const ERROR_NO_MORE_FILES: u32 = 18;
+                let code = e.code().0 as u32 & 0xFFFF;
+                break if code == ERROR_NO_MORE_FILES { Ok(out) } else { Err(std::io::Error::from_raw_os_error(code as i32)) };
             }
-        }
+        };
         // SAFETY: closes the handle opened above, once.
         let _ = unsafe { FindClose(h) };
-        Some(Ok(out))
+        Some(done)
     }
 }
 
@@ -703,6 +710,30 @@ mod tests {
         p.set_readonly(false);
         std::fs::set_permissions(dir.join("ro.md"), p).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A junction (no admin rights needed) is a link in both listings, and
+    /// dates past 2554 don't overflow.
+    #[cfg(windows)]
+    #[test]
+    fn fast_listing_links_and_far_dates() {
+        let dir = std::env::temp_dir().join(format!("trees-fastlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir(dir.join("junction"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(dir.join("junction")).arg(dir.join("target")).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let links = |v: Vec<Entry>| {
+            let mut l: Vec<_> = v.into_iter().map(|e| (e.name, e.is_link, e.is_dir)).collect();
+            l.sort();
+            l
+        };
+        let fast = links(list_dir(&dir).unwrap());
+        assert_eq!(fast, links(list_dir_std(&dir).unwrap()));
+        assert_eq!(fast[0], ("junction".to_string(), true, true));
+        std::fs::remove_dir(dir.join("junction")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(win_list::filetime(u32::MAX, 0x7FFF_FFFF) > std::time::SystemTime::now());
     }
 
     /// The comparator `natural_cmp` replaced, kept to pin the order.
