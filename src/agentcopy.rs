@@ -89,7 +89,7 @@ fn make(kind: &str, path: Option<&Path>, text: String, data: Value) -> AgentCopy
 
 fn heading(title: &str, path: Option<&Path>) -> String {
     match path {
-        Some(p) => format!("## {title}: {}\n", p.display()),
+        Some(p) => format!("## {title}: {}\n", tp(p)),
         None => format!("## {title}\n"),
     }
 }
@@ -104,7 +104,38 @@ fn pct(part: u64, whole: u64) -> f64 {
 }
 
 fn name_of(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+    tx(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()))
+}
+
+/// A name for the text form: one line, drawn as it is. Line breaks, tabs
+/// and other control characters are written as escapes (`\n`, `\t`,
+/// `\u{1b}`), and so are text-direction overrides (they'd reorder the line).
+/// Names that can't hold these (most on Windows) come out unchanged; the
+/// JSON form always has the exact name (hunt B B13).
+pub fn tx(s: &str) -> String {
+    if !s.chars().any(odd_char) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if odd_char(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn odd_char(c: char) -> bool {
+    c.is_control() || crate::share::is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}')
+}
+
+/// A path for the text form (see `tx`).
+fn tp(p: &Path) -> String {
+    tx(&p.display().to_string())
 }
 
 // ------------------------------------------------------------ folder insights
@@ -186,13 +217,13 @@ pub fn reclaim(path: &Path, junk: &[&Junk], dupes: &[&Dupe], junk_bytes: u64, du
     if junk_bytes > 0 {
         t.push_str(&format!("- {} of build junk and caches ({} folders)\n", human_size(junk_bytes), junk.len()));
         for j in junk.iter().take(8) {
-            t.push_str(&format!("  - {}  {} ({})\n", human_size(j.bytes), j.path.display(), j.reason));
+            t.push_str(&format!("  - {}  {} ({})\n", human_size(j.bytes), tp(&j.path), j.reason));
         }
     }
     if dupe_bytes > 0 {
         t.push_str(&format!("- {} in likely duplicates ({} files)\n", human_size(dupe_bytes), dupes.len()));
         for d in dupes.iter().take(8) {
-            t.push_str(&format!("  - {} × {} copies  {}\n", human_size(d.size), d.paths.len(), d.name));
+            t.push_str(&format!("  - {} × {} copies  {}\n", human_size(d.size), d.paths.len(), tx(&d.name)));
         }
     }
     let data = json!({
@@ -233,17 +264,31 @@ pub fn tree_map(path: &Path, node: &Node, depth: usize, top: usize, by_count: bo
     t.push_str(&format!("{} in {} files\n", human_size(node.size), group(node.files)));
     let mut lines = 0usize;
     tree_text(&mut t, node, 0, depth, top, by_count, &mut lines);
-    let data = json!({
+    if lines >= TREE_TEXT_LINES {
+        // Say so: a reader (or an agent) mustn't think that was all of it.
+        t.push_str(&format!("- … cut short at {TREE_TEXT_LINES} lines: ask for fewer levels or fewer items per folder, or open a subfolder\n"));
+    }
+    let mut budget = TREE_JSON_NODES;
+    let tree = tree_json(node, node, depth, top, by_count, &mut budget);
+    let mut data = json!({
         "measure": if by_count { "files" } else { "bytes" },
         "depth": depth,
         "top": top,
-        "tree": tree_json(node, node, depth, top, by_count),
+        "tree": tree,
     });
+    if budget == 0 {
+        data["truncated"] = json!(true);
+        data["node_budget"] = json!(TREE_JSON_NODES);
+    }
     make(kind::TREE_MAP, Some(path), t, data)
 }
 
 /// Text lines stop at this many, however deep the tree.
 const TREE_TEXT_LINES: usize = 120;
+
+/// Most nodes in the JSON tree (hunt B B3: depth 6 x top 50 made 47.8 MB).
+/// Folders cut short carry `"truncated": true`, their rest in `more`.
+pub const TREE_JSON_NODES: usize = 2000;
 
 fn sorted_kids(n: &Node, by_count: bool) -> Vec<&Node> {
     let mut v: Vec<&Node> = n.children.iter().filter(|c| !c.unseen).collect();
@@ -261,12 +306,13 @@ fn tree_text(out: &mut String, n: &Node, level: usize, depth: usize, top: usize,
     let whole = if by_count { n.files } else { n.size };
     for c in kids.iter().take(top) {
         if *lines >= TREE_TEXT_LINES {
+            *lines = TREE_TEXT_LINES; // marks "cut short" for the caller
             return;
         }
         *lines += 1;
         let v = if by_count { c.files } else { c.size };
         let slash = if c.is_dir && !c.aggregate { "/" } else { "" };
-        out.push_str(&format!("{}- {}{slash}  {} ({}%{})\n", "  ".repeat(level), c.name, human_size(c.size), pct(v, whole), if c.is_dir { format!(", {} files", group(c.files)) } else { String::new() }));
+        out.push_str(&format!("{}- {}{slash}  {} ({}%{})\n", "  ".repeat(level), tx(&c.name), human_size(c.size), pct(v, whole), if c.is_dir { format!(", {} files", group(c.files)) } else { String::new() }));
         if c.is_dir && !c.aggregate {
             tree_text(out, c, level + 1, depth, top, by_count, lines);
         }
@@ -278,7 +324,7 @@ fn tree_text(out: &mut String, n: &Node, level: usize, depth: usize, top: usize,
     }
 }
 
-fn tree_json(n: &Node, parent: &Node, depth: usize, top: usize, by_count: bool) -> Value {
+fn tree_json(n: &Node, parent: &Node, depth: usize, top: usize, by_count: bool, budget: &mut usize) -> Value {
     let whole = if by_count { parent.files } else { parent.size };
     let v = if by_count { n.files } else { n.size };
     let mut o = json!({
@@ -297,9 +343,19 @@ fn tree_json(n: &Node, parent: &Node, depth: usize, top: usize, by_count: bool) 
     }
     if depth > 0 && n.is_dir && !n.children.is_empty() {
         let kids = sorted_kids(n, by_count);
-        o["children"] = Value::Array(kids.iter().take(top).map(|c| tree_json(c, n, depth - 1, top, by_count)).collect());
-        if kids.len() > top {
-            let rest = &kids[top..];
+        let mut out = Vec::new();
+        for c in kids.iter().take(top) {
+            if *budget == 0 {
+                o["truncated"] = json!(true);
+                break;
+            }
+            *budget -= 1;
+            out.push(tree_json(c, n, depth - 1, top, by_count, budget));
+        }
+        let shown = out.len();
+        o["children"] = Value::Array(out);
+        if kids.len() > shown {
+            let rest = &kids[shown..];
             o["more"] = json!({"count": rest.len(), "bytes": rest.iter().map(|c| c.size).sum::<u64>(), "files": rest.iter().map(|c| c.files).sum::<u64>()});
         }
     }
@@ -339,7 +395,7 @@ pub fn tree_block(b: &Block) -> AgentCopy {
         t.push_str("- Likely a duplicate (same name and size elsewhere)\n");
     }
     for k in b.kids.iter().take(TEXT_ITEMS) {
-        t.push_str(&format!("  - {}  {}{}\n", human_size(k.1), k.0, if k.3 && !k.4 { "/" } else { "" }));
+        t.push_str(&format!("  - {}  {}{}\n", human_size(k.1), tx(&k.0), if k.3 && !k.4 { "/" } else { "" }));
     }
     t.push_str(&more_line(b.kids.len(), TEXT_ITEMS));
     let data = json!({
@@ -368,7 +424,7 @@ fn space_data(r: &ScanResult) -> (String, Value) {
     if !kids.is_empty() {
         t.push_str("\nBiggest inside:\n");
         for c in kids.iter().take(10) {
-            t.push_str(&format!("- {}  {}% {}{}\n", human_size(c.size), pct(c.size, tr.size), c.name, if c.is_dir && !c.aggregate { "/" } else { "" }));
+            t.push_str(&format!("- {}  {}% {}{}\n", human_size(c.size), pct(c.size, tr.size), tx(&c.name), if c.is_dir && !c.aggregate { "/" } else { "" }));
         }
     }
     let mut cats: Vec<(&String, &(u64, u64))> = r.analysis.cats.iter().filter(|c| c.1 .0 > 0).collect();
@@ -382,7 +438,7 @@ fn space_data(r: &ScanResult) -> (String, Value) {
     if !r.analysis.largest.is_empty() {
         t.push_str("\nLargest files:\n");
         for (b, p, _) in r.analysis.largest.iter().take(10) {
-            t.push_str(&format!("- {}  {}\n", human_size(*b), p.display()));
+            t.push_str(&format!("- {}  {}\n", human_size(*b), tp(p)));
         }
     }
     let data = json!({
@@ -412,7 +468,7 @@ fn tips_data(tips: &[Tip]) -> (String, Value) {
     for tip in tips {
         t.push_str(&format!("- {}{}: {}. {}\n", if tip.estimate { "≈ " } else { "" }, human_size(tip.bytes), tip.title, tip.detail));
         for (p, b, note) in tip.items.iter().take(5) {
-            t.push_str(&format!("  - {}  {}{}\n", human_size(*b), p.display(), if note.is_empty() { String::new() } else { format!(" ({note})") }));
+            t.push_str(&format!("  - {}  {}{}\n", human_size(*b), tp(p), if note.is_empty() { String::new() } else { format!(" ({note})") }));
         }
         if tip.items.len() > 5 {
             t.push_str(&format!("  - … {} more\n", tip.items.len() - 5));
@@ -456,13 +512,13 @@ pub fn disk_usage(r: &ScanResult, tips: &[Tip]) -> AgentCopy {
 /// `total` found; `done` false while it's still running.
 pub fn search_results(query: &str, scope: Option<&Path>, shown: &[&Entry], total: usize, done: bool) -> AgentCopy {
     let bytes: u64 = shown.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-    let mut t = format!("## Search: {query}\n");
-    t.push_str(&format!("- {} result{} {}{}\n", group(total as u64), if total == 1 { "" } else { "s" }, match scope { Some(p) => format!("below {}", p.display()), None => "on every drive".into() }, if done { "" } else { " (still searching)" }));
+    let mut t = format!("## Search: {}\n", tx(query));
+    t.push_str(&format!("- {} result{} {}{}\n", group(total as u64), if total == 1 { "" } else { "s" }, match scope { Some(p) => format!("below {}", tp(p)), None => "on every drive".into() }, if done { "" } else { " (still searching)" }));
     for e in shown.iter().take(TEXT_ITEMS * 2) {
         if e.is_dir {
-            t.push_str(&format!("- {}/\n", e.path.display()));
+            t.push_str(&format!("- {}/\n", tp(&e.path)));
         } else {
-            t.push_str(&format!("- {}  {}\n", human_size(e.size), e.path.display()));
+            t.push_str(&format!("- {}  {}\n", human_size(e.size), tp(&e.path)));
         }
     }
     t.push_str(&more_line(total, shown.len().min(TEXT_ITEMS * 2)));
@@ -628,7 +684,69 @@ mod tests {
 
     fn node(name: &str, size: u64, kids: Vec<Node>) -> Node {
         let dir = !kids.is_empty();
-        Node { name: name.into(), size, files: if dir { kids.iter().map(|k| k.files).sum() } else { 1 }, is_dir: dir, aggregate: false, unseen: false, denied: false, newest: 0, children: kids }
+        Node { name: name.into(), size, files: if dir { kids.iter().map(|k| k.files).sum() } else { 1 }, is_dir: dir, aggregate: false, unseen: false, denied: false, ts_code: false, newest: 0, children: kids }
+    }
+
+    #[test]
+    fn odd_names_stay_on_one_line_in_text_copies() {
+        // Hunt B B13: a newline in a name (possible on Linux/macOS) split an
+        // item over lines and could fake a bullet or a heading.
+        let names = ["quote\"s.txt", "new\nline.txt", "tab\there.txt", "emoji \u{1F600}.txt", "back\\slash", "", "- not a bullet\n## heading", "cr\r.txt", "esc\u{1b}[31m.txt", "rlo\u{202E}gpj.exe", "ls\u{2028}x"];
+        let kids: Vec<Node> = names.iter().enumerate().map(|(i, n)| node(n, 100 + i as u64, Vec::new())).collect();
+        let size = kids.iter().map(|k| k.size).sum();
+        let t = node("root", size, kids);
+        let c = tree_map(Path::new("F:\\odd \"dir\""), &t, 2, 50, false);
+        assert_eq!(c.text.lines().count(), 2 + names.len(), "{}", c.text);
+        assert!(c.text.contains("new\\nline.txt") && c.text.contains("tab\\there.txt") && c.text.contains("esc\\u{1b}[31m.txt"));
+        assert!(c.text.contains("rlo\\u{202e}gpj.exe"), "{}", c.text);
+        assert!(!c.text.contains('\u{202E}') && !c.text.contains('\u{1b}') && !c.text.contains('\r'));
+        assert!(!c.text.lines().any(|l| l.starts_with("##") && l.contains("heading")), "no fake heading");
+        assert!(c.text.contains("emoji \u{1F600}.txt") && c.text.contains("quote\"s.txt"), "ordinary names are untouched");
+        // The JSON keeps the exact names.
+        let back: Value = serde_json::from_str(&c.json_string()).unwrap();
+        let got: Vec<String> = back["data"]["tree"]["children"].as_array().unwrap().iter().map(|k| k["name"].as_str().unwrap().to_string()).collect();
+        for n in names {
+            assert!(got.iter().any(|g| g == n), "{n:?}");
+        }
+        assert_eq!(tx("plain name.txt"), "plain name.txt");
+        let e = Entry { path: std::path::PathBuf::from("/x/a\nb"), name: "a\nb".into(), is_dir: false, size: 10, modified: None, created: None, hidden: false, readonly: false, is_link: false, cloud: false, ext: String::new(), kind: entries::Kind::Other };
+        let s = search_results("q\nr", Some(Path::new("/x")), &[&e], 1, true);
+        assert_eq!(s.text.lines().count(), 3, "{}", s.text);
+    }
+
+    /// `width` children per folder, `levels` deep (hunt B's repro shape).
+    fn bushy(name: &str, width: usize, levels: usize) -> Node {
+        if levels == 0 {
+            return node(name, 1000, Vec::new());
+        }
+        let kids: Vec<Node> = (0..width).map(|i| bushy(&format!("{name}-{i}"), width, levels - 1)).collect();
+        node(name, kids.iter().map(|k| k.size).sum(), kids)
+    }
+
+    #[test]
+    fn tree_map_json_has_a_node_budget() {
+        // Hunt B B3: depth 6 x top 50 over 160k files was 47.8 MB of JSON.
+        let t = bushy("r", 20, 4);
+        let c = tree_map(Path::new("/x"), &t, 6, 50, false);
+        let s = c.json_string();
+        assert!(s.len() < 1_000_000, "{} bytes", s.len());
+        assert_eq!(c.json["data"]["truncated"], true);
+        assert!(c.text.lines().count() <= 125);
+        fn count(v: &Value) -> usize {
+            v["children"].as_array().map(|a| a.len() + a.iter().map(count).sum::<usize>()).unwrap_or(0)
+        }
+        assert!(count(&c.json["data"]["tree"]) <= TREE_JSON_NODES);
+        // A small tree isn't marked.
+        let small = tree_map(Path::new("/x"), &bushy("r", 3, 2), 6, 50, false);
+        assert!(small.json["data"].get("truncated").is_none());
+    }
+
+    #[test]
+    fn tree_map_text_says_when_it_was_cut() {
+        let c = tree_map(Path::new("/x"), &bushy("r", 12, 3), 3, 12, false);
+        assert!(c.text.lines().last().unwrap().contains("cut short"), "{}", c.text);
+        let small = tree_map(Path::new("/x"), &bushy("r", 3, 2), 3, 12, false);
+        assert!(!small.text.contains("cut short"));
     }
 
     #[test]
@@ -696,7 +814,7 @@ mod tests {
     #[test]
     fn search_copy_caps_the_list() {
         let es: Vec<Entry> = (0..400)
-            .map(|i| Entry { path: PathBuf::from(format!("/s/f{i}.txt")), name: format!("f{i}.txt"), is_dir: false, size: 10, modified: None, created: None, hidden: false, readonly: false, is_link: false, ext: "txt".into(), kind: Kind::Document })
+            .map(|i| Entry { path: PathBuf::from(format!("/s/f{i}.txt")), name: format!("f{i}.txt"), is_dir: false, size: 10, modified: None, created: None, hidden: false, readonly: false, is_link: false, cloud: false, ext: "txt".into(), kind: Kind::Document })
             .collect();
         let refs: Vec<&Entry> = es.iter().collect();
         let c = search_results("f type:doc", Some(Path::new("/s")), &refs, 400, true);

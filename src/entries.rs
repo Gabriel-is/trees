@@ -18,6 +18,9 @@ pub struct Entry {
     pub hidden: bool,
     pub readonly: bool,
     pub is_link: bool,
+    /// A file that's only in the cloud (OneDrive and the like): reading it
+    /// would download it, so previews and thumbnails leave it alone.
+    pub cloud: bool,
     /// Lower-cased extension without the dot ("" for folders and dotfiles).
     pub ext: String,
     pub kind: Kind,
@@ -45,7 +48,7 @@ pub const DECODABLE_IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", 
 const AUDIO_EXT: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "aiff", "aif", "wma", "alac", "mid", "midi"];
 const DOC_EXT: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt", "ods", "odp", "epub", "csv", "log"];
 const CODE_EXT: &[&str] = &[
-    "rs", "py", "js", "ts", "tsx", "jsx", "json", "toml", "yaml", "yml", "html", "css", "c", "h", "cpp", "hpp", "cs", "go", "java", "kt",
+    "rs", "py", "js", "ts", "mts", "cts", "tsx", "jsx", "json", "toml", "yaml", "yml", "html", "css", "c", "h", "cpp", "hpp", "cs", "go", "java", "kt",
     "swift", "rb", "php", "sh", "ps1", "bat", "cmd", "sql", "xml", "ini", "cfg", "lua",
 ];
 const ARCHIVE_EXT: &[&str] = &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "cab"];
@@ -79,6 +82,16 @@ pub fn kind_of(ext: &str, is_dir: bool) -> Kind {
     } else {
         Kind::Other
     }
+}
+
+/// `kind_of` for a file whose path is known: a `.ts` / `.mts` is a video only
+/// if it is a transport stream, else TypeScript (see `tsniff.rs`). Reads
+/// nothing on the UI thread.
+pub fn kind_at(path: &Path, name: &str, ext: &str, is_dir: bool) -> Kind {
+    if !is_dir && crate::tsniff::ambiguous(ext) && !path.as_os_str().is_empty() {
+        return crate::tsniff::kind(path, name);
+    }
+    kind_of(ext, is_dir)
 }
 
 /// Lower-cased extension of a file name ("" when there's none, or for
@@ -127,7 +140,7 @@ impl Entry {
         let ext = if is_dir { String::new() } else { ext_of(&name) };
         let (hidden, readonly) = attrs(&name, meta);
         Entry {
-            kind: kind_of(&ext, is_dir),
+            kind: kind_at(&path, &name, &ext, is_dir),
             size: if is_dir { 0 } else { meta.len() },
             modified: meta.modified().ok(),
             created: meta.created().ok(),
@@ -137,6 +150,7 @@ impl Entry {
             hidden,
             readonly,
             is_link,
+            cloud: !is_dir && crate::fileops::is_cloud_only(meta),
             ext,
         }
     }
@@ -156,8 +170,8 @@ fn attrs(name: &str, meta: &std::fs::Metadata) -> (bool, bool) {
     (name.starts_with('.'), meta.permissions().readonly())
 }
 
-/// Read a folder. Entries that vanish or can't be read mid-listing are
-/// skipped rather than failing the whole folder.
+/// Read a folder. An entry that vanishes meanwhile is skipped; a listing cut
+/// short (a share that went away) is an error, not a partial folder.
 pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
     #[cfg(windows)]
     if let Some(v) = win_list::list(dir) {
@@ -170,7 +184,7 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
 pub fn list_dir_std(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for de in std::fs::read_dir(dir)? {
-        let Ok(de) = de else { continue };
+        let de = de?;
         let name = de.file_name().to_string_lossy().into_owned();
         let Ok(ft) = de.file_type() else { continue };
         let path = de.path();
@@ -265,7 +279,7 @@ mod win_list {
                     let is_dir = a & ATTR_DIRECTORY != 0;
                     let ext = if is_dir { String::new() } else { ext_of(&name) };
                     Some(Entry {
-                        kind: kind_of(&ext, is_dir),
+                        kind: kind_at(&path, &name, &ext, is_dir),
                         size: if is_dir { 0 } else { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 },
                         modified: Some(filetime(fd.ftLastWriteTime.dwLowDateTime, fd.ftLastWriteTime.dwHighDateTime)),
                         created: Some(filetime(fd.ftCreationTime.dwLowDateTime, fd.ftCreationTime.dwHighDateTime)),
@@ -275,6 +289,7 @@ mod win_list {
                         hidden: a & (ATTR_HIDDEN | ATTR_SYSTEM) != 0,
                         readonly: a & ATTR_READONLY != 0,
                         is_link: false,
+                        cloud: !is_dir && crate::fileops::is_cloud_only_attrs(a),
                         ext,
                     })
                 };
@@ -304,6 +319,8 @@ pub enum SortKey {
     Modified,
     Type,
     Size,
+    /// Date created (a details column).
+    Created,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +433,7 @@ pub fn entry_cmp(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
         SortKey::Modified => a.modified.cmp(&b.modified),
         SortKey::Type => type_cmp(a, b),
         SortKey::Size => a.size.cmp(&b.size),
+        SortKey::Created => a.created.cmp(&b.created),
     }
     .then_with(|| natural_cmp(&a.name, &b.name));
     if sort.descending {
@@ -470,7 +488,39 @@ pub fn matches_filter(name: &str, filter: &str) -> bool {
 pub fn wildcard(text: &str, pat: &str) -> bool {
     let pat = if pat.starts_with('*') { pat.to_string() } else { format!("*{pat}") };
     let pat = if pat.ends_with('*') || pat.contains('.') { pat } else { format!("{pat}*") };
+    // Only `?` can land inside a character; `*` and literals work on bytes.
+    if pat.contains('?') && !text.is_ascii() {
+        return glob_chars(text.as_bytes(), pat.as_bytes());
+    }
     glob(text.as_bytes(), pat.as_bytes())
+}
+
+/// `glob` for text that isn't all ASCII: `?` takes one whole character, and
+/// a `*` only ever ends between characters.
+fn glob_chars(t: &[u8], p: &[u8]) -> bool {
+    // Bytes in the character starting at `i` (`t` is valid UTF-8).
+    let step = |i: usize| 1 + t[i + 1..].iter().take_while(|&&b| b & 0xC0 == 0x80).count();
+    let (mut ti, mut pi, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'?' {
+            ti += step(ti);
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            ti += 1;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += step(mark);
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
 }
 
 fn glob(t: &[u8], p: &[u8]) -> bool {
@@ -575,7 +625,8 @@ pub fn invalid_name(name: &str) -> Option<&'static str> {
     let reserved = ["CON", "PRN", "AUX", "NUL"];
     let numbered = ["COM", "LPT"];
     if reserved.contains(&stem.as_str())
-        || (stem.len() == 4 && numbered.contains(&&stem[..3]) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0')
+        // `get` (not `[..3]`): a name like "Zoë" is 4 bytes with byte 3 inside a char.
+        || (stem.len() == 4 && stem.get(..3).is_some_and(|s| numbered.contains(&s)) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0')
     {
         return Some("That name is reserved by Windows.");
     }
@@ -814,9 +865,44 @@ mod tests {
             hidden: false,
             readonly: false,
             is_link: false,
+            cloud: false,
             kind: kind_of(&ext, is_dir),
             ext,
         }
+    }
+
+    #[test]
+    fn question_mark_is_one_character() {
+        // One byte used to match: "?" missed é (2 bytes), € (3) and emoji (4).
+        for c in ["a", "é", "€", "日", "🦊"] {
+            assert!(wildcard(&format!("x{c}y.txt"), "x?y.txt"), "{c}");
+            assert!(!wildcard(&format!("x{c}{c}y.txt"), "x?y.txt"), "{c} twice");
+            assert!(wildcard(&format!("x{c}{c}y.txt"), "x??y.txt"), "{c} twice");
+            // A `*` can't stop halfway through a character.
+            assert!(!wildcard(&format!("{c}x"), "??x"), "{c}x is two characters");
+        }
+        assert!(wildcard("été 2026.jpg", "?t? *.jpg"));
+        assert!(matches_filter("Café.txt", "caf?.txt"));
+        assert!(!matches_filter("Café.txt", "caf??.txt"));
+        assert!(wildcard("ünï", "*ï") && wildcard("ünï", "ü*ï"));
+    }
+
+    /// OFFLINE is one of the cloud-only marks, and one a test can set itself.
+    #[cfg(windows)]
+    #[test]
+    fn listings_carry_the_cloud_mark() {
+        let d = std::env::temp_dir().join(format!("trees-cloudmark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("dir")).unwrap();
+        std::fs::write(d.join("cloud.txt"), "x").unwrap();
+        std::fs::write(d.join("local.txt"), "x").unwrap();
+        crate::cloud::mark_for_test(&d.join("cloud.txt"), true);
+        for list in [list_dir(&d).unwrap(), list_dir_std(&d).unwrap()] {
+            let cloud: Vec<_> = list.iter().filter(|e| e.cloud).map(|e| e.name.as_str()).collect();
+            assert_eq!(cloud, ["cloud.txt"]);
+        }
+        assert!(Entry::from_path(&d.join("cloud.txt")).unwrap().cloud);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -888,6 +974,11 @@ mod tests {
         assert!(invalid_name("COM0").is_none());
         assert!(invalid_name("trailing.").is_some());
         assert!(invalid_name("  ").is_some());
+        // Hunt A A1: 4-byte stems with a multi-byte char at byte 2-3 used to panic.
+        for ok in ["Leó.txt", "Zoë", "Joé", "Noé", "abé.txt", "COMé", "LPé", "日本", "é", "ab😀"] {
+            assert!(invalid_name(ok).is_none(), "{ok}");
+        }
+        assert!(invalid_name("lpt9.txt").is_some());
     }
 
     #[test]

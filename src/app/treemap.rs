@@ -439,8 +439,14 @@ impl App {
                         }
                         let col = line_col(&mut self.tm.mixes, c);
                         let w = tmap::pipe_width(c.value, root_v, max) * scale;
-                        let pts = tmap::curve(a, b, vertical).map(to_pt);
-                        p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(w, col)));
+                        if vertical {
+                            // Down: keep to the rails so no line cuts across a card.
+                            let pts: Vec<Pos2> = tmap::curve_down(a, b).into_iter().map(to_pt).collect();
+                            p.add(egui::Shape::line(pts, Stroke::new(w, col)));
+                        } else {
+                            let pts = tmap::curve(a, b, vertical).map(to_pt);
+                            p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, Stroke::new(w, col)));
+                        }
                     }
                 } else {
                     for w in &wires {
@@ -602,7 +608,9 @@ impl App {
                         _ => None,
                     };
                     let tpath = target.as_ref().map(|(_, nm)| nm.iter().fold(root.clone(), |p, x| p.join(x)));
-                    if resp.double_clicked() {
+                    // Both clicks must hit the same card or row: one canvas
+                    // response covers them all, and egui only checks the time.
+                    if crate::clickguard::double_clicked(&resp, ("treemap", &tpath)) {
                         if let (Some((n, nm)), Some(tp)) = (&target, &tpath) {
                             let is_root = row.is_none() && c.parent.is_none();
                             if n.is_dir && !n.aggregate && !n.unseen && !is_root {

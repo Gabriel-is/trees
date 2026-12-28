@@ -23,18 +23,67 @@ use crate::thumbs::Thumbs;
 mod folders;
 pub use folders::shows_face;
 mod menubar;
+mod menuprefs;
 mod searchbox;
 mod sharing;
 mod tags;
 mod treemap;
 pub use tags::LabelQuery;
 
+/// Frames painted between asking for a native menu and opening it. The
+/// right-click frame changes the selection after the side panel and status
+/// bar were drawn, so one more full frame has to reach the screen first or
+/// the menu sits over the old selection.
+pub const MENU_WAIT_FRAMES: u8 = 1;
+
+/// The shell's own (modal) menus; these wait for [`menu_step`]. trees' own
+/// menu (ContextMenu, BackgroundMenu) is drawn by egui and needs no wait.
+pub fn is_native_menu(a: &Action) -> bool {
+    matches!(a, Action::NativeMenu { .. } | Action::BackgroundNative { .. })
+}
+
+/// What a right-click on items opens: the Windows menu when that's the
+/// user's choice or Alt was held (its extended verbs), else trees' own.
+pub fn right_click_opens_native(native_first: bool, extended: bool) -> bool {
+    native_first || extended
+}
+
+/// One frame's step for a waiting native menu: what to open now, and what
+/// keeps waiting.
+pub fn menu_step<T>(pending: Option<(T, u8)>) -> (Option<T>, Option<(T, u8)>) {
+    match pending {
+        Some((a, 0)) => (Some(a), None),
+        Some((a, n)) => (None, Some((a, n - 1))),
+        None => (None, None),
+    }
+}
+
+/// trees' own right-click menu while it's up.
+#[derive(Clone)]
+pub struct TreesMenu {
+    /// What it's for; empty: the folder's empty space.
+    pub paths: Arc<Vec<PathBuf>>,
+    pub pos: egui::Pos2,
+    /// The first item is a folder: worked out once, when the menu opens.
+    pub first_dir: bool,
+}
+
 pub enum Action {
     Open(PathBuf),
     OpenNewTab(PathBuf),
     Navigate(Location),
+    /// A right-click on the selection (trees' menu, or the Windows one).
     ContextMenu { extended: bool },
+    /// A right-click on a folder's empty space.
     BackgroundMenu { extended: bool },
+    /// The Windows menu for the selection; `ours` puts trees' items on top.
+    NativeMenu { extended: bool, ours: bool },
+    /// The Windows menu for the folder's empty space.
+    BackgroundNative { extended: bool },
+    /// A Windows menu command pinned to trees' menu.
+    ShellVerb { paths: Vec<PathBuf>, verb: String },
+    /// Files dragged past the window's edge: Windows' drag and drop takes over.
+    DragOut(Vec<PathBuf>),
     Info(PathBuf),
     DropOn { target: PathBuf, paths: Vec<PathBuf>, copy: bool },
     Rename(PathBuf),
@@ -113,11 +162,19 @@ pub struct App {
     pub hover_wanted: Option<PathBuf>,
     pub hover_target: Option<PathBuf>,
     pub hover_since: f64,
+    /// Is the video under the mouse / in the pane online only? (cloud.rs)
+    hover_cloud: crate::cloud::CloudCheck,
+    pub pane_cloud: crate::cloud::CloudCheck,
     pub hover_px: (i32, i32),
     pub hover_tex: Option<egui::TextureId>,
     pub pane_px: (i32, i32),
     pub pane_tex: Option<egui::TextureId>,
     pub actions: Vec<Action>,
+    /// A native context menu waiting to open, and how many more frames to
+    /// paint first (see [`menu_step`]).
+    pub menu_pending: Option<(Action, u8)>,
+    /// Closing the window while files are being copied.
+    quit: Quit,
     pub clip: Option<(Vec<PathBuf>, bool)>,
     pub jobs: Vec<Arc<Progress>>,
     pub undo: Vec<Undo>,
@@ -153,9 +210,15 @@ pub struct App {
     pub scrub: Option<PathBuf>,
     pub now: f64,
     pub grid_cols: usize,
-    pub fallback: Option<(Vec<PathBuf>, egui::Pos2)>,
+    pub fallback: Option<TreesMenu>,
     /// Tags, favourites and people shared with scrub (app/tags.rs).
     pub labels: tags::LabelsUi,
+    /// Folder-exists answers for the sidebar, checked off the UI thread (dircache.rs).
+    pub dirs: crate::dircache::DirCache,
+    /// A drive list being read on a worker (volume info can stall on a sleeping disk).
+    drives_rx: Option<Receiver<Vec<shell::Drive>>>,
+    /// When the crash.log state line was last refreshed.
+    crash_state_at: f64,
     pub scroll: (f32, f32),
     pub feedback: crate::feedback::FeedbackUi,
     pub help: menubar::HelpWindows,
@@ -164,6 +227,8 @@ pub struct App {
     /// Folder summaries for faces, peeks, columns and insights (folderinfo.rs).
     pub folders: crate::folderinfo::FolderInfo,
     pub fui: folders::FolderUi,
+    /// The details header: sideways scroll, a header being dragged.
+    pub cols: crate::columns::ColUi,
     /// The search box (app/searchbox.rs).
     pub sui: searchbox::SearchUi,
     /// The tree map (app/treemap.rs).
@@ -174,11 +239,22 @@ pub struct App {
     pub est_window: Option<Vec<PathBuf>>,
     /// Home-network sharing windows and prompts (app/sharing.rs).
     pub share: sharing::ShareUi,
+    /// How many of the first tabs are pinned (tabstrip.rs).
+    pub tab_pins: usize,
+    /// A drag out to another app just ended: egui still thinks the button is
+    /// down (Windows' drag loop ate the release), so the next frame's input
+    /// gets one. And what went out, so dropping it back on trees isn't a copy.
+    pub drag_release: bool,
+    pub dragged_out: Option<(Vec<PathBuf>, std::time::Instant)>,
+    /// The "Right-click menu" settings window.
+    pub menu_prefs_open: bool,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
-        let settings = Settings::load();
+        // From here on, telling a .ts video from TypeScript never reads the disk on this thread.
+        crate::tsniff::mark_ui_thread();
+        let mut settings = Settings::load();
         let mut theme = Theme::named(&settings.theme, settings.dark);
         crate::theme::install_fonts(&cc.egui_ctx);
         // An Easter egg theme worn last time (TREES_OPEN_VIEW=egg:<id> for captures).
@@ -215,7 +291,10 @@ impl App {
         };
 
         let mut tabs: Vec<Tab> = Vec::new();
+        let mut tab_pins = 0;
         if let Some(p) = start {
+            // A one-off launch: don't let closing it replace the saved tabs.
+            settings.keep_saved_tabs = true;
             // A file: open its folder with the file selected.
             if p.is_dir() {
                 tabs.push(Tab::new(Location::Folder(p)));
@@ -225,18 +304,30 @@ impl App {
                 tabs.push(t);
             }
         } else {
-            for p in settings.tabs.iter().filter(|p| p.is_dir()) {
-                tabs.push(Tab::new(Location::Folder(p.clone())));
+            let saved: Vec<PathBuf> = settings.tabs.iter().filter(|p| p.is_dir()).cloned().collect();
+            // Pinned tabs first, as they were.
+            let (order, pins) = crate::tabstrip::pinned_first(&saved, &settings.pinned_tabs);
+            tab_pins = pins;
+            for i in order {
+                tabs.push(Tab::new(Location::Folder(saved[i].clone())));
             }
         }
         if tabs.is_empty() {
             tabs.push(Tab::new(dirs::home_dir().map(Location::Folder).unwrap_or(Location::Computer)));
         }
         for t in &mut tabs {
+            t.sort_hint = settings.sort;
             t.reload(&cc.egui_ctx);
         }
         let cfg = crate::settings::config_dir();
         std::thread::spawn(move || crate::space::history::sample_drives(&cfg));
+        // Explorer's "Open in sift", left over from before the rename.
+        std::thread::spawn(|| {
+            let n = shell::remove_stale_sift_verbs();
+            if n > 0 {
+                eprintln!("trees: removed {n} stale \"Open in sift\" Explorer entries");
+            }
+        });
         let (probe_tx, probe_rx) = channel();
         let (size_tx, size_rx) = channel();
         let (img_tx, img_rx) = channel();
@@ -252,11 +343,15 @@ impl App {
             hover_wanted: None,
             hover_target: None,
             hover_since: 0.0,
+            hover_cloud: Default::default(),
+            pane_cloud: Default::default(),
             hover_px: (448, 252),
             hover_tex: None,
             pane_px: (640, 360),
             pane_tex: None,
             actions: Vec::new(),
+            menu_pending: None,
+            quit: Quit::No,
             clip: None,
             jobs: Vec::new(),
             undo: Vec::new(),
@@ -269,7 +364,7 @@ impl App {
             folder_sizes: HashMap::new(),
             size_tx,
             size_rx,
-            drives: shell::drives(),
+            drives: Vec::new(),
             drives_at: 0.0,
             hwnd: 0,
             space: SpaceState::default(),
@@ -289,6 +384,12 @@ impl App {
             grid_cols: 1,
             fallback: None,
             labels: Default::default(),
+            dirs: {
+                let c = cc.egui_ctx.clone();
+                crate::dircache::DirCache::new(move || c.request_repaint())
+            },
+            drives_rx: None,
+            crash_state_at: -1.0,
             scroll: (0.0, 0.0),
             feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("TREES_OPEN_FEEDBACK").is_some(); f },
             help: Default::default(),
@@ -299,12 +400,20 @@ impl App {
                 crate::folderinfo::FolderInfo::new(Arc::new(move || c.request_repaint()))
             },
             fui: Default::default(),
+            cols: Default::default(),
             sui: Default::default(),
             tm: Default::default(),
             estimates: HashMap::new(),
             est_window: None,
             share: Default::default(),
+            tab_pins,
+            drag_release: false,
+            dragged_out: None,
+            menu_prefs_open: false,
         };
+        // Listing drives can wait on a sleeping disk or a network drive, so the
+        // window opens first; `poll` takes the list.
+        app.refresh_drives();
         // For captures and screenshots: open a view of the start folder
         // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone or search:<text>).
         if let (Some(v), Some(dir)) = (std::env::var("TREES_OPEN_VIEW").ok(), app.current_dir()) {
@@ -334,6 +443,11 @@ impl App {
         if let Some(o) = crate::update::take_outcome() {
             app.toast(if o.ok { format!("Updated to trees {}", o.version) } else { format!("The update to {} didn't install. {}", o.version, o.message) });
         }
+        // settings.json had values this build couldn't read: say so once
+        // (longer than a normal toast: it names the backup copy).
+        if let Some(p) = crate::settings::LOAD_PROBLEM.lock().ok().and_then(|mut g| g.take()) {
+            app.toasts.push(Toast { text: p, until: 12.0, undo: false });
+        }
         app
     }
 
@@ -350,7 +464,10 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast { text: text.into(), until: self.now + 4.0, undo: false });
+        // Long messages stay up long enough to read.
+        let text = text.into();
+        let secs = (text.chars().count() as f64 * 0.06).clamp(4.0, 15.0);
+        self.toasts.push(Toast { text, until: self.now + secs, undo: false });
     }
 
     fn toast_undo(&mut self, text: impl Into<String>) {
@@ -366,7 +483,8 @@ impl App {
                 let p = path.to_path_buf();
                 let ctx = (*self.repaint).clone();
                 std::thread::spawn(move || {
-                    let info = crate::preview::probe(&p);
+                    // Reading an online-only file would download it.
+                    let info = if crate::cloud::online_only(&p) { None } else { crate::preview::probe(&p) };
                     let _ = tx.send((p, info));
                     ctx.request_repaint();
                 });
@@ -391,13 +509,79 @@ impl App {
         self.folder_sizes.get(path).copied().flatten()
     }
 
+    /// One line for crash.log: what's on screen (no file names beyond the tab's).
+    fn crash_state(&self) -> String {
+        let t = self.tab_ref();
+        let search = t.search.as_ref().map(|s| {
+            let o = std::sync::atomic::Ordering::Relaxed;
+            format!(", search '{}' ({}, {} looked at{})", s.query, if s.done.load(o) { "done" } else { "running" }, s.scanned.load(o), if s.capped.load(o) { ", capped" } else { "" })
+        });
+        format!(
+            "tab {}/{} '{}', view {:?}, {} items ({} shown, {} selected){}{}{}",
+            self.active + 1,
+            self.tabs.len(),
+            t.title(),
+            t.view,
+            t.entries.len(),
+            t.visible.len(),
+            t.selected.len(),
+            search.unwrap_or_default(),
+            if self.fallback.is_some() { ", trees menu open" } else { "" },
+            if self.labels.picker.is_some() { ", tag picker open" } else { "" },
+        )
+    }
+
+    /// Open trees' own menu for `paths` at the mouse.
+    fn open_trees_menu(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let first_dir = paths.first().is_some_and(|p| match self.tab_ref().entries.iter().find(|e| e.path == *p) {
+            // A search lists a link to a folder as a link: ask the disk, once.
+            Some(e) if !e.is_link => e.is_dir,
+            _ => p.is_dir(),
+        });
+        self.fallback = Some(TreesMenu { paths: Arc::new(paths), pos: ctx.pointer_latest_pos().unwrap_or_default(), first_dir });
+    }
+
+    /// Re-read the drive list on a worker; `poll` takes the answer.
+    fn refresh_drives(&mut self) {
+        if self.drives_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = (*self.repaint).clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(shell::drives());
+            ctx.request_repaint();
+        });
+        self.drives_rx = Some(rx);
+    }
+
+    /// A tag / person / favourites tab, once the labels worker found its files.
+    fn show_label_files(&mut self, title: String, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        if paths.is_empty() {
+            self.toast(format!("{title}: none of its files are on this PC right now."));
+            return;
+        }
+        // Already open in a tab: replace it with the fresh list.
+        if let Some(i) = self.tabs.iter().position(|t| t.search.as_ref().is_some_and(|s| s.query == title)) {
+            self.tabs.remove(i);
+            (self.active, self.tab_pins) = crate::tabstrip::after_close(self.active, self.tab_pins, i, self.tabs.len());
+        }
+        self.apply(Action::ShowFiles { title, paths }, ctx);
+    }
+
     fn current_dir(&self) -> Option<PathBuf> {
         self.tab_ref().loc.folder().map(Path::to_path_buf)
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.thumbs.poll(ctx);
-        self.labels.poll(self.now);
+        self.labels.poll(ctx);
+        for ev in std::mem::take(&mut self.labels.events) {
+            match ev {
+                tags::LabelEvent::Files { title, paths } => self.show_label_files(title, paths, ctx),
+                tags::LabelEvent::Error(e) => self.toast(e),
+            }
+        }
         self.poll_update(ctx);
         let (sort, hidden, now) = (self.settings.sort, self.settings.show_hidden, self.now);
         for t in &mut self.tabs {
@@ -437,6 +621,9 @@ impl App {
                 };
                 self.undo.push(u);
                 self.toast_undo(msg);
+            } else if j.replaced_for_good.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                // Everything was replaced for good: done, but nothing to undo.
+                self.toast(if j.kind == OpKind::Move { "Moved; the old items were replaced permanently" } else { "Copied; the old items were replaced permanently" });
             }
             if matches!(j.kind, OpKind::Copy | OpKind::Move) && !done.is_empty() {
                 let dir = done[0].parent().map(Path::to_path_buf);
@@ -458,9 +645,22 @@ impl App {
             }
             self.space.mark_stale();
         }
-        if self.now - self.drives_at > 5.0 {
+        if self.now - self.drives_at > 5.0 && self.drives_rx.is_none() {
             self.drives_at = self.now;
-            self.drives = shell::drives();
+            self.refresh_drives();
+        }
+        if let Some(rx) = &self.drives_rx {
+            match rx.try_recv() {
+                Ok(d) => {
+                    if d.iter().map(|d| &d.mount).ne(self.drives.iter().map(|d| &d.mount)) {
+                        self.dirs.invalidate();
+                    }
+                    self.drives = d;
+                    self.drives_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.drives_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         self.space.poll(ctx);
         self.toasts.retain(|t| t.until > now);
@@ -548,13 +748,23 @@ impl App {
         if wanted != self.hover_target {
             self.hover_target = wanted.clone();
             self.hover_since = self.now;
+            self.hover_cloud.reset();
         }
         let Some(p) = self.hover.as_mut() else { return };
         match wanted {
             Some(w) => {
                 if p.path.as_ref() != Some(&w) {
                     if self.now - self.hover_since >= crate::preview::HOVER_DELAY {
-                        p.load(&w, self.now, self.settings.hover_sound, 10.0, false);
+                        // mpv opens the file itself, and that would download
+                        // an online-only one: play only what's here.
+                        match self.hover_cloud.ask(&w, false, ctx) {
+                            Some(false) => p.load(&w, self.now, self.settings.hover_sound, 10.0, false),
+                            Some(true) => {
+                                p.stop();
+                                return;
+                            }
+                            None => {}
+                        }
                     } else {
                         ctx.request_repaint_after(std::time::Duration::from_millis(60));
                     }
@@ -578,6 +788,11 @@ impl App {
     fn apply(&mut self, a: Action, ctx: &egui::Context) {
         match a {
             Action::Open(p) => {
+                // A pin on a server that's asleep: don't wait out the SMB timeout here.
+                if self.dirs.gone(&p) {
+                    self.toast(format!("{} isn't there right now (drive unplugged or server asleep?).", p.display()));
+                    return;
+                }
                 if p.is_dir() {
                     self.tab().view = TabView::Files;
                     self.tab().go(Location::Folder(p.clone()), ctx);
@@ -587,7 +802,8 @@ impl App {
                     // Video and audio open in scrub when it's installed
                     // (Windows would hand an MP3 to Media Player).
                     let ext = entries::ext_of(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-                    let media = matches!(entries::kind_of(&ext, false), entries::Kind::Video | entries::Kind::Audio);
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let media = matches!(entries::kind_at(&p, &name, &ext, false), entries::Kind::Video | entries::Kind::Audio);
                     let r = if media && shell::scrub_exe().is_some() { shell::open_in_scrub(&p) } else { shell::open(&p) };
                     if let Err(e) = r {
                         self.toast(format!("{e:#}"));
@@ -595,7 +811,7 @@ impl App {
                 }
             }
             Action::OpenNewTab(p) => {
-                let mut t = Tab::new(Location::Folder(p));
+                let mut t = Tab::new(Location::Folder(p)).sorted_by(self.settings.sort);
                 t.reload(ctx);
                 self.tabs.push(t);
             }
@@ -608,9 +824,50 @@ impl App {
                 if paths.is_empty() {
                     return;
                 }
+                if right_click_opens_native(self.settings.menu.native_first, extended) && shell::native_menu_ok(&paths) {
+                    self.fallback = None;
+                    self.menu_pending = Some((Action::NativeMenu { extended, ours: true }, MENU_WAIT_FRAMES));
+                    ctx.request_repaint();
+                } else {
+                    self.open_trees_menu(paths, ctx);
+                }
+            }
+            Action::BackgroundMenu { extended } => {
+                if self.current_dir().is_none() {
+                    return;
+                }
+                if right_click_opens_native(self.settings.menu.native_first, extended) {
+                    self.fallback = None;
+                    self.menu_pending = Some((Action::BackgroundNative { extended }, MENU_WAIT_FRAMES));
+                    ctx.request_repaint();
+                } else {
+                    self.open_trees_menu(Vec::new(), ctx);
+                }
+            }
+            Action::ShellVerb { paths, verb } => {
+                if let Err(e) = shell::run_verb(self.hwnd, &paths, &verb) {
+                    self.toast(format!("{e:#}"));
+                }
+            }
+            Action::DragOut(paths) => {
+                egui::DragAndDrop::clear_payload(ctx);
+                // Modal until the drop: Windows runs the drag (cursor, drag
+                // image, the target's own copy/move) like Explorer does.
+                if let Err(e) = shell::drag_out(self.hwnd, &paths) {
+                    self.toast(format!("Couldn't drag out: {e:#}"));
+                }
+                self.drag_release = true;
+                self.dragged_out = Some((paths, std::time::Instant::now()));
+                ctx.request_repaint();
+            }
+            Action::NativeMenu { extended, ours } => {
+                let paths = self.tab_ref().selected_paths();
+                if paths.is_empty() {
+                    return;
+                }
                 let devices: Vec<(String, String)> = crate::share::devices().into_iter().map(|d| (d.id, d.name)).collect();
                 let sharing = shell::ShareItems { on: self.settings.share_on, devices: devices.iter().map(|d| d.1.clone()).collect() };
-                match shell::context_menu(self.hwnd, &paths, extended, &sharing) {
+                match shell::context_menu(self.hwnd, &paths, extended, &sharing, ours) {
                     MenuOutcome::ShareLink => self.apply(Action::ShareLink(paths[0].clone()), ctx),
                     MenuOutcome::SendTo(i) => {
                         if let Some((id, _)) = devices.get(i) {
@@ -627,13 +884,13 @@ impl App {
                     MenuOutcome::Analyze => self.apply(Action::Analyze(paths[0].clone()), ctx),
                     MenuOutcome::Compress => self.apply(Action::Compress(paths), ctx),
                     MenuOutcome::Done(_) | MenuOutcome::Cancelled => {}
-                    MenuOutcome::Unsupported => self.fallback = Some((paths, ctx.pointer_latest_pos().unwrap_or_default())),
+                    MenuOutcome::Unsupported => self.open_trees_menu(paths, ctx),
                 }
             }
-            Action::BackgroundMenu { extended } => {
+            Action::BackgroundNative { extended } => {
                 let Some(dir) = self.current_dir() else { return };
                 if shell::background_menu(self.hwnd, &dir, extended) == MenuOutcome::Unsupported {
-                    self.fallback = Some((Vec::new(), ctx.pointer_latest_pos().unwrap_or_default()));
+                    self.open_trees_menu(Vec::new(), ctx);
                 }
             }
             Action::Info(p) => {
@@ -800,10 +1057,15 @@ impl App {
                     Err(e) => self.toast(format!("Couldn't open Claude: {e:#}")),
                 }
             }
+            Action::Library(kind) if self.drives.is_empty() && self.drives_rx.is_some() => {
+                // Just started: the drives aren't listed yet.
+                self.actions.push(Action::Library(kind));
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
             Action::Library(kind) => {
                 let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
                 let title = library_title(kind);
-                let mut t = Tab::new(Location::Computer);
+                let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
                 t.start_library(kind, title, ctx, &roots);
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
@@ -814,19 +1076,10 @@ impl App {
                     LabelQuery::Person(_, n) => format!("Person: {n}"),
                     LabelQuery::Favorites => "Favourites".to_string(),
                 };
-                // Already open in a tab: go there and refresh it.
-                let paths = self.labels.files_for(&q);
-                if paths.is_empty() {
-                    self.toast(format!("{title}: none of its files are on this PC right now."));
-                    return;
+                // Looked up on the labels worker; the tab opens in show_label_files.
+                if let Err(e) = self.labels.show_files(q, title) {
+                    self.toast(e);
                 }
-                if let Some(i) = self.tabs.iter().position(|t| t.search.as_ref().is_some_and(|s| s.query == title)) {
-                    self.tabs.remove(i);
-                    if self.active >= self.tabs.len() && !self.tabs.is_empty() {
-                        self.active = self.tabs.len() - 1;
-                    }
-                }
-                self.apply(Action::ShowFiles { title, paths }, ctx);
             }
             Action::TagPicker { paths, pos } => {
                 let pos = pos.or_else(|| ctx.pointer_latest_pos()).unwrap_or(egui::pos2(300.0, 200.0));
@@ -849,7 +1102,7 @@ impl App {
                 self.tab().view = TabView::TreeMap;
             }
             Action::Subtree(p) => {
-                let mut t = Tab::new(Location::Folder(p));
+                let mut t = Tab::new(Location::Folder(p)).sorted_by(self.settings.sort);
                 t.start_subtree(ctx);
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
@@ -861,7 +1114,7 @@ impl App {
                 }
             }
             Action::ShowFiles { title, paths } => {
-                let mut t = Tab::new(Location::Computer);
+                let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
                 t.show_list(title, paths.iter().filter_map(|p| entries::Entry::from_path(p).ok()).collect());
                 t.resort(self.settings.sort, self.settings.show_hidden);
                 self.tabs.push(t);
@@ -886,7 +1139,7 @@ impl App {
     // ------------------------------------------------------------ keyboard
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        let typing = ctx.wants_keyboard_input();
+        let mut typing = ctx.wants_keyboard_input();
         let (m, pressed, text) = ctx.input(|i| {
             let keys: Vec<Key> = i.events.iter().filter_map(|e| match e {
                 egui::Event::Key { key, pressed: true, .. } => Some(*key),
@@ -901,7 +1154,7 @@ impl App {
             match (k, cmd, m.shift, m.alt) {
                 (Key::T, true, false, _) => {
                     let loc = self.tab_ref().loc.clone();
-                    let mut t = Tab::new(loc);
+                    let mut t = Tab::new(loc).sorted_by(self.settings.sort);
                     t.reload(ctx);
                     self.tabs.push(t);
                     self.active = self.tabs.len() - 1;
@@ -935,6 +1188,9 @@ impl App {
                 }
                 (Key::F, true, _, _) | (Key::E, true, _, _) | (Key::F3, false, _, _) => {
                     self.focus_search = true;
+                    // The box has the keys from here on, even later in this
+                    // frame (Ctrl+F then Ctrl+A mustn't select every file).
+                    typing = true;
                     continue;
                 }
                 _ => {}
@@ -1014,7 +1270,8 @@ impl App {
             }
         }
         // Type-ahead: letters jump to a matching name.
-        if !typing && !cmd && !m.alt && !text.is_empty() && !text.contains(' ') && !(text.len() == 1 && "mM".contains(&text)) {
+        let hover_playing = self.hover.as_ref().is_some_and(|p| p.path.is_some());
+        if !typing && !cmd && !m.alt && type_ahead_takes(&text, hover_playing) {
             let now = self.now;
             self.tab().type_ahead(&text, now);
         }
@@ -1032,67 +1289,175 @@ impl App {
         if self.tabs.len() <= 1 {
             return;
         }
-        self.tabs.remove(i);
-        if self.active >= self.tabs.len() || self.active > i {
-            self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
+        if i >= self.tabs.len() {
+            return;
         }
+        self.tabs.remove(i);
+        (self.active, self.tab_pins) = crate::tabstrip::after_close(self.active, self.tab_pins, i, self.tabs.len());
     }
 
     // ------------------------------------------------------------ chrome
 
+    /// Tabs: click to switch, drag to reorder, middle-click or × to close,
+    /// right-click for close others / duplicate / pin. Pinned tabs sit first,
+    /// icon only, and stay when others are closed.
     fn tab_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::tabstrip;
+        enum Cmd {
+            Activate(usize),
+            Close(usize),
+            CloseOthers(usize),
+            CloseRight(usize),
+            Duplicate(usize),
+            Pin(usize),
+            Move(usize, usize),
+            New,
+        }
         let th = self.theme;
+        let n = self.tabs.len();
+        self.tab_pins = self.tab_pins.min(n);
+        let pins = self.tab_pins;
+        const PIN_W: f32 = 40.0;
+        const GAP: f32 = 4.0;
+        let mut cmd: Option<Cmd> = None;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let mut close = None;
-            let mut activate = None;
-            for (i, t) in self.tabs.iter().enumerate() {
-                let active = i == self.active;
-                let title = t.title();
-                let w = 190.0f32;
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-                let bg = if active { th.bg } else if resp.hovered() { th.hover } else { Color32::TRANSPARENT };
-                ui.painter().rect_filled(rect, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, bg);
-                let ir = egui::Rect::from_min_size(rect.min + vec2(10.0, 8.0), vec2(14.0, 14.0));
-                if t.view != TabView::Files {
-                    icons::paint(ui.painter(), ir, Icon::Pie, th.accent);
-                } else {
-                    icons::folder(ui.painter(), ir, th.folder);
-                }
-                let txt = truncate(&title, 22);
-                ui.painter().text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, txt, egui::FontId::proportional(12.5), if active { th.text } else { th.text_weak });
-                if self.tabs.len() > 1 && (resp.hovered() || active) {
-                    let xr = egui::Rect::from_center_size(rect.right_center() - vec2(14.0, 0.0), vec2(18.0, 18.0));
-                    let xresp = ui.interact(xr, resp.id.with("x"), Sense::click());
-                    if xresp.hovered() {
-                        ui.painter().rect_filled(xr, CornerRadius::same(5), th.hover);
+            ui.spacing_mut().item_spacing.x = GAP;
+            // Everything fits down to 96 px a tab; past that the strip scrolls
+            // and the + stays put (hunt A A7).
+            let room = (ui.available_width() - 34.0).max(100.0);
+            let unpinned = n - pins;
+            let w = tabstrip::tab_width(room - pins as f32 * (PIN_W + GAP) - unpinned as f32 * GAP, unpinned, 96.0, 190.0);
+            let mut edges: Vec<(f32, f32)> = Vec::with_capacity(n);
+            let (mut dragging, mut dropped) = (None, None);
+            egui::ScrollArea::horizontal().id_salt("tab-strip").max_width(room).auto_shrink([true, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    for (i, t) in self.tabs.iter().enumerate() {
+                        let active = i == self.active;
+                        let pinned = i < pins;
+                        let title = t.title();
+                        let tw = if pinned { PIN_W } else { w };
+                        let (rect, resp) = ui.allocate_exact_size(vec2(tw, 30.0), Sense::click_and_drag());
+                        edges.push((rect.left(), rect.right()));
+                        let bg = if active { th.bg } else if resp.hovered() { th.hover } else { Color32::TRANSPARENT };
+                        ui.painter().rect_filled(rect, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, bg);
+                        let ir = if pinned { egui::Rect::from_center_size(rect.center(), vec2(16.0, 16.0)) } else { egui::Rect::from_min_size(rect.min + vec2(10.0, 8.0), vec2(14.0, 14.0)) };
+                        if t.view != TabView::Files {
+                            icons::paint(ui.painter(), ir, Icon::Pie, th.accent);
+                        } else {
+                            icons::folder(ui.painter(), ir, th.folder);
+                        }
+                        // About 7 px a character at 12.5 pt; room for the ×.
+                        let chars = (((tw - 58.0) / 7.0).floor() as usize).max(4);
+                        let cut = !pinned && title.chars().count() > chars;
+                        if !pinned {
+                            ui.painter().text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, truncate(&title, chars), egui::FontId::proportional(12.5), if active { th.text } else { th.text_weak });
+                        }
+                        if n > 1 && !pinned && (resp.hovered() || active) {
+                            let xr = egui::Rect::from_center_size(rect.right_center() - vec2(14.0, 0.0), vec2(18.0, 18.0));
+                            let xresp = ui.interact(xr, resp.id.with("x"), Sense::click());
+                            if xresp.hovered() {
+                                ui.painter().rect_filled(xr, CornerRadius::same(5), th.hover);
+                            }
+                            icons::paint(ui.painter(), xr.shrink(4.0), Icon::Close, th.text_weak);
+                            if xresp.clicked() {
+                                cmd = Some(Cmd::Close(i));
+                            }
+                        }
+                        let resp = if pinned || cut { resp.on_hover_text(if pinned { format!("{title} (pinned)") } else { title.clone() }) } else { resp };
+                        if resp.clicked() && cmd.is_none() {
+                            cmd = Some(Cmd::Activate(i));
+                        }
+                        if resp.middle_clicked() && !pinned {
+                            cmd = Some(Cmd::Close(i));
+                        }
+                        if resp.dragged() {
+                            dragging = Some(i);
+                        }
+                        if resp.drag_stopped() {
+                            dropped = Some(i);
+                        }
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(190.0);
+                            if ui.button("New tab").clicked() {
+                                cmd = Some(Cmd::New);
+                                ui.close_menu();
+                            }
+                            if ui.button("Duplicate").clicked() {
+                                cmd = Some(Cmd::Duplicate(i));
+                                ui.close_menu();
+                            }
+                            if ui.button(if pinned { "Unpin tab" } else { "Pin tab" }).clicked() {
+                                cmd = Some(Cmd::Pin(i));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.add_enabled(n > 1, egui::Button::new("Close tab").shortcut_text("Ctrl+W")).clicked() {
+                                cmd = Some(Cmd::Close(i));
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(!tabstrip::others(n, pins, i).is_empty(), egui::Button::new("Close other tabs")).clicked() {
+                                cmd = Some(Cmd::CloseOthers(i));
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(!tabstrip::to_the_right(n, pins, i).is_empty(), egui::Button::new("Close tabs to the right")).clicked() {
+                                cmd = Some(Cmd::CloseRight(i));
+                                ui.close_menu();
+                            }
+                        });
                     }
-                    icons::paint(ui.painter(), xr.shrink(4.0), Icon::Close, th.text_weak);
-                    if xresp.clicked() {
-                        close = Some(i);
+                });
+            });
+            // Drag to reorder: a line shows where the tab will go.
+            let x = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).map(|p| p.x);
+            if let (Some(from), Some(x)) = (dragging.or(dropped), x) {
+                let to = tabstrip::drop_target(&edges, pins, from, x);
+                if dropped.is_some() {
+                    if to != from {
+                        cmd = Some(Cmd::Move(from, to));
                     }
-                }
-                if resp.clicked() {
-                    activate = Some(i);
-                }
-                if resp.middle_clicked() {
-                    close = Some(i);
+                } else if to != from {
+                    let slot = tabstrip::marker_slot(from, to);
+                    let lx = if slot == 0 { edges[0].0 - GAP * 0.5 } else if slot >= edges.len() { edges[edges.len() - 1].1 + GAP * 0.5 } else { (edges[slot - 1].1 + edges[slot].0) * 0.5 };
+                    let r = ui.min_rect();
+                    ui.painter().line_segment([egui::pos2(lx, r.top() + 3.0), egui::pos2(lx, r.bottom() - 1.0)], Stroke::new(2.0_f32, th.accent));
                 }
             }
             if icons::button(ui, Icon::Plus, 26.0, false, true, "New tab (Ctrl+T)").clicked() {
+                cmd = Some(Cmd::New);
+            }
+        });
+        match cmd {
+            Some(Cmd::Activate(i)) => self.active = i,
+            Some(Cmd::Close(i)) => self.close_tab(i),
+            Some(Cmd::CloseOthers(i)) => {
+                for j in tabstrip::others(n, pins, i) {
+                    self.close_tab(j);
+                }
+            }
+            Some(Cmd::CloseRight(i)) => {
+                for j in tabstrip::to_the_right(n, pins, i) {
+                    self.close_tab(j);
+                }
+            }
+            Some(Cmd::Duplicate(i)) => {
+                let mut t = Tab::new(self.tabs[i].loc.clone()).sorted_by(self.settings.sort);
+                t.reload(ctx);
+                let at = (i + 1).max(self.tab_pins);
+                self.tabs.insert(at, t);
+                self.active = at;
+            }
+            Some(Cmd::Pin(i)) => tabstrip::toggle_pin(&mut self.tabs, &mut self.active, &mut self.tab_pins, i),
+            Some(Cmd::Move(from, to)) => tabstrip::move_tab(&mut self.tabs, &mut self.active, from, to),
+            Some(Cmd::New) => {
                 let loc = self.tab_ref().loc.clone();
-                let mut t = Tab::new(loc);
+                let mut t = Tab::new(loc).sorted_by(self.settings.sort);
                 t.reload(ctx);
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
             }
-            if let Some(i) = activate {
-                self.active = i;
-            }
-            if let Some(i) = close {
-                self.close_tab(i);
-            }
-        });
+            None => {}
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1112,16 +1477,32 @@ impl App {
             }
             if icons::button(ui, Icon::Refresh, 30.0, false, true, "Refresh (F5)").clicked() {
                 self.tab().reload(ctx);
-                self.drives = shell::drives();
+                self.refresh_drives();
+                self.dirs.invalidate();
             }
             ui.add_space(8.0);
-            let right_w = 620.0;
-            let addr_w = (ui.available_width() - right_w).max(200.0);
+            // A narrow window folds the less used buttons into a "more" menu
+            // so nothing is cut off (hunt A A8).
+            let narrow = ui.available_width() < 1000.0;
+            let (right_w, search_w) = if narrow { (300.0, 170.0) } else { (620.0, 240.0) };
+            let addr_w = (ui.available_width() - right_w).max(120.0);
             self.address_bar(ui, ctx, addr_w);
             ui.add_space(8.0);
-            self.search_box(ui, ctx, 240.0);
+            self.search_box(ui, ctx, search_w);
             ui.add_space(6.0);
             let v = self.settings.view;
+            if narrow {
+                if icons::button(ui, Icon::Grid, 30.0, v == ViewMode::Grid, true, "Thumbnails").clicked() {
+                    self.settings.view = ViewMode::Grid;
+                    self.save_soon();
+                }
+                if icons::button(ui, Icon::List, 30.0, v == ViewMode::Details, true, "Details").clicked() {
+                    self.settings.view = ViewMode::Details;
+                    self.save_soon();
+                }
+                self.toolbar_more(ui);
+                return;
+            }
             if icons::button(ui, Icon::Grid, 30.0, v == ViewMode::Grid, true, "Thumbnails").clicked() {
                 self.settings.view = ViewMode::Grid;
                 self.save_soon();
@@ -1162,6 +1543,41 @@ impl App {
         });
     }
 
+    /// The toolbar's "more" menu in a narrow window: the buttons that don't fit.
+    fn toolbar_more(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(RichText::new("…").size(16.0), |ui| {
+            let mut hidden = self.settings.show_hidden;
+            if ui.checkbox(&mut hidden, "Show hidden items").changed() {
+                self.settings.show_hidden = hidden;
+                for t in &mut self.tabs {
+                    t.refilter(hidden);
+                }
+                self.save_soon();
+            }
+            let mut pane = self.settings.preview_pane;
+            if ui.checkbox(&mut pane, "Preview pane").changed() {
+                self.settings.preview_pane = pane;
+                self.save_soon();
+            }
+            if ui.button("What's using space here").clicked() {
+                if self.tab_ref().view == TabView::Space {
+                    self.tab().view = TabView::Files;
+                } else if let Some(d) = self.current_dir().or_else(|| self.drives.first().map(|d| d.mount.clone())) {
+                    self.actions.push(Action::Analyze(d));
+                }
+                ui.close_menu();
+            }
+            if ui.button("Feedback (F1)").clicked() {
+                self.feedback.load();
+                self.feedback.open = !self.feedback.open;
+                ui.close_menu();
+            }
+            ui.label(RichText::new("Themes: View → Theme").color(self.theme.text_faint).small());
+        })
+        .response
+        .on_hover_text("More");
+    }
+
     /// Folder insights on or off (they live in the right pane, so turning
     /// them on shows the pane too).
     pub fn toggle_insights(&mut self) {
@@ -1180,7 +1596,7 @@ impl App {
         } else {
             s.key = k;
             // Dates and sizes read best biggest/newest first.
-            s.descending = matches!(k, crate::entries::SortKey::Modified | crate::entries::SortKey::Size);
+            s.descending = matches!(k, crate::entries::SortKey::Modified | crate::entries::SortKey::Size | crate::entries::SortKey::Created);
         }
         let (s, h) = (self.settings.sort, self.settings.show_hidden);
         for t in &mut self.tabs {
@@ -1221,7 +1637,9 @@ impl App {
         child.spacing_mut().item_spacing.x = 0.0;
         let loc = self.tab_ref().loc.clone();
         let mut crumbs: Vec<(String, Location)> = vec![("This PC".into(), Location::Computer)];
-        if let Location::Folder(p) = &loc {
+        // A search of every drive sits under This PC, not the folder it was typed in.
+        let all_drives = self.tab_ref().search.as_ref().is_some_and(|s| s.everywhere);
+        if let (Location::Folder(p), false) = (&loc, all_drives) {
             crumbs.extend(entries::crumbs(p).into_iter().map(|(l, p)| (l, Location::Folder(p))));
         }
         if let Some(s) = &self.tab_ref().search {
@@ -1319,7 +1737,7 @@ impl App {
                 (Icon::Videos, "Videos", dirs::video_dir()),
             ];
             for (icon, label, p) in places {
-                let Some(p) = p.filter(|p| p.is_dir()) else { continue };
+                let Some(p) = p.filter(|p| self.dirs.is_dir(p)) else { continue };
                 let on = cur.folder() == Some(&p);
                 let r = side_item(ui, &th, icon, label, on, None);
                 self.side_item_actions(&r, &p);
@@ -1341,7 +1759,7 @@ impl App {
                 let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
                 let on = cur.folder() == Some(&p);
                 let r = side_item(ui, &th, Icon::Star, &label, on, None);
-                let r = if p.is_dir() { r } else { r.on_hover_text("This folder isn't there right now (drive unplugged?)") };
+                let r = if self.dirs.is_dir(&p) { r } else { r.on_hover_text("This folder isn't there right now (drive unplugged?)") };
                 if r.drag_started() {
                     r.dnd_set_drag_payload(SideDrag(i));
                 }
@@ -1399,7 +1817,7 @@ impl App {
                 let on = cur.folder() == Some(&d.mount);
                 let used = 1.0 - d.free as f32 / d.total.max(1) as f32;
                 let r = side_item(ui, &th, Icon::Drive, &d.label, on, Some(used));
-                let r = r.on_hover_text(format!("{} free of {}", human_size(d.free), human_size(d.total)));
+                let r = r.on_hover_text(format!("{}\n{} free of {}", d.label, human_size(d.free), human_size(d.total)));
                 self.side_item_actions(&r, &d.mount);
             }
             ui.add_space(8.0);
@@ -1549,20 +1967,21 @@ impl App {
         let ctx = (*self.repaint).clone();
         if replace {
             self.tabs.clear();
+            self.tab_pins = 0;
         }
         let mut first = None;
-        for p in g.paths.iter().filter(|p| p.is_dir()) {
+        for p in g.paths.iter().filter(|p| self.dirs.is_dir(p)) {
             if let Some(i) = self.tabs.iter().position(|t| t.loc.folder() == Some(p.as_path())) {
                 first.get_or_insert(i);
                 continue;
             }
-            let mut t = Tab::new(Location::Folder(p.clone()));
+            let mut t = Tab::new(Location::Folder(p.clone())).sorted_by(self.settings.sort);
             t.reload(&ctx);
             self.tabs.push(t);
             first.get_or_insert(self.tabs.len() - 1);
         }
         if self.tabs.is_empty() {
-            let mut t = Tab::new(Location::Computer);
+            let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
             t.reload(&ctx);
             self.tabs.push(t);
         }
@@ -1603,14 +2022,12 @@ impl App {
         ui.horizontal(|ui| {
             let t = &self.tabs[self.active];
             let n = t.visible.len();
-            let sel = t.selected_entries();
+            let sel = t.selection_stats();
             let mut parts = vec![format!("{n} item{}", if n == 1 { "" } else { "s" })];
-            if !sel.is_empty() {
-                let bytes: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-                let files = sel.iter().filter(|e| !e.is_dir).count();
-                let mut s = format!("{} selected", sel.len());
-                if files > 0 {
-                    s.push_str(&format!("  ·  {}", human_size(bytes)));
+            if sel.count > 0 {
+                let mut s = format!("{} selected", sel.count);
+                if sel.files > 0 {
+                    s.push_str(&format!("  ·  {}", human_size(sel.bytes)));
                 }
                 parts.push(s);
             }
@@ -1630,7 +2047,7 @@ impl App {
                 if let Some(w) = crate::agentcopy::buttons(ui, th.text_faint) {
                     let shown: Vec<&Entry> = t.visible.iter().filter_map(|&i| t.entries.get(i)).collect();
                     let done = s.done.load(std::sync::atomic::Ordering::Relaxed);
-                    let scope = if self.sui.everywhere { None } else { s.origin.as_deref().or(t.loc.folder()) };
+                    let scope = if s.everywhere { None } else { s.origin.as_deref().or(t.loc.folder()) };
                     let c = crate::agentcopy::search_results(&s.query, scope, &shown, shown.len(), done);
                     copied = Some(crate::agentcopy::copy(ui.ctx(), &c, w));
                 }
@@ -1660,11 +2077,62 @@ impl App {
         }
     }
 
+    /// Closing while files are being copied: ask first, and let the jobs
+    /// clean up after themselves (a half-copied file mustn't stay behind
+    /// looking finished).
+    fn closing(&mut self, ctx: &egui::Context) {
+        let wants = ctx.input(|i| i.viewport().close_requested());
+        let (next, act) = close_step(self.quit, wants, !self.jobs.is_empty());
+        self.quit = next;
+        match act {
+            CloseAct::Nothing => {}
+            CloseAct::Hold => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                // Closed from the taskbar: bring the question into view.
+                if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            CloseAct::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+        if self.quit == Quit::Stopping {
+            // Also the ones that started meanwhile.
+            for j in &self.jobs {
+                j.request_cancel();
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         let th = self.theme;
+        if self.quit == Quit::Asking {
+            modal(ctx, &th, "quit", |ui| {
+                ui.heading("Stop and close?");
+                ui.add_space(6.0);
+                ui.label("trees is still working on your files. If you close now, it stops and removes the unfinished copy of the item it's on. Items already finished stay where they are.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Stop and close").color(Color32::WHITE)).fill(th.danger)).clicked() {
+                        self.quit = Quit::Stopping;
+                    }
+                    if ui.button("Keep working").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.quit = Quit::No;
+                        crate::update::dont_restart();
+                    }
+                });
+            });
+            if self.quit == Quit::Stopping {
+                self.toast("Stopping…");
+                ctx.request_repaint();
+            }
+            return;
+        }
         // A copy/move hit an existing name: ask, as Explorer does.
         if let Some(j) = self.jobs.iter().find(|j| j.pending_conflict().is_some()).cloned() {
             let (src, dst) = j.pending_conflict().unwrap();
+            let for_good = j.replace_is_permanent();
             modal(ctx, &th, "conflict", |ui| {
                 ui.heading("Replace or skip?");
                 ui.add_space(6.0);
@@ -1676,13 +2144,19 @@ impl App {
                 let info = |p: &Path| Entry::from_path(p).map(|e| format!("{} · {}", if e.is_dir { "folder".into() } else { human_size(e.size) }, entries::human_time(e.modified))).unwrap_or_default();
                 ui.label(RichText::new(format!("New:       {}", info(&src))).small());
                 ui.label(RichText::new(format!("Existing:  {}", info(&dst))).small());
+                if for_good {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("The Recycle Bin can't take the existing item here. Replacing it deletes it for good, and this can't be undone.").color(th.danger));
+                }
                 ui.add_space(8.0);
-                let mut all = ui.ctx().data_mut(|d| *d.get_temp_mut_or(egui::Id::new("conflict-all"), false));
+                // Its own tick for deleting for good: never carried over from Replace.
+                let all_id = egui::Id::new(("conflict-all", for_good));
+                let mut all = ui.ctx().data_mut(|d| *d.get_temp_mut_or(all_id, false));
                 ui.checkbox(&mut all, "Do this for all remaining conflicts");
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("conflict-all"), all));
+                ui.ctx().data_mut(|d| d.insert_temp(all_id, all));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Replace").color(Color32::WHITE)).fill(th.accent)).clicked() {
+                    if !for_good && ui.add(egui::Button::new(RichText::new("Replace").color(Color32::WHITE)).fill(th.accent)).clicked() {
                         j.answer(Conflict::Replace, all);
                     }
                     if ui.button("Keep both").clicked() {
@@ -1690,6 +2164,10 @@ impl App {
                     }
                     if ui.button("Skip").clicked() {
                         j.answer(Conflict::Skip, all);
+                    }
+                    // Not where "Replace" was, so a double click can't hit it.
+                    if for_good && ui.add(egui::Button::new(RichText::new("Replace permanently").color(Color32::WHITE)).fill(th.danger)).clicked() {
+                        j.answer(Conflict::ReplacePermanently, all);
                     }
                     if ui.button("Cancel").clicked() {
                         j.request_cancel();
@@ -1796,6 +2274,13 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Typed letters that should jump to a name (type-ahead). A lone M is the
+/// hover-mute key only while a hover preview is playing (hunt A A6: it used
+/// to block every name starting with M).
+pub fn type_ahead_takes(text: &str, hover_playing: bool) -> bool {
+    !text.is_empty() && !text.contains(' ') && !(hover_playing && text.len() == 1 && "mM".contains(text))
+}
+
 fn ctx_copy_mcp(ctx: &egui::Context) {
     ctx.copy_text(crate::claude::mcp_add_command());
 }
@@ -1829,7 +2314,11 @@ fn side_item(ui: &mut egui::Ui, th: &Theme, icon: Icon, label: &str, on: bool, b
     }
     let ir = egui::Rect::from_min_size(rect.min + vec2(8.0, 6.0), vec2(16.0, 16.0));
     icons::paint(ui.painter(), ir, icon, if on { th.accent } else { th.text_weak });
-    ui.painter().text(egui::pos2(rect.left() + 32.0, rect.top() + 14.0), egui::Align2::LEFT_CENTER, truncate(label, 24), egui::FontId::proportional(13.0), th.text);
+    // Use the whole width before cutting, and keep a drive's "(X:)" (BUGS-wed #2).
+    let font = egui::FontId::proportional(13.0);
+    let room = rect.width() - 32.0 - 6.0;
+    let shown = ui.fonts(|f| crate::textfit::elide_keep_letter(label, room, |s| f.layout_no_wrap(s.to_string(), font.clone(), th.text).size().x));
+    ui.painter().text(egui::pos2(rect.left() + 32.0, rect.top() + 14.0), egui::Align2::LEFT_CENTER, shown, font, th.text);
     if let Some(f) = bar {
         let br = egui::Rect::from_min_size(egui::pos2(rect.left() + 32.0, rect.top() + 26.0), vec2(rect.width() - 44.0, 5.0));
         ui.painter().rect_filled(br, CornerRadius::same(3), th.line);
@@ -1861,12 +2350,35 @@ pub fn modal(ctx: &egui::Context, th: &Theme, id: &str, add: impl FnOnce(&mut eg
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // The watchdog notes a frame that runs past 5 s (crashlog.rs).
+        let _frame = crate::crashlog::Frame::begin();
         self.now = ctx.input(|i| i.time);
+        if self.now - self.crash_state_at > 0.5 {
+            self.crash_state_at = self.now;
+            crate::crashlog::set_state(self.crash_state());
+        }
         if self.hwnd == 0 {
             self.hwnd = App::hwnd_from(frame);
         }
+        // A native context menu runs its own modal loop. It opens at the
+        // start of a frame once the frames showing the new selection are on
+        // screen, and the window repaints as soon as it closes so selection,
+        // side panel, status and whatever was picked show without waiting for
+        // the mouse to move.
+        let (run, left) = menu_step(self.menu_pending.take());
+        self.menu_pending = left;
+        if let Some(a) = run {
+            self.apply(a, ctx);
+            ctx.request_repaint();
+        } else if self.menu_pending.is_some() {
+            ctx.request_repaint();
+        }
         self.feedback.load();
         self.poll(ctx);
+        self.closing(ctx);
+        // A question or a menu that's up when the frame starts has the keys:
+        // Enter mustn't also open the files behind it, nor Esc drop a search.
+        let asking = self.confirm.is_some() || self.fallback.is_some() || self.quit == Quit::Asking || self.jobs.iter().any(|j| j.pending_conflict().is_some()) || crate::share::pairing().is_some() || crate::share::first_offer().is_some();
         self.share_tick(ctx);
         self.players(frame);
         let th = self.theme;
@@ -1884,14 +2396,20 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(12, 4)).stroke(Stroke::new(1.0_f32, th.line))).show(ctx, |ui| {
             self.status_bar(ui);
         });
+        // In a small window the side panels give way to the file list (hunt
+        // A A8); a width squeezed that way isn't saved, so it comes back.
+        let screen_w = ctx.screen_rect().width();
+        let side_max = (screen_w * 0.24).clamp(150.0, 360.0);
+        let pane_max = (screen_w * 0.32).clamp(240.0, 640.0);
         let side = egui::SidePanel::left("sidebar")
             .resizable(true)
             .default_width(self.settings.sidebar_width)
-            .width_range(150.0..=360.0)
+            .width_range(150.0..=side_max)
             .frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin::symmetric(8, 4)))
             .show(ctx, |ui| self.sidebar(ui));
         let sw = side.response.rect.width();
-        if (sw - self.settings.sidebar_width).abs() > 1.0 {
+        let squeezed = |w: f32, max: f32, full: f32, saved: f32| max < full && w >= max - 1.0 && saved > w;
+        if (sw - self.settings.sidebar_width).abs() > 1.0 && !squeezed(sw, side_max, 360.0, self.settings.sidebar_width) {
             self.settings.sidebar_width = sw;
             self.save_soon();
         }
@@ -1900,11 +2418,11 @@ impl eframe::App for App {
             let pane = egui::SidePanel::right("pane")
                 .resizable(true)
                 .default_width(self.settings.pane_width)
-                .width_range(240.0..=640.0)
+                .width_range(240.0..=pane_max)
                 .frame(egui::Frame::new().fill(th.panel).inner_margin(egui::Margin::same(14)))
                 .show(ctx, |ui| self.preview_pane(ui, ctx));
             let pw = pane.response.rect.width();
-            if (pw - self.settings.pane_width).abs() > 1.0 {
+            if (pw - self.settings.pane_width).abs() > 1.0 && !squeezed(pw, pane_max, 640.0, self.settings.pane_width) {
                 self.settings.pane_width = pw;
                 self.save_soon();
             }
@@ -1923,6 +2441,7 @@ impl eframe::App for App {
         self.estimate_window(ctx);
         self.info_card(ctx);
         self.fallback_menu(ctx);
+        self.menu_prefs_window(ctx);
         self.tag_picker(ctx);
         self.dialogs(ctx);
         self.help_windows(ctx);
@@ -1949,24 +2468,50 @@ impl eframe::App for App {
             None => {}
         }
         self.feedback.tick(self.now);
-        self.keyboard(ctx);
+        if !asking {
+            self.keyboard(ctx);
+        }
         self.settle_hover(ctx);
         // Files dropped onto the window from other apps: copy them here.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !dropped.is_empty() {
+        // Files dragged out and let go back over trees: that's a cancelled
+        // drag, not a request to copy them next to themselves.
+        let own = self.dragged_out.as_ref().is_some_and(|(out, at)| at.elapsed().as_secs_f32() < 3.0 && dropped.iter().all(|p| out.contains(p)));
+        if !dropped.is_empty() && !own {
             if let Some(dir) = self.current_dir() {
                 self.jobs.push(fileops::start(OpKind::Copy, dropped, Some(dir)));
             }
         }
         for a in std::mem::take(&mut self.actions) {
+            if is_native_menu(&a) {
+                // Not now: see menu_step.
+                self.menu_pending = Some((a, MENU_WAIT_FRAMES));
+                ctx.request_repaint();
+                continue;
+            }
             self.apply(a, ctx);
         }
         self.folders.end_frame();
         crate::surface::end_frame(frame.gl().map(|g| &**g));
     }
 
+    /// After a drag out to another app, Windows' drag loop swallowed the
+    /// mouse-up, so egui would think the button is still held (the next click
+    /// would start a drag). Hand it the release before anything else.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if std::mem::take(&mut self.drag_release) {
+            let pos = raw.events.iter().find_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).unwrap_or(egui::Pos2::ZERO);
+            raw.events.insert(0, egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: raw.modifiers });
+            // Then where the pointer is now (outside, usually); later moves in this batch put it back.
+            raw.events.insert(1, egui::Event::PointerGone);
+        }
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.settings.tabs = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+        if !self.settings.keep_saved_tabs {
+            self.settings.pinned_tabs = self.tabs[..self.tab_pins.min(self.tabs.len())].iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+        }
+        self.settings.tabs = self.settings.tabs_on_exit(self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect());
         self.settings.save();
         self.feedback.save();
         crate::share::shutdown();
@@ -1979,5 +2524,101 @@ impl eframe::App for App {
         if let Some(p) = &mut self.pane_player {
             p.stop();
         }
+    }
+}
+
+/// Where closing the window stands while file jobs run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Quit {
+    #[default]
+    No,
+    /// The question is up.
+    Asking,
+    /// "Stop and close": the jobs are winding down.
+    Stopping,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAct {
+    Nothing,
+    /// Don't close yet.
+    Hold,
+    Close,
+}
+
+fn close_step(q: Quit, wants: bool, working: bool) -> (Quit, CloseAct) {
+    match (q, wants, working) {
+        // Nothing (left) to wait for.
+        (_, true, false) => (Quit::No, CloseAct::Nothing),
+        (Quit::Stopping, false, false) => (Quit::No, CloseAct::Close),
+        (Quit::Asking, false, false) => (Quit::No, CloseAct::Nothing),
+        // Closed again while a stuck job (a dead share) winds down: let go.
+        (Quit::Stopping, true, true) => (Quit::No, CloseAct::Nothing),
+        (_, true, true) => (Quit::Asking, CloseAct::Hold),
+        (q, false, _) => (q, CloseAct::Nothing),
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn closing_waits_for_file_jobs() {
+        use CloseAct::*;
+        assert_eq!(close_step(Quit::No, true, false), (Quit::No, Nothing), "idle: just closes");
+        assert_eq!(close_step(Quit::No, true, true), (Quit::Asking, Hold));
+        assert_eq!(close_step(Quit::Asking, false, true), (Quit::Asking, Nothing));
+        assert_eq!(close_step(Quit::Asking, false, false), (Quit::No, Nothing), "finished while asking: stays open");
+        assert_eq!(close_step(Quit::Stopping, false, true), (Quit::Stopping, Nothing));
+        assert_eq!(close_step(Quit::Stopping, true, true), (Quit::No, Nothing), "closing again insists");
+        assert_eq!(close_step(Quit::Stopping, false, false), (Quit::No, Close));
+        assert_eq!(close_step(Quit::No, false, true), (Quit::No, Nothing));
+    }
+}
+
+#[cfg(test)]
+mod menu_wait_tests {
+    use super::*;
+
+    #[test]
+    fn native_menus_wait_other_actions_do_not() {
+        assert!(is_native_menu(&Action::NativeMenu { extended: false, ours: true }));
+        assert!(is_native_menu(&Action::BackgroundNative { extended: true }));
+        assert!(!is_native_menu(&Action::Open(PathBuf::from("a"))));
+        // trees' own menu is drawn by egui: no wait, no modal loop.
+        assert!(!is_native_menu(&Action::ContextMenu { extended: false }));
+        assert!(!is_native_menu(&Action::BackgroundMenu { extended: false }));
+        assert!(!is_native_menu(&Action::DragOut(vec![PathBuf::from("a")])));
+    }
+
+    #[test]
+    fn right_click_opens_trees_menu_unless_asked_for_windows() {
+        // BUGS-wed #6: trees' own (themed) menu is the default.
+        assert!(!right_click_opens_native(false, false));
+        // Alt+right-click: the Windows menu with its extended verbs.
+        assert!(right_click_opens_native(false, true));
+        // The setting brings back the 0.4.0 behaviour.
+        assert!(right_click_opens_native(true, false));
+    }
+
+    #[test]
+    fn menu_opens_after_the_wait_frames() {
+        // Queued at the end of the right-click frame.
+        let mut pending = Some(("menu", MENU_WAIT_FRAMES));
+        let mut frames = 0;
+        loop {
+            let (run, left) = menu_step(pending.take());
+            pending = left;
+            if let Some(a) = run {
+                assert_eq!(a, "menu");
+                break;
+            }
+            frames += 1;
+            assert!(frames < 10, "menu never opened");
+        }
+        assert_eq!(frames, MENU_WAIT_FRAMES as usize);
+        assert!(MENU_WAIT_FRAMES >= 1, "the new selection must be painted before the menu opens");
+        assert_eq!(menu_step::<&str>(None), (None, None));
     }
 }

@@ -7,7 +7,7 @@ use super::*;
 use crate::eggs;
 use crate::labels;
 use crate::query::{self, Query};
-use crate::search::{LabelSet, Matcher};
+use crate::search::Matcher;
 
 /// Search box state for the session.
 #[derive(Default)]
@@ -21,46 +21,77 @@ pub struct SearchUi {
     pub popup: Option<egui::Rect>,
     /// The Easter egg banner was closed (this session; the theme stays).
     pub egg_note_hidden: bool,
+    /// The tab and place `everywhere` was last set for (hunt A B11: the
+    /// scope used to stick to every later search in other folders and tabs).
+    pub scope_at: Option<(usize, Location)>,
+}
+
+impl SearchUi {
+    /// The box moved to another tab or place: the scope goes back to "here
+    /// and below", or to what that tab's own search used.
+    /// `search_everywhere`: the scope of the tab's typed search, if it has one.
+    pub fn follow(&mut self, active: usize, loc: &Location, search_everywhere: Option<bool>) {
+        if self.scope_at.as_ref().is_some_and(|(a, l)| *a == active && l == loc) {
+            return;
+        }
+        self.everywhere = search_everywhere.unwrap_or(false);
+        self.scope_at = Some((active, loc.clone()));
+    }
 }
 
 const BOX_ID: &str = "search-box";
 
 impl App {
-    /// The matcher for what's typed: tags, people and favourites looked up
-    /// in the shared label store first.
-    pub fn search_matcher(&self, text: &str) -> Matcher {
+    /// The matcher for what's typed. Tag and person names are matched to the
+    /// lists already in memory; their files are found once the search runs.
+    fn search_matcher(&self, text: &str) -> Matcher {
         let q = Query::parse(text, crate::folderinfo::now_secs());
         if !q.needs_labels() {
             return Matcher::from_query(q);
         }
-        let mut sets: Vec<LabelSet> = Vec::new();
-        let set = |paths: Vec<PathBuf>| -> LabelSet { Arc::new(paths.into_iter().collect()) };
-        for t in &q.tags {
-            let want = labels::fold(t);
-            let found = self.labels.tags.iter().find(|(tag, _)| labels::fold(&tag.name) == want).or_else(|| self.labels.tags.iter().find(|(tag, _)| labels::fold(&tag.name).starts_with(&want)));
-            sets.push(match found {
-                Some((tag, _)) => set(self.labels.files_for(&LabelQuery::Tag(tag.id, tag.name.clone()))),
-                None => set(Vec::new()),
+        let want = self.label_queries(&q.tags, &q.people, q.fav);
+        let unwanted = self.label_queries(&q.not_tags, &q.not_people, q.not_fav);
+        // The store and the disk are read on the search's own thread.
+        Matcher::from_query(q).with_lookup(Box::new(move |cancel| tags::label_sets(&labels::db_path(), &want, &unwanted, cancel)))
+    }
+
+    /// Tag and person names (a prefix will do) as label-store lookups; an
+    /// unknown name is id -1, which holds no files.
+    fn label_queries(&self, tags: &[String], people: &[String], fav: bool) -> Vec<LabelQuery> {
+        let mut want: Vec<LabelQuery> = Vec::new();
+        for t in tags {
+            let f = labels::fold(t);
+            let found = self.labels.tags.iter().find(|(tag, _)| labels::fold(&tag.name) == f).or_else(|| self.labels.tags.iter().find(|(tag, _)| labels::fold(&tag.name).starts_with(&f)));
+            want.push(match found {
+                Some((tag, _)) => LabelQuery::Tag(tag.id, tag.name.clone()),
+                None => LabelQuery::Tag(-1, String::new()),
             });
         }
-        for p in &q.people {
-            let want = labels::fold(p);
-            let found = self.labels.people.iter().find(|(_, n, _)| labels::fold(n) == want).or_else(|| self.labels.people.iter().find(|(_, n, _)| labels::fold(n).starts_with(&want)));
-            sets.push(match found {
-                Some((id, n, _)) => set(self.labels.files_for(&LabelQuery::Person(*id, n.clone()))),
-                None => set(Vec::new()),
+        for p in people {
+            let f = labels::fold(p);
+            let found = self.labels.people.iter().find(|(_, n, _)| labels::fold(n) == f).or_else(|| self.labels.people.iter().find(|(_, n, _)| labels::fold(n).starts_with(&f)));
+            want.push(match found {
+                Some((id, n, _)) => LabelQuery::Person(*id, n.clone()),
+                None => LabelQuery::Person(-1, String::new()),
             });
         }
-        if q.fav {
-            sets.push(set(self.labels.files_for(&LabelQuery::Favorites)));
+        if fav {
+            want.push(LabelQuery::Favorites);
         }
-        Matcher::from_query(q).with_labels(sets)
+        want
     }
 
     fn start_typed_search(&mut self, ctx: &egui::Context) {
         let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
         let q = self.tab_ref().filter.trim().to_string();
         if q.is_empty() {
+            return;
+        }
+        let every_drive = self.sui.everywhere || self.tab_ref().loc.folder().is_none();
+        if every_drive && roots.is_empty() && self.drives_rx.is_some() {
+            // Just started: the drives aren't listed yet (one folder needs none).
+            self.search_due = Some(self.now + 0.1);
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
         let m = self.search_matcher(&q);
@@ -104,6 +135,9 @@ impl App {
         let focus = std::mem::take(&mut self.focus_search);
         let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
         let listing = self.tab_ref().search.as_ref().is_some_and(|s| s.listing);
+        let own_scope = self.tab_ref().search.as_ref().filter(|s| !s.listing).map(|s| s.everywhere);
+        let loc = self.tab_ref().loc.clone();
+        self.sui.follow(self.active, &loc, own_scope);
         let pc = self.tab_ref().loc == Location::Computer && !listing;
         let in_folder = self.tab_ref().loc.folder().is_some() && !listing;
         let everywhere = self.sui.everywhere || pc;
@@ -170,6 +204,10 @@ impl App {
         }
         if focus {
             resp.request_focus();
+            // Ctrl+F / F3 select what's there, so typing replaces it (hunt A B9).
+            let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+            st.store(ctx, id);
         }
         // Searching every drive: start listing them as soon as the box is
         // used, so the first search is quick too.
@@ -225,11 +263,14 @@ impl App {
         let tip = if listing {
             "Filters this list as you type. Filters like type:video or size:>1gb work too."
         } else if everywhere {
-            "Searches every drive as you type. Try type:video, size:>1gb, modified:<7d, tag:name, fav, in:folder, \"a phrase\", -word."
+            "Searches every drive as you type. Try type:video, size:>1gb, modified:<7d (m is minutes, mo is months), tag:name, fav, in:folder, \"a phrase\", -word."
         } else {
-            "Searches this folder and everything below it as you type. Try type:video, size:>1gb, modified:<7d, tag:name, fav, in:folder, \"a phrase\", -word."
+            "Searches this folder and everything below it as you type. Try type:video, size:>1gb, modified:<7d (m is minutes, mo is months), tag:name, fav, in:folder, \"a phrase\", -word."
         };
-        let resp = resp.on_hover_text(tip);
+        // Bug #4: the scope button sits inside the box, so the box counts
+        // as hovered too; over the button only the button's tip shows.
+        let over_scope = in_folder && ctx.pointer_hover_pos().is_some_and(|p| sr.contains(p));
+        let resp = if over_scope { resp } else { resp.on_hover_text(tip) };
 
         // The suggestions, under the box.
         let show = (resp.has_focus() || over_popup) && (!hints.is_empty() || in_folder);
@@ -359,5 +400,55 @@ impl App {
         let t = self.tab_ref();
         let folders: Vec<String> = if t.search.is_none() { t.entries.iter().filter(|e| e.is_dir).take(300).map(|e| e.name.clone()).collect() } else { Vec::new() };
         query::hints(text, &tags, &people, &folders, crate::folderinfo::now_secs())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_resets_when_the_box_moves() {
+        // Hunt A B11: Everywhere stuck to later searches in other folders and tabs.
+        let a = Location::Folder(PathBuf::from("/a"));
+        let b = Location::Folder(PathBuf::from("/b"));
+        let mut s = SearchUi::default();
+        s.follow(0, &a, None);
+        s.everywhere = true; // the scope button
+        s.follow(0, &a, Some(false)); // same place: kept, even while the old search shows
+        assert!(s.everywhere);
+        s.follow(0, &b, None);
+        assert!(!s.everywhere, "another folder: back to here and below");
+        s.everywhere = true;
+        s.follow(1, &b, None);
+        assert!(!s.everywhere, "another tab too");
+        s.follow(0, &a, Some(true));
+        assert!(s.everywhere, "a tab showing an everywhere search keeps that scope");
+    }
+
+    #[test]
+    fn type_ahead_can_start_with_m() {
+        // Hunt A A6.
+        assert!(type_ahead_takes("m", false));
+        assert!(type_ahead_takes("M", false));
+        assert!(!type_ahead_takes("m", true), "M mutes a playing hover preview");
+        assert!(type_ahead_takes("mo", true));
+        assert!(!type_ahead_takes("", false) && !type_ahead_takes(" ", false));
+    }
+
+    #[test]
+    fn a_search_shows_over_the_space_screen() {
+        // Hunt A B8: results stayed under "What's using space".
+        let d = std::env::temp_dir().join(format!("trees-searchbox-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut t = Tab::new(Location::Folder(d.clone()));
+        t.view = TabView::Space;
+        let ctx = egui::Context::default();
+        t.start_search("x".into(), Matcher::new("x"), false, &ctx, &[]);
+        assert_eq!(t.view, TabView::Files);
+        assert!(t.search.as_ref().is_some_and(|s| !s.everywhere));
+        t.start_search("x".into(), Matcher::new("x"), true, &ctx, &[d.clone()]);
+        assert!(t.search.as_ref().is_some_and(|s| s.everywhere), "kept per search for the breadcrumb");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

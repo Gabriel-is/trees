@@ -25,7 +25,7 @@ pub const CATEGORIES: &[(&str, &str, bool)] = &[
     ("system", "Windows & unscanned", false),
 ];
 
-pub const VIDEO_EXT: &[&str] = &["mkv", "mp4", "avi", "mov", "wmv", "m4v", "ts", "m2ts", "webm", "flv", "mpg", "mpeg", "vob", "3gp"];
+pub const VIDEO_EXT: &[&str] = &["mkv", "mp4", "avi", "mov", "wmv", "m4v", "ts", "mts", "m2ts", "webm", "flv", "mpg", "mpeg", "vob", "3gp"];
 const PHOTO_EXT: &[&str] = &["jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "tif", "tiff", "bmp", "raw", "cr2", "cr3", "nef", "arw", "dng", "psd"];
 const MUSIC_EXT: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "aiff", "aif", "wma", "alac", "als", "logicx", "mid", "midi"];
 const DOC_EXT: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "odt", "pages", "numbers", "key", "epub", "csv"];
@@ -61,8 +61,11 @@ pub fn marked_junk_dir(name_lower: &str) -> Option<&'static str> {
 pub fn skip_dir(path_lower: &str) -> bool {
     let p = path_lower.trim_end_matches('\\');
     // only at a drive root: x:\windows, x:\system volume information, x:\recovery …
-    if p.len() > 3 && p.as_bytes().get(1) == Some(&b':') && p[3..].find('\\').is_none() {
-        let top = &p[3..];
+    // `get(3..)`, not `[3..]`: byte 3 can sit inside a char ("c:é…").
+    if let (true, Some(top)) = (p.as_bytes().get(1) == Some(&b':'), p.get(3..).filter(|t| !t.is_empty())) {
+        if top.contains('\\') {
+            return false;
+        }
         return matches!(top, "windows" | "system volume information" | "recovery" | "$windows.~bt" | "$windows.~ws" | "$winreagent" | "config.msi" | "$sysreset" | "windows.old");
     }
     false
@@ -127,7 +130,8 @@ pub struct Rule {
 }
 
 /// Classify one file. `in_repo` is true inside any folder tree that has a `.git`.
-pub fn classify<'a>(path_lower: &str, name_lower: &str, games_drive: Option<char>, in_repo: bool, rules: &'a [Rule]) -> &'a str
+/// `ts_code`: a `.ts` / `.mts` that's TypeScript, not video (see `tsniff.rs`).
+pub fn classify<'a>(path_lower: &str, name_lower: &str, ts_code: bool, games_drive: Option<char>, in_repo: bool, rules: &'a [Rule]) -> &'a str
 where
     'static: 'a,
 {
@@ -144,7 +148,7 @@ where
     if in_repo {
         return "code";
     }
-    if is_video(ext) {
+    if is_video(ext) && !ts_code {
         if looks_tv(path_lower) {
             return "tv";
         }
@@ -233,7 +237,7 @@ mod tests {
     fn c(p: &str) -> String {
         let pl = p.to_lowercase();
         let name = pl.rsplit('\\').next().unwrap().to_string();
-        classify(&pl, &name, Some('s'), false, &[]).to_string()
+        classify(&pl, &name, false, Some('s'), false, &[]).to_string()
     }
 
     #[test]
@@ -262,18 +266,28 @@ mod tests {
     }
 
     #[test]
+    fn typescript_is_not_video() {
+        let c = |p: &str, code: bool| classify(p, p.rsplit('\\').next().unwrap(), code, None, false, &[]).to_string();
+        assert_eq!(c(r"d:\rec\news.ts", false), "video");
+        assert_eq!(c(r"d:\cam\clip.mts", false), "video");
+        assert_eq!(c(r"d:\stuff\app.ts", true), "other", "like a loose .js");
+        assert_eq!(c(r"d:\projects\x\app.ts", true), "code");
+        assert_eq!(c(r"c:\program files\app\main.ts", true), "apps");
+    }
+
+    #[test]
     fn private_folder_via_rule() {
         let rules = vec![Rule { contains: "\\private\\".into(), category: "private".into() }];
         let pl = r"e:\private\clip.mp4";
-        assert_eq!(classify(pl, "clip.mp4", None, false, &rules), "private");
+        assert_eq!(classify(pl, "clip.mp4", false, None, false, &rules), "private");
     }
 
     #[test]
     fn repo_and_rules_win() {
         let pl = r"f:\work\thing\video.mp4";
-        assert_eq!(classify(pl, "video.mp4", None, true, &[]), "code");
+        assert_eq!(classify(pl, "video.mp4", false, None, true, &[]), "code");
         let rules = vec![Rule { contains: "\\work\\".into(), category: "docs".into() }];
-        assert_eq!(classify(pl, "video.mp4", None, true, &rules), "docs");
+        assert_eq!(classify(pl, "video.mp4", false, None, true, &rules), "docs");
     }
 
     #[test]
@@ -298,8 +312,8 @@ mod tests {
         assert_eq!(norm("/home/X/Videos/A.mkv"), r"\home\x\videos\a.mkv");
         // Linux paths classify like Windows ones (and don't panic on non-ASCII).
         let pl = norm("/home/x/Movies/Héat (1995).mkv");
-        assert_eq!(classify(&pl, "héat (1995).mkv", None, false, &[]), "movies");
-        assert_eq!(classify(&norm("/é/pagefile.sys"), "pagefile.sys", None, false, &[]), "other");
+        assert_eq!(classify(&pl, "héat (1995).mkv", false, None, false, &[]), "movies");
+        assert_eq!(classify(&norm("/é/pagefile.sys"), "pagefile.sys", false, None, false, &[]), "other");
     }
 
     #[test]

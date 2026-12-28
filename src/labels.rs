@@ -19,6 +19,8 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 pub const KNOWN_VERSION: i64 = 1;
 const CHUNK: u64 = 64 * 1024;
+/// How stale `path_cache.seen` may get before a cache hit refreshes it (seconds).
+const SEEN_EVERY: i64 = 24 * 3600;
 
 /// `TOBE_SHARED_DIR`, else `%LOCALAPPDATA%\toBe\shared` (macOS: Application Support).
 pub fn shared_dir() -> PathBuf {
@@ -187,6 +189,18 @@ pub struct Face {
     pub person: Option<(i64, String)>,
 }
 
+/// Why [`Labels::hash_for`] won't read a file: it's in the cloud, not here.
+#[derive(Debug)]
+pub struct OnlineOnly(pub PathBuf);
+
+impl std::fmt::Display for OnlineOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is online only (in the cloud, not on this computer). Open it once to download it, then try again", self.0.display())
+    }
+}
+
+impl std::error::Error for OnlineOnly {}
+
 pub struct Labels {
     conn: Connection,
     read_only: bool,
@@ -237,6 +251,13 @@ impl Labels {
     pub fn read_only(&self) -> bool {
         self.read_only
     }
+
+    /// How long a statement waits for scrub's write lock before failing with BUSY.
+    pub fn set_busy_timeout(&self, ms: u64) -> Result<()> {
+        self.conn.busy_timeout(std::time::Duration::from_millis(ms))?;
+        Ok(())
+    }
+
 
     /// Files and folders on disk now carrying tag `id` (folders are tagged by path).
     pub fn files_with_tag(&self, id: i64) -> Vec<PathBuf> {
@@ -289,15 +310,25 @@ impl Labels {
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
         let key = norm_path(path);
-        let cached: Option<String> = self
+        let cached: Option<(String, i64)> = self
             .conn
-            .query_row("SELECT h FROM path_cache WHERE path=?1 AND size=?2 AND mtime=?3", params![key, size, mtime], |r| r.get(0))
+            .query_row("SELECT h, seen FROM path_cache WHERE path=?1 AND size=?2 AND mtime=?3", params![key, size, mtime], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        if let Some(h) = cached {
-            if !self.read_only {
-                let _ = self.conn.execute("UPDATE path_cache SET seen=?2 WHERE path=?1", params![key, unix_s()]);
+        if let Some((h, seen)) = cached {
+            // `seen` only feeds scrub's cache pruning, so a day's precision is
+            // plenty: a cache hit stays a pure read (no write lock to wait for
+            // while scrub is writing) unless the row is more than a day old.
+            let now = unix_s();
+            if !self.read_only && now - seen > SEEN_EVERY {
+                let _ = self.conn.execute("UPDATE path_cache SET seen=?2 WHERE path=?1", params![key, now]);
             }
             return Ok(h);
+        }
+        // Reading a cloud-only file (OneDrive Files On-Demand) would download
+        // it just to look up its labels: a hang on the network and space used
+        // on the drive (review H10). Cached hashes above still work.
+        if crate::fileops::is_cloud_only(&md) {
+            return Err(OnlineOnly(path.to_path_buf()).into());
         }
         let h = hash_file(path)?;
         if !self.read_only {

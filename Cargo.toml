@@ -1,7 +1,8 @@
 [package]
 name = "trees"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
+license = "AGPL-3.0-only"
 description = "A file explorer with live video previews and a disk-space map"
 
 [dependencies]
@@ -24,8 +25,9 @@ rusqlite = { version = "0.37", features = ["bundled"] }  # toBe shared label sto
 xxhash-rust = { version = "0.8", features = ["xxh3"] }      # x3s1 content hash for labels.db
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }  # compression estimates (small, pure Rust)
-tiny_http = "0.12"       # home-network sharing server (src/share/)
+ring = "0.17"            # sharing: pairing (X25519) and signed offers (HMAC); already used by rustls
 mdns-sd = "0.13"         # finds other trees on the home network (_trees._tcp)
+if-addrs = "0.13"        # this computer's own subnets: sharing answers only those (already used by mdns-sd)
 qrcode = { version = "0.14", default-features = false }  # phone link as a QR code
 getrandom = "0.2"        # share tokens and the pairing key
 
@@ -45,11 +47,16 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_Storage_EnhancedStorage",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Registry",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Controls",
   "Win32_Graphics_Dwm",
   "Win32_System_Performance",
   "Win32_System_Threading",
   "Win32_Security",
+  "Win32_NetworkManagement_IpHelper",   # which network this is (share/netid.rs)
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
 ] }
 
 [build-dependencies]

@@ -108,6 +108,7 @@ pub fn fake_entries(n: usize) -> Vec<Entry> {
                 hidden: false,
                 readonly: false,
                 is_link: false,
+                cloud: false,
                 ext,
             }
         })
@@ -268,6 +269,7 @@ mod tests {
             library: None,
             listing: false,
             origin: Some(PathBuf::from("/bench")),
+            everywhere: false,
         });
         let (mut worst, mut total) = (Duration::ZERO, Duration::ZERO);
         for chunk in all.chunks(1000) {

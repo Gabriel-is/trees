@@ -5,7 +5,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, RwLock};
 
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 
 pub const SERVICE: &str = "_trees._tcp.local.";
 
@@ -15,6 +15,10 @@ pub struct Device {
     pub name: String,
     pub addr: SocketAddr,
     pub fullname: String,
+    /// The id it announced (`id` in TXT); pairing is checked against it.
+    /// Anyone can announce anything, so this only says who to pair with or
+    /// challenge, never who it is.
+    pub peer_id: String,
 }
 
 static DEVICES: RwLock<Vec<Device>> = RwLock::new(Vec::new());
@@ -46,6 +50,12 @@ pub fn start() {
         return;
     }
     let Ok(daemon) = ServiceDaemon::new() else { return };
+    // Announce and listen only on the home-network interface, not on a VPN,
+    // a virtual switch or every other adapter.
+    if let Some(ip) = super::lan_ip() {
+        let _ = daemon.disable_interface(IfKind::All);
+        let _ = daemon.enable_interface(IfKind::Addr(ip));
+    }
     if let Ok(rx) = daemon.browse(SERVICE) {
         let _ = std::thread::Builder::new().name("share-mdns".into()).spawn(move || {
             while let Ok(ev) = rx.recv() {
@@ -77,11 +87,13 @@ fn handle(ev: ServiceEvent) {
             if ANNOUNCED.lock().ok().and_then(|a| a.clone()).as_deref() == Some(full.as_str()) {
                 return;
             }
-            let addrs: Vec<IpAddr> = info.get_addresses().iter().copied().filter(|ip| super::is_lan(*ip)).collect();
+            let home = super::lan_ip().map(|ip| super::subnets_of(ip, &super::local_subnets())).unwrap_or_default();
+            let addrs = home_addrs(info.get_addresses().iter().copied(), &home);
             let Some(ip) = addrs.iter().find(|a| a.is_ipv4()).or_else(|| addrs.first()).copied() else { return };
-            let name = info.get_property_val_str("name").unwrap_or("").trim().to_string();
-            let name = if name.is_empty() { full.split('.').next().unwrap_or("trees").to_string() } else { name.chars().take(40).collect() };
-            let dev = Device { id: id_for(&full), name, addr: SocketAddr::new(ip, info.get_port()), fullname: full };
+            let name = super::clean_label(info.get_property_val_str("name").unwrap_or(""), 40);
+            let name = if name.is_empty() { super::clean_label(full.split('.').next().unwrap_or("trees"), 40) } else { name };
+            let peer_id = info.get_property_val_str("id").unwrap_or("").trim().to_string();
+            let dev = Device { id: id_for(&full), name, addr: SocketAddr::new(ip, info.get_port()), fullname: full, peer_id };
             if let Ok(mut list) = DEVICES.write() {
                 list.retain(|d| d.fullname != dev.fullname);
                 list.push(dev);
@@ -96,15 +108,25 @@ fn handle(ev: ServiceEvent) {
     }
 }
 
-/// Announces this trees as `name` on `port` (replacing an earlier announce).
-pub fn announce(name: &str, port: u16) {
+/// The addresses of a found device that are on the home subnet (an
+/// announce can list a VPN or virtual-switch address too; those are never
+/// used). IPv4 first.
+pub fn home_addrs(addrs: impl IntoIterator<Item = IpAddr>, home: &[super::Subnet]) -> Vec<IpAddr> {
+    let mut v: Vec<IpAddr> = addrs.into_iter().filter(|ip| super::is_lan(*ip) && home.iter().any(|s| s.contains(*ip))).collect();
+    v.sort_by_key(|ip| !ip.is_ipv4());
+    v
+}
+
+/// Announces this trees as `name` on `port` with its pairing id (replacing
+/// an earlier announce).
+pub fn announce(name: &str, port: u16, id: &str) {
     start();
     unannounce();
     let Ok(d) = DAEMON.lock() else { return };
     let Some(daemon) = d.as_ref() else { return };
     let label: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect::<String>().to_lowercase();
     let host = format!("{}.local.", if label.is_empty() { "trees".to_string() } else { label });
-    let props = [("name", name), ("v", env!("CARGO_PKG_VERSION"))];
+    let props = [("name", name), ("v", env!("CARGO_PKG_VERSION")), ("id", id)];
     if let Ok(info) = ServiceInfo::new(SERVICE, name, &host, "", port, &props[..]) {
         let info = info.enable_addr_auto();
         let full = info.get_fullname().to_string();
@@ -122,5 +144,26 @@ pub fn unannounce() {
         if let Some(daemon) = d.as_ref() {
             let _ = daemon.unregister(&full);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::share::Subnet;
+
+    #[test]
+    fn found_devices_are_reached_only_on_the_home_subnet() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let home = [Subnet::new(ip("192.168.0.210"), 24)];
+        // A device announcing its VPN, WSL and home addresses: only home is used.
+        let got = home_addrs([ip("10.8.0.7"), ip("fe80::5"), ip("172.20.16.9"), ip("192.168.0.31")], &home);
+        assert_eq!(got, vec![ip("192.168.0.31")]);
+        // Nothing on the home subnet: the device can't be sent to.
+        assert!(home_addrs([ip("10.8.0.7"), ip("8.8.8.8")], &home).is_empty());
+        assert!(home_addrs([ip("192.168.0.31")], &[]).is_empty());
+        // IPv4 first when both are on home networks.
+        let both = [Subnet::new(ip("192.168.0.210"), 24), Subnet::new(ip("fe80::1"), 64)];
+        assert_eq!(home_addrs([ip("fe80::5"), ip("192.168.0.31")], &both), vec![ip("192.168.0.31"), ip("fe80::5")]);
     }
 }

@@ -40,7 +40,7 @@ pub fn offer_from(args: &Value, peer: IpAddr) -> Result<Offer, String> {
         return Err("not a trees share link".into());
     }
     let size = args["size"].as_u64().ok_or("`size` needed")?;
-    let from: String = args["from"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
+    let from = super::clean_label(args["from"].as_str().unwrap_or(""), 40);
     let from = if from.is_empty() { "Another computer".to_string() } else { from };
     let name = super::safe_name(args["name"].as_str().unwrap_or(""));
     Ok(Offer { id: super::links::new_token()[..12].to_string(), from, name, size, url: url.to_string() })
@@ -61,6 +61,8 @@ pub struct Transfer {
     /// Bytes in the part file so far.
     pub got: AtomicU64,
     pub cancel: AtomicBool,
+    /// Why it was stopped, if it wasn't the person.
+    why: Mutex<Option<String>>,
     running: AtomicBool,
     state: Mutex<TState>,
 }
@@ -76,7 +78,7 @@ impl Transfer {
     pub fn new(offer: Offer, dir: &Path) -> Arc<Transfer> {
         let part = part_path(dir, &offer);
         let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        Arc::new(Transfer { offer, part, dir: dir.to_path_buf(), got: AtomicU64::new(got), cancel: AtomicBool::new(false), running: AtomicBool::new(false), state: Mutex::new(TState::Running) })
+        Arc::new(Transfer { offer, part, dir: dir.to_path_buf(), got: AtomicU64::new(got), cancel: AtomicBool::new(false), why: Mutex::new(None), running: AtomicBool::new(false), state: Mutex::new(TState::Running) })
     }
 
     pub fn paused(offer: Offer, dir: &Path, why: &str) -> Arc<Transfer> {
@@ -89,7 +91,7 @@ impl Transfer {
         self.state.lock().map(|s| s.clone()).unwrap_or(TState::Paused("?".into()))
     }
 
-    fn set(&self, s: TState) {
+    pub(super) fn set(&self, s: TState) {
         if let Ok(mut x) = self.state.lock() {
             *x = s;
         }
@@ -97,6 +99,14 @@ impl Transfer {
 
     pub fn fraction(&self) -> f32 {
         if self.offer.size == 0 { 1.0 } else { (self.got.load(Ordering::Relaxed) as f64 / self.offer.size as f64).min(1.0) as f32 }
+    }
+
+    /// Stops it because of `why`; it can be resumed.
+    pub fn stop(&self, why: &str) {
+        if let Ok(mut w) = self.why.lock() {
+            *w = Some(why.to_string());
+        }
+        self.cancel.store(true, Ordering::SeqCst);
     }
 
     pub fn is_running(&self) -> bool {
@@ -152,12 +162,19 @@ pub fn start(t: Arc<Transfer>, hub: Arc<Hub>, on_end: impl FnOnce() + Send + 'st
         return;
     }
     t.cancel.store(false, Ordering::SeqCst);
+    if let Ok(mut w) = t.why.lock() {
+        *w = None;
+    }
     t.set(TState::Running);
     std::thread::Builder::new()
         .name("share-receive".into())
         .spawn(move || {
             let mut out = Err(String::new());
             for attempt in 0..3 {
+                // Stopped while waiting to try again.
+                if attempt > 0 && t.cancel.load(Ordering::SeqCst) {
+                    break;
+                }
                 out = run(&t, &hub);
                 match &out {
                     Ok(_) => break,
@@ -172,7 +189,10 @@ pub fn start(t: Arc<Transfer>, hub: Arc<Hub>, on_end: impl FnOnce() + Send + 'st
                     t.set(TState::Done(path));
                     hub.note(format!("Received {name} from {}", t.offer.from));
                 }
-                Err(e) => t.set(TState::Paused(if t.cancel.load(Ordering::SeqCst) { "Stopped".into() } else { e.trim_start_matches('!').to_string() })),
+                Err(e) => {
+                    let stopped = || t.why.lock().ok().and_then(|w| w.clone()).unwrap_or_else(|| "Stopped".into());
+                    t.set(TState::Paused(if t.cancel.load(Ordering::SeqCst) { stopped() } else { e.trim_start_matches('!').to_string() }))
+                }
             }
             t.running.store(false, Ordering::SeqCst);
             hub.repaint();
@@ -190,12 +210,16 @@ fn run(t: &Transfer, hub: &Hub) -> Result<PathBuf, String> {
         Plan::Complete => return super::finish_part(&t.part, &t.dir, &t.offer.name).map_err(|e| format!("!couldn't save: {e}")),
         Plan::From(n) => n,
     };
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout_read(Duration::from_secs(30)).build();
+    // Hold the space for the rest, next to other receives and uploads.
+    let mut held = hub.reserve(total - from).ok_or_else(|| format!("!not enough free space in Downloads for {}", crate::entries::human_size(total - from)))?;
+    // No redirects: the file comes from the device that offered it or not at all.
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(6)).timeout_read(Duration::from_secs(30)).build();
     let mut req = agent.get(&t.offer.url);
     if from > 0 {
         req = req.set("Range", &format!("bytes={from}-"));
     }
     let resp = match req.call() {
+        Ok(r) if (300..400).contains(&r.status()) => return Err("!the other computer pointed somewhere else; stopped".into()),
         Ok(r) => r,
         Err(ureq::Error::Status(404, _)) => return Err("!the link ran out or was taken back".into()),
         Err(ureq::Error::Status(416, _)) => {
@@ -229,7 +253,13 @@ fn run(t: &Transfer, hub: &Hub) -> Result<PathBuf, String> {
                 return Err(format!("the connection dropped: {e}"));
             }
         };
+        // Stopped while this was on its way: not even that is written.
+        if t.cancel.load(Ordering::SeqCst) {
+            let _ = f.flush();
+            return Err("!Stopped".into());
+        }
         f.write_all(&buf[..n]).map_err(|e| format!("!can't write in Downloads: {e}"))?;
+        held.wrote(n as u64);
         at += n as u64;
         t.got.store(at, Ordering::Relaxed);
         if shown.elapsed() > Duration::from_millis(150) {
@@ -257,7 +287,12 @@ pub fn save_unfinished(cfg: &Path, list: &[Offer]) {
     }
     let _ = std::fs::create_dir_all(cfg);
     if let Ok(t) = serde_json::to_string_pretty(list) {
-        let _ = std::fs::write(file, t);
+        // Write beside it, then swap in: a crash or the installer closing
+        // trees mid-write never leaves a cut-off list.
+        let tmp = cfg.join(format!("{UNFINISHED}.tmp"));
+        if std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -301,6 +336,13 @@ mod tests {
         assert!(offer_from(&not_link, peer).is_err());
         let no_size = serde_json::json!({"name": "a", "url": format!("http://192.168.1.7:47640/s/{t}/file")});
         assert!(offer_from(&no_size, peer).is_err());
+        // Hunt B S6: names and sender names can't reorder what the prompt shows.
+        let spoof = serde_json::json!({"from": "Mac\u{202E}inim", "name": "photo\u{202E}gpj.exe", "size": 1, "url": format!("http://192.168.1.7:47640/s/{t}/file")});
+        let o = offer_from(&spoof, peer).unwrap();
+        assert_eq!(o.name, "photogpj.exe");
+        assert_eq!(o.from, "Macinim");
+        let blank = serde_json::json!({"from": "\u{200B}\u{202E}", "name": "a", "size": 1, "url": format!("http://192.168.1.7:47640/s/{t}/file")});
+        assert_eq!(offer_from(&blank, peer).unwrap().from, "Another computer");
     }
 
     #[test]
@@ -340,12 +382,82 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The network changed: a running receive pauses, says why, keeps what it
+    /// has and can be resumed.
+    #[test]
+    fn a_network_change_pauses_a_running_receive() {
+        let dir = test_dir("moved");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        // A sender that never stops sending.
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = c.read(&mut buf);
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n");
+            while c.write_all(&buf).is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let hub = Arc::new(Hub::new(links::LinkStore::default(), dir.clone(), "TESTKEY234", "Me"));
+        *hub.fake_free.lock().unwrap() = Some(u64::MAX / 2);
+        let offer = Offer { id: "a".into(), from: "Mac".into(), name: "x.bin".into(), size: 1_000_000_000, url: format!("http://{addr}/s/{}/file", links::new_token()) };
+        let t = Transfer::new(offer.clone(), &dir);
+        let idle = Transfer::paused(Offer { name: "y.bin".into(), ..offer }, &dir, "Paused when trees closed");
+        let (tx, rx) = std::sync::mpsc::channel();
+        start(t.clone(), hub.clone(), move || tx.send(()).unwrap());
+        let until = Instant::now() + Duration::from_secs(10);
+        while t.got.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        crate::share::stop_transfers(&[t.clone(), idle.clone()], crate::share::MOVED);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(t.state(), TState::Paused(crate::share::MOVED.into()));
+        assert_eq!(idle.state(), TState::Paused("Paused when trees closed".into()));
+        assert!(!t.is_running() && t.part.exists() && !dir.join("x.bin").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_receive_never_follows_a_redirect() {
+        use std::io::BufRead;
+        let dir = test_dir("redirect");
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (addr, target) = (l.local_addr().unwrap(), elsewhere.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten().take(1) {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let _ = write!(c, "HTTP/1.1 302 Found\r\nLocation: http://{target}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let hub = Hub::new(links::LinkStore::default(), dir.clone(), "TESTKEY234", "Me");
+        let offer = Offer { id: "a".into(), from: "Mac".into(), name: "x.bin".into(), size: 5, url: format!("http://{addr}/s/{}/file", links::new_token()) };
+        let t = Transfer::new(offer, &dir);
+        let e = run(&t, &hub).unwrap_err();
+        assert!(e.starts_with('!'), "not retried: {e}");
+        assert!(elsewhere.accept().is_err(), "nobody went there");
+        assert!(!t.part.exists() && !dir.join("x.bin").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn unfinished_downloads_are_remembered() {
         let dir = test_dir("unfinished");
         let o = Offer { id: "a".into(), from: "Mac".into(), name: "x.bin".into(), size: 5, url: "http://10.0.0.2:47640/s/0123456789abcdef0123456789abcdef/file".into() };
         save_unfinished(&dir, &[o.clone()]);
-        assert_eq!(load_unfinished(&dir), vec![o]);
+        assert_eq!(load_unfinished(&dir), vec![o.clone()]);
+        assert!(!dir.join("share_receives.json.tmp").exists(), "written beside, then swapped in");
+        // Saving again replaces the list.
+        let o2 = Offer { id: "b".into(), ..o.clone() };
+        save_unfinished(&dir, &[o.clone(), o2.clone()]);
+        assert_eq!(load_unfinished(&dir), vec![o, o2]);
         save_unfinished(&dir, &[]);
         assert!(load_unfinished(&dir).is_empty());
         std::fs::remove_dir_all(&dir).ok();

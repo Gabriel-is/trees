@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
@@ -23,6 +23,8 @@ const MAX_TEXTURES: usize = 1500;
 struct Key {
     path: PathBuf,
     modified: Option<SystemTime>,
+    /// Online only when asked for: once downloaded, it's a new thumbnail.
+    cloud: bool,
 }
 
 struct Request {
@@ -48,9 +50,25 @@ pub struct Thumbs {
     textures: HashMap<Key, Option<TextureHandle>>,
     durations: HashMap<PathBuf, f64>,
     pending: HashSet<Key>,
+    /// Thumbnails that failed: how many tries so far, and when to try again.
+    /// A failure is often passing (COM busy, a file still being written),
+    /// so it gets a few more tries before the drawn icon sticks.
+    failed: HashMap<Key, (u32, Instant)>,
     /// Use order, oldest first, for evicting textures.
     order: VecDeque<Key>,
     pub ffmpeg: Option<PathBuf>,
+}
+
+/// How long to wait before try number `tries + 1` after `tries` failures;
+/// None = stop trying (keep the drawn icon for the session).
+pub fn retry_after(tries: u32) -> Option<Duration> {
+    match tries {
+        0 => Some(Duration::ZERO),
+        1 => Some(Duration::from_secs(1)),
+        2 => Some(Duration::from_secs(4)),
+        3 => Some(Duration::from_secs(15)),
+        _ => None,
+    }
 }
 
 impl Thumbs {
@@ -78,8 +96,10 @@ impl Thumbs {
                                 items = q.cv.wait(items).unwrap();
                             }
                         };
-                        let image = make(&req, ff.as_deref());
-                        let duration = if req.kind == Kind::Video { crate::shell::media_duration(&req.key.path) } else { None };
+                        // Reading an online-only file would download it.
+                        let cloud = crate::cloud::online_only(&req.key.path);
+                        let image = make(&req, ff.as_deref(), cloud);
+                        let duration = if req.kind == Kind::Video && !cloud { crate::shell::media_duration(&req.key.path) } else { None };
                         if tx.send(Done { key: req.key, image, duration }).is_err() {
                             return;
                         }
@@ -88,7 +108,7 @@ impl Thumbs {
                 })
                 .expect("spawn thumbnail worker");
         }
-        Thumbs { queue, rx, textures: HashMap::new(), durations: HashMap::new(), pending: HashSet::new(), order: VecDeque::new(), ffmpeg }
+        Thumbs { queue, rx, textures: HashMap::new(), durations: HashMap::new(), pending: HashSet::new(), failed: HashMap::new(), order: VecDeque::new(), ffmpeg }
     }
 
     /// Whether thumbnails can be made for this kind of file at all (others
@@ -112,9 +132,29 @@ impl Thumbs {
             if let Some(s) = d.duration {
                 self.durations.insert(d.key.path.clone(), s);
             }
-            let tex = d.image.map(|img| ctx.load_texture(format!("thumb:{}", d.key.path.display()), img, TextureOptions::LINEAR));
+            let Some(img) = d.image else {
+                // Try again later, a few times (hunt A A10: icons differed run to run).
+                let tries = self.failed.get(&d.key).map_or(0, |f| f.0) + 1;
+                match retry_after(tries) {
+                    Some(wait) => {
+                        self.failed.insert(d.key, (tries, Instant::now() + wait));
+                        ctx.request_repaint_after(wait);
+                    }
+                    None => {
+                        self.failed.remove(&d.key);
+                        self.order.push_back(d.key.clone());
+                        self.textures.insert(d.key, None);
+                    }
+                }
+                continue;
+            };
+            self.failed.remove(&d.key);
+            let tex = ctx.load_texture(format!("thumb:{}", d.key.path.display()), img, TextureOptions::LINEAR);
             self.order.push_back(d.key.clone());
-            self.textures.insert(d.key, tex);
+            self.textures.insert(d.key, Some(tex));
+        }
+        if self.failed.len() > 4 * MAX_TEXTURES {
+            self.failed.clear();
         }
         while self.textures.len() > MAX_TEXTURES {
             let Some(k) = self.order.pop_front() else { break };
@@ -123,10 +163,14 @@ impl Thumbs {
     }
 
     /// The thumbnail if ready; otherwise queue it (once) and return None.
-    pub fn get(&mut self, path: &Path, modified: Option<SystemTime>, kind: Kind, ext: &str) -> Option<&TextureHandle> {
-        let key = Key { path: path.to_path_buf(), modified };
+    /// `cloud` is what the listing says (`Entry::cloud`); the worker checks for itself.
+    pub fn get(&mut self, path: &Path, modified: Option<SystemTime>, kind: Kind, ext: &str, cloud: bool) -> Option<&TextureHandle> {
+        let key = Key { path: path.to_path_buf(), modified, cloud };
         if self.textures.contains_key(&key) {
             return self.textures.get(&key).and_then(|t| t.as_ref());
+        }
+        if self.failed.get(&key).is_some_and(|f| Instant::now() < f.1) {
+            return None;
         }
         if !self.pending.contains(&key) && self.can_make(kind, ext) {
             self.pending.insert(key.clone());
@@ -154,14 +198,65 @@ impl Thumbs {
     /// Forget a file's thumbnail (it changed or was renamed).
     pub fn forget(&mut self, path: &Path) {
         self.textures.retain(|k, _| k.path != path);
+        self.failed.retain(|k, _| k.path != path);
+        self.pending.retain(|k| k.path != path);
+        self.order.retain(|k| k.path != path);
     }
 }
 
-fn make(req: &Request, ffmpeg: Option<&Path>) -> Option<ColorImage> {
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn online_only_pictures_are_not_opened() {
+        use super::*;
+        crate::shell::init_thread();
+        let d = std::env::temp_dir().join(format!("trees-thumbcloud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("pic.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 10, 10, 255])).save(&p).unwrap();
+        crate::cloud::mark_for_test(&p, true);
+        let req = Request { key: Key { path: p.clone(), modified: None, cloud: true }, kind: Kind::Image, ext: "png".into() };
+        assert!(make(&req, None, crate::cloud::online_only(&p)).is_none());
+        assert!(load_preview_image(&p, 100).is_none());
+        crate::cloud::mark_for_test(&p, false);
+        assert!(make(&req, None, crate::cloud::online_only(&p)).is_some());
+        assert!(load_preview_image(&p, 100).is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn failed_thumbnails_are_retried_then_given_up() {
+        let waits: Vec<_> = (0..6).map(super::retry_after).collect();
+        assert!(waits[1..4].iter().all(Option::is_some), "a few retries");
+        assert!(waits[1] < waits[2] && waits[2] < waits[3], "backing off");
+        assert!(waits[4].is_none() && waits[5].is_none(), "then the drawn icon stays");
+    }
+
+    #[test]
+    fn ffmpeg_only_opens_the_local_file() {
+        for (name, skip) in [("-y.mp4", true), ("http://x/a.mp4", false), ("concat:a|b.mp4", true)] {
+            let a = super::frame_args(std::path::Path::new(name), skip);
+            let at = |s: &str| a.iter().position(|x| x == s).unwrap();
+            assert_eq!(a[at("-protocol_whitelist") + 1], "file");
+            assert!(at("-protocol_whitelist") < at("-i"), "an input option");
+            assert_eq!(a[at("-i") + 1], format!("file:{name}").as_str());
+            assert!(!a.iter().any(|x| x == name));
+            assert_eq!(a.iter().any(|x| x == "-ss"), skip);
+        }
+    }
+}
+
+/// `cloud`: only what Windows already has cached, the file itself stays closed.
+fn make(req: &Request, ffmpeg: Option<&Path>, cloud: bool) -> Option<ColorImage> {
     let path = &req.key.path;
-    if let Some((w, h, px, premul)) = crate::shell::thumbnail(path, THUMB_PX) {
+    if let Some((w, h, px, premul)) = crate::shell::thumbnail(path, THUMB_PX, cloud) {
         let size = [w as usize, h as usize];
         return Some(if premul { ColorImage::from_rgba_premultiplied(size, &px) } else { ColorImage::from_rgba_unmultiplied(size, &px) });
+    }
+    if cloud {
+        return None;
     }
     match req.kind {
         Kind::Image if DECODABLE_IMAGE_EXT.contains(&req.ext.as_str()) => decode_image(path, THUMB_PX),
@@ -179,17 +274,36 @@ pub fn decode_image(path: &Path, px: u32) -> Option<ColorImage> {
 
 /// Full-size-ish image for the preview pane (long side up to `px`).
 pub fn load_preview_image(path: &Path, px: u32) -> Option<ColorImage> {
-    decode_image(path, px).or_else(|| crate::shell::thumbnail(path, px).map(|(w, h, p, pm)| {
+    let cloud = crate::cloud::online_only(path);
+    let decoded = if cloud { None } else { decode_image(path, px) };
+    decoded.or_else(|| crate::shell::thumbnail(path, px, cloud).map(|(w, h, p, pm)| {
         if pm { ColorImage::from_rgba_premultiplied([w as usize, h as usize], &p) } else { ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &p) }
     }))
+}
+
+/// ffmpeg's arguments for one small PNG frame of `path` on stdout. Input
+/// options go before `-i`: only local files may be opened (a playlist or
+/// reference movie could name an address), and `file:` in front of the path
+/// means it's never read as an option or another protocol.
+fn frame_args(path: &Path, skip_in: bool) -> Vec<std::ffi::OsString> {
+    let mut a: Vec<std::ffi::OsString> = ["-v", "error", "-protocol_whitelist", "file"].map(Into::into).into();
+    if skip_in {
+        a.extend(["-ss", "8"].map(Into::into));
+    }
+    let mut input = std::ffi::OsString::from("file:");
+    input.push(path);
+    a.push("-i".into());
+    a.push(input);
+    a.extend(["-frames:v", "1", "-vf"].map(Into::into));
+    a.push(format!("scale={THUMB_PX}:-2").into());
+    a.extend(["-f", "image2pipe", "-vcodec", "png", "-"].map(Into::into));
+    a
 }
 
 fn video_frame(ffmpeg: &Path, path: &Path) -> Option<ColorImage> {
     // A frame a little way in (the first is often black), scaled down.
     let out = std::process::Command::new(ffmpeg)
-        .args(["-v", "error", "-ss", "8", "-i"])
-        .arg(path)
-        .args(["-frames:v", "1", "-vf", &format!("scale={THUMB_PX}:-2"), "-f", "image2pipe", "-vcodec", "png", "-"])
+        .args(frame_args(path, true))
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -197,9 +311,7 @@ fn video_frame(ffmpeg: &Path, path: &Path) -> Option<ColorImage> {
     let bytes = if out.stdout.is_empty() {
         // Shorter than 8 s: take the first frame.
         std::process::Command::new(ffmpeg)
-            .args(["-v", "error", "-i"])
-            .arg(path)
-            .args(["-frames:v", "1", "-vf", &format!("scale={THUMB_PX}:-2"), "-f", "image2pipe", "-vcodec", "png", "-"])
+            .args(frame_args(path, false))
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()

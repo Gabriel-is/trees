@@ -284,15 +284,17 @@ pub fn classify(m: Markers, types: &[TypeShare]) -> FolderKind {
 /// The branch checked out in the repo at `dir` (reads `.git/HEAD`; a
 /// worktree's `.git` file points at its real git dir).
 pub fn git_branch(dir: &Path) -> Option<String> {
+    // An online-only repo stays that way: no branch name rather than a download.
+    let read = |p: &Path| if crate::cloud::online_only(p) { None } else { std::fs::read_to_string(p).ok() };
     let dotgit = dir.join(".git");
     let gitdir = if dotgit.is_dir() {
         dotgit
     } else {
-        let s = std::fs::read_to_string(&dotgit).ok()?;
+        let s = read(&dotgit)?;
         let p = PathBuf::from(s.trim().strip_prefix("gitdir:")?.trim());
         if p.is_absolute() { p } else { dir.join(p) }
     };
-    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let head = read(&gitdir.join("HEAD"))?;
     let head = head.trim();
     Some(match head.strip_prefix("ref:") {
         Some(r) => r.trim().trim_start_matches("refs/heads/").to_string(),
@@ -381,8 +383,10 @@ pub fn summarize(dir: &Path, cancel: &AtomicBool, max_entries: u64, max_ms: u64)
                 continue;
             }
             let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+            // Online-only pictures count, but aren't picked for the folder's face.
+            let cloud = md.as_ref().is_some_and(crate::fileops::is_cloud_only);
             let ext = entries::ext_of(&name);
-            let kind = entries::kind_of(&ext, false);
+            let kind = entries::kind_at(&path, &name, &ext, false);
             s.files += 1;
             s.bytes += size;
             s.newest = s.newest.max(mtime);
@@ -411,7 +415,7 @@ pub fn summarize(dir: &Path, cancel: &AtomicBool, max_entries: u64, max_ms: u64)
                 if is_project_file(&name.to_lowercase()) {
                     markers.project = true;
                 }
-                if matches!(kind, Kind::Image | Kind::Video) && s.media.len() < MEDIA_KEEP {
+                if matches!(kind, Kind::Image | Kind::Video) && !cloud && s.media.len() < MEDIA_KEEP {
                     s.media.push(path.clone());
                 }
                 direct.push((name, false, size, path));
@@ -419,7 +423,7 @@ pub fn summarize(dir: &Path, cancel: &AtomicBool, max_entries: u64, max_ms: u64)
                 if let Some(i) = top {
                     direct[i].2 += size;
                 }
-                if matches!(kind, Kind::Image | Kind::Video) && deeper_media.len() < MEDIA_KEEP {
+                if matches!(kind, Kind::Image | Kind::Video) && !cloud && deeper_media.len() < MEDIA_KEEP {
                     deeper_media.push(path);
                 }
             }
@@ -687,6 +691,24 @@ pub mod tests {
         fs::write(d.join("sub/clip.mp4"), vec![0u8; 5000]).unwrap();
         fs::write(d.join("sub/deeper/c.jpg"), vec![0u8; 100]).unwrap();
         d
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn online_only_files_stay_closed() {
+        let d = temp_tree("cloud");
+        fs::create_dir_all(d.join(".git")).unwrap();
+        fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        crate::cloud::mark_for_test(&d.join("a.jpg"), true);
+        crate::cloud::mark_for_test(&d.join("sub/clip.mp4"), true);
+        crate::cloud::mark_for_test(&d.join(".git/HEAD"), true);
+        let s = summarize(&d, &AtomicBool::new(false), 10_000, 10_000).unwrap();
+        assert_eq!(s.media_count, 4, "still counted");
+        assert_eq!(s.media, [d.join("b.png"), d.join("sub/deeper/c.jpg")]);
+        assert_eq!(s.git, None);
+        crate::cloud::mark_for_test(&d.join(".git/HEAD"), false);
+        assert_eq!(git_branch(&d).as_deref(), Some("main"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

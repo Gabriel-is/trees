@@ -41,6 +41,16 @@ pub fn time_left(expires: u64, now: u64) -> String {
     }
 }
 
+/// "just now", "5 min ago", "3 h ago", "12 days ago".
+fn time_ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        s if s < 15 * 60 => "just now".into(),
+        s if s < 2 * 3600 => format!("{} min ago", s / 60),
+        s if s < 48 * 3600 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
 /// A QR code for `text` as an image, `scale` pixels per module, with a
 /// quiet zone, dark on white (phones read that best).
 pub fn qr_image(text: &str, scale: usize) -> Option<egui::ColorImage> {
@@ -133,7 +143,9 @@ pub fn share_status(ui: &mut egui::Ui, th: &Theme, s: &mut ShareUi, share_on: bo
 impl App {
     /// Every frame: keep the server matching the settings, show its notes.
     pub(super) fn share_tick(&mut self, ctx: &egui::Context) {
-        share::tick(&self.settings, ctx);
+        if let Some(network) = share::tick(&self.settings, ctx) {
+            self.share_on_network(network);
+        }
         for n in share::take_notes() {
             self.toast(n);
         }
@@ -157,7 +169,33 @@ impl App {
             self.settings.share_key = share::new_key();
         }
         self.settings.share_on = on;
+        if on {
+            // Turned on here: this network is one to share on.
+            self.settings.share_networks_set = true;
+            share::enabled_here();
+        }
         self.save_soon();
+    }
+
+    /// Remember a network (share/netid.rs) as one to share on.
+    fn share_on_network(&mut self, id: String) {
+        let known = &mut self.settings.share_networks;
+        known.retain(|k| *k != id);
+        known.push(id);
+        let extra = known.len().saturating_sub(share::netid::MAX_NETWORKS);
+        known.drain(..extra);
+        self.settings.share_networks_set = true;
+        self.save_soon();
+    }
+
+    /// Paused on a network it wasn't turned on in: one click shares here too.
+    fn share_here_button(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = share::paused_on().filter(|_| self.settings.share_on) else { return };
+        let tip = format!("Sharing only runs on networks you turned it on in, and this one ({}) isn't one yet. Only do this where you trust the other people on the Wi-Fi.", share::netid::label(&id));
+        if ui.button("Share on this network too").on_hover_text(tip).clicked() {
+            self.share_on_network(id);
+            share::enabled_here();
+        }
     }
 
     /// The Tools menu's sharing items.
@@ -166,6 +204,7 @@ impl App {
         if ui.checkbox(&mut on, "Share on home network").on_hover_text("Share links, Send to other computers running trees, and the phone page. Off: nothing on the network can reach trees.").changed() {
             self.set_sharing(on);
         }
+        self.share_here_button(ui);
         if ui.add(egui::Button::new("Shared links…")).clicked() {
             self.share.links_open = true;
             ui.close_menu();
@@ -212,6 +251,7 @@ impl App {
     }
 
     pub(super) fn share_windows(&mut self, ctx: &egui::Context) {
+        self.pair_prompt(ctx);
         self.offer_prompt(ctx);
         if self.share.links_open {
             self.links_window(ctx);
@@ -219,6 +259,35 @@ impl App {
         if self.share.phone_open {
             self.phone_window(ctx);
         }
+    }
+
+    /// Pairing with another trees (the first Send to it, either way): both
+    /// screens show a code; Pair only if they match.
+    fn pair_prompt(&mut self, ctx: &egui::Context) {
+        let Some(p) = share::pairing() else { return };
+        let th = self.theme;
+        let mut answer = None;
+        modal(ctx, &th, "share-pair", |ui| {
+            ui.heading(if p.incoming { format!("Pair with {}?", p.name) } else { format!("Pairing with {}", p.name) });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Check that the other computer shows this same code:").color(th.text_weak));
+            ui.label(RichText::new(&p.code).monospace().size(28.0).strong().color(th.text));
+            ui.add_space(6.0);
+            ui.label(RichText::new("If the codes differ, press Cancel: another device is pretending to be it.").color(th.text_weak));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Pair").color(Color32::WHITE)).fill(th.accent)).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(a) = answer {
+            share::answer_pairing(&p, a);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 
     /// Someone sent a file: Accept or Decline.
@@ -273,6 +342,7 @@ impl App {
             } else {
                 ui.label(RichText::new("off: links don't open and nothing can reach trees").color(th.text_weak));
             }
+            self.share_here_button(ui);
         });
     }
 
@@ -308,7 +378,7 @@ impl App {
                                 ui.ctx().copy_text(self.settings.share_key.clone());
                                 self.toast("Home key copied");
                             }
-                            if ui.button("New key").on_hover_text("Phones and other computers will need the new one").clicked() {
+                            if ui.button("New key").on_hover_text("Signs out every phone; they scan the code again").clicked() {
                                 self.settings.share_key = share::new_key();
                                 self.share.qr = None;
                                 self.save_soon();
@@ -319,8 +389,8 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut self.share.key_edit).hint_text("another computer's key").desired_width(180.0));
                             let k: String = self.share.key_edit.trim().to_uppercase();
-                            let ok = k.len() >= 8 && k.chars().all(|c| c.is_ascii_alphanumeric());
-                            if ui.add_enabled(ok, egui::Button::new("Use")).clicked() {
+                            let problem = share::key_problem(&k);
+                            if ui.add_enabled(problem.is_none(), egui::Button::new("Use")).on_disabled_hover_text(problem.unwrap_or("")).clicked() {
                                 self.settings.share_key = k;
                                 self.share.key_edit.clear();
                                 self.share.qr = None;
@@ -330,7 +400,37 @@ impl App {
                         });
                         ui.end_row();
                     });
-                    ui.label(RichText::new("Computers that send files to each other need the same home key.").color(th.text_weak));
+                    if let Some(p) = share::key_problem(&self.settings.share_key).filter(|_| !self.settings.share_key.is_empty()) {
+                        ui.label(RichText::new(format!("{p}, so it doesn't open anything. Press New key.")).color(th.warn));
+                    }
+                    ui.label(RichText::new("Phones sign in with the QR code (Tools → Phone). Computers pair the first time one sends to the other (a code shows on both). The home key is for scripts of your own; a new one signs every phone out.").color(th.text_weak));
+                    let phones = share::signed_in_phones();
+                    if !phones.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Signed-in phones").strong());
+                        for p in phones {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&p.name).color(th.text));
+                                ui.label(RichText::new(format!("signed in {}, last used {}", time_ago(p.created, now), time_ago(p.last_used, now))).color(th.text_weak));
+                                if ui.small_button("Forget").on_hover_text("Signs it out; it has to scan the code again").clicked() {
+                                    share::forget_phone(&p.id);
+                                }
+                            });
+                        }
+                    }
+                    let peers = share::paired();
+                    if !peers.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Paired computers").strong());
+                        for p in peers {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&p.name).color(th.text));
+                                if ui.small_button("Forget").on_hover_text("It will have to pair again to send or receive").clicked() {
+                                    share::forget_peer(&p.id);
+                                }
+                            });
+                        }
+                    }
                     ui.add_space(8.0);
                     ui.separator();
                     ui.label(RichText::new("Links").strong());
@@ -393,8 +493,10 @@ impl App {
         let th = self.theme;
         let screen = ctx.screen_rect();
         let mut open = true;
-        let url = if self.settings.share_key.is_empty() { None } else { share::phone_url(&self.settings.share_key) };
+        let url = if self.settings.share_key.is_empty() { None } else { share::phone_url() };
         if let Some(u) = &url {
+            // The code changes when it's used or runs out.
+            ctx.request_repaint_after(std::time::Duration::from_secs(10));
             if self.share.qr.as_ref().is_none_or(|(x, _)| x != u) {
                 self.share.qr = qr_image(u, 6).map(|img| (u.clone(), ctx.load_texture("share-qr", img, egui::TextureOptions::NEAREST)));
             }
@@ -416,12 +518,16 @@ impl App {
                                 ui.add(egui::Image::new(tex).fit_to_exact_size(vec2(side, side)).corner_radius(6.0));
                             });
                             ui.add_space(6.0);
-                            ui.label(RichText::new("The phone can send files into Downloads here, and download what's shared.").color(th.text_weak));
+                            ui.label(RichText::new("The phone can send files into Downloads here, and download what's shared. Each code signs in one phone, within a few minutes; the next one shows by itself.").color(th.text_weak));
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 if ui.button("Copy the link").clicked() {
                                     ui.ctx().copy_text(u.clone());
-                                    self.toast("Phone link copied (it signs the phone in: send it only to your own devices)");
+                                    self.toast("Phone link copied (it signs one device in, once: send it only to your own)");
+                                }
+                                if ui.button("New code").on_hover_text("Signs out every phone and makes a new code").clicked() {
+                                    share::forget_all_phones();
+                                    self.toast("Every phone is signed out. Scan the new code to sign in again");
                                 }
                             });
                         }
@@ -443,7 +549,7 @@ mod tests {
 
     #[test]
     fn qr_codes_render_square_with_a_quiet_zone() {
-        let img = qr_image("http://192.168.1.20:47640/phone?k=ABCDEFGHJK", 4).unwrap();
+        let img = qr_image("http://192.168.1.20:47640/phone?code=0123456789abcdef0123456789abcdef", 4).unwrap();
         assert_eq!(img.size[0], img.size[1]);
         assert_eq!(img.pixels[0], Color32::WHITE, "quiet zone");
         assert!(img.pixels.iter().any(|p| *p == Color32::BLACK));
@@ -454,5 +560,9 @@ mod tests {
         assert_eq!(time_left(100 + 24 * 3600, 100), "24 h left");
         assert_eq!(time_left(100 + 30 * 60, 100), "30 min left");
         assert_eq!(time_left(100, 200), "ending");
+        assert_eq!(time_ago(1000, 1030), "just now");
+        assert_eq!(time_ago(0, 3600), "60 min ago");
+        assert_eq!(time_ago(0, 5 * 3600), "5 h ago");
+        assert_eq!(time_ago(0, 3 * 86400), "3 days ago");
     }
 }

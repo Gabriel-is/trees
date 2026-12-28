@@ -44,10 +44,14 @@ Open with, search, drag and drop with Explorer) and adds:
   another computer running trees (found over mDNS); it accepts and pulls the
   file into Downloads, resuming if interrupted, and can pass it on. Tools →
   Phone shows a QR code for a page where a phone uploads into Downloads and
-  downloads what's shared. Every request except a share link needs the home
-  key (computers that send to each other use the same one); tokens are 128-bit
-  random and map to one stored file; wrong keys lock an address out. Plain
-  HTTP on the home network for now: encryption is a planned follow-up.
+  downloads what's shared: each code signs one phone in, once, and Shared
+  links lists the signed-in phones with Forget. Computers pair the first time
+  one sends to the other: both show a code to compare (both need trees 0.4.1
+  or newer). Links are 128-bit random and map to one stored
+  file; wrong tries lock an address out; received files carry Windows' "from
+  another device" mark. Sharing only runs on networks you turned it on in and
+  pauses on any other. What one computer offers another is encrypted; the
+  files themselves go over plain HTTP on the home network for now.
 - **Install and updates**: `trees-X.Y.Z-windows-x64-setup.exe` installs per
   user (no admin), adds Start menu, "Open in trees" on folders, and an
   optional desktop icon. Installed copies check GitHub releases, download
@@ -109,4 +113,4 @@ The video preview engine comes from [scrub](https://github.com/Gabriel-is/scrub)
 the storage categories, junk rules and cleanup ideas come from the Glass
 widget's storage dashboard. Same author for both.
 
-No license chosen yet.
+AGPL-3.0-only. See [LICENSE](LICENSE).

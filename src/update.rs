@@ -6,11 +6,11 @@
 //! - A release is offered only when complete: not a draft, an X.Y.Z tag,
 //!   `trees-X.Y.Z-windows-x64-setup.exe` fully uploaded. Never a downgrade.
 //! - HTTPS to GitHub's hosts only, every redirect hop checked; the file must
-//!   be exactly the listed size and match `<installer>.sha256` when the
-//!   release has one, else it's thrown away.
+//!   be exactly the listed size and match `<installer>.sha256`, else it's
+//!   thrown away. A release without a checksum is never offered.
 //! - Installing (Windows): a copy of trees.exe in the temp folder (the helper)
-//!   waits for trees to exit, runs the Inno installer silently, then starts
-//!   the new trees if asked. A per-user install needs no admin prompt.
+//!   waits for trees to exit, checks the installer against its checksum once
+//!   more, runs it silently, then starts the new trees if asked. A per-user install needs no admin prompt.
 //! - Only installed copies (the installer's unins000.exe beside trees.exe)
 //!   update themselves; the zip build just says a new version is out.
 
@@ -77,7 +77,6 @@ pub struct Release {
     pub notes: String,
     pub page: String,
     pub assets: Vec<Asset>,
-    pub pending: Vec<String>,
 }
 
 impl Release {
@@ -85,15 +84,11 @@ impl Release {
         self.assets.iter().find(|a| a.name == name)
     }
 
-    /// The installer and its checksum (if any). None while the checksum is
-    /// still uploading.
-    pub fn download(&self) -> Option<(&Asset, Option<&Asset>)> {
+    /// The installer and its checksum. None without both (a checksum may
+    /// still be uploading).
+    pub fn download(&self) -> Option<(&Asset, &Asset)> {
         let main = self.asset(&installer_name(self.version))?;
-        let sum = format!("{}.sha256", main.name);
-        if self.pending.contains(&sum) {
-            return None;
-        }
-        Some((main, self.asset(&sum)))
+        Some((main, self.asset(&format!("{}.sha256", main.name))?))
     }
 }
 
@@ -102,19 +97,14 @@ pub fn release_entry(rel: &serde_json::Value) -> Option<Release> {
         return None;
     }
     let version = Version::parse(rel.get("tag_name")?.as_str()?)?;
-    let (mut assets, mut pending) = (Vec::new(), Vec::new());
+    let mut assets = Vec::new();
     for a in rel.get("assets").and_then(|a| a.as_array()).into_iter().flatten() {
         let name = a.get("name").and_then(|n| n.as_str()).unwrap_or_default();
         let size = a.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
         let uploaded = a.get("state").and_then(|s| s.as_str()) == Some("uploaded");
         let url = a.get("browser_download_url").and_then(|u| u.as_str()).unwrap_or_default();
-        if name.is_empty() {
-            continue;
-        }
-        if uploaded && size > 0 && !url.is_empty() {
+        if !name.is_empty() && uploaded && size > 0 && !url.is_empty() {
             assets.push(Asset { name: name.into(), url: url.into(), size });
-        } else {
-            pending.push(name.to_string());
         }
     }
     let r = Release {
@@ -123,7 +113,6 @@ pub fn release_entry(rel: &serde_json::Value) -> Option<Release> {
         notes: rel.get("body").and_then(|b| b.as_str()).unwrap_or_default().to_string(),
         page: rel.get("html_url").and_then(|u| u.as_str()).unwrap_or(RELEASES_PAGE).to_string(),
         assets,
-        pending,
     };
     r.download().is_some().then_some(r)
 }
@@ -197,9 +186,42 @@ pub fn work_dir() -> PathBuf {
     std::env::temp_dir().join("trees-update")
 }
 
-/// Copy `reader` to `dest`: exactly `size` bytes and (when given) SHA-256
-/// `want`, or nothing is left behind.
-pub fn save_checked(mut reader: impl Read, dest: &Path, size: u64, want: Option<&str>, progress: &dyn Fn(u64)) -> Result<(), String> {
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Opens `file` and checks its SHA-256 is `want`. The handle that comes back
+/// is the checked file: on Windows nobody can change, replace or delete it
+/// until the handle is dropped, so hold it while starting the installer.
+pub fn open_verified(file: &Path, want: &str) -> Result<std::fs::File, String> {
+    use sha2::Digest;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        o.share_mode(FILE_SHARE_READ);
+    }
+    let mut f = o.open(file).map_err(|e| format!("The downloaded installer couldn't be opened ({}).", e.kind()))?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) => return Err(format!("The downloaded installer couldn't be read ({}).", e.kind())),
+        }
+    }
+    if want.len() != 64 || !hex(&h.finalize()).eq_ignore_ascii_case(want) {
+        return Err("The downloaded installer changed after it was checked, so it wasn't run.".into());
+    }
+    Ok(f)
+}
+
+/// Copy `reader` to `dest`: exactly `size` bytes with SHA-256 `want`, or
+/// nothing is left behind.
+pub fn save_checked(mut reader: impl Read, dest: &Path, size: u64, want: &str, progress: &dyn Fn(u64)) -> Result<(), String> {
     use sha2::Digest;
     use std::io::Write;
     let part = dest.with_extension("part");
@@ -224,8 +246,7 @@ pub fn save_checked(mut reader: impl Read, dest: &Path, size: u64, want: Option<
         if done != size {
             return Err("the download stopped early; thrown away".to_string());
         }
-        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if want.is_some_and(|w| !got.eq_ignore_ascii_case(w)) {
+        if !hex(&h.finalize()).eq_ignore_ascii_case(want) {
             return Err("the download didn't match its checksum; thrown away".to_string());
         }
         Ok(())
@@ -291,6 +312,8 @@ pub struct State {
     pub phase: Phase,
     pub release: Option<Release>,
     pub file: Option<PathBuf>,
+    /// The release's SHA-256 for `file`, checked again before it's run.
+    pub sha256: String,
     /// Set on a check started from the menu (say "up to date" out loud).
     pub manual: bool,
 }
@@ -342,8 +365,9 @@ pub fn start_check(newest: bool, download: bool, manual: bool, ctx: eframe::egui
                         update_state(|s| s.phase = Phase::Downloading(d, t));
                         c.request_repaint_after(Duration::from_millis(200));
                     }) {
-                        Ok(f) => update_state(|s| {
+                        Ok((f, sha256)) => update_state(|s| {
                             s.file = Some(f);
+                            s.sha256 = sha256;
                             s.phase = Phase::Ready;
                         }),
                         Err(e) => update_state(|s| s.phase = Phase::Failed(e)),
@@ -355,25 +379,21 @@ pub fn start_check(newest: bool, download: bool, manual: bool, ctx: eframe::egui
     });
 }
 
-fn fetch(r: &Release, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, String> {
-    let (asset, sum) = r.download().ok_or("this release has no Windows installer")?;
+/// The installer, saved and checked, and its SHA-256.
+fn fetch(r: &Release, progress: &dyn Fn(u64, u64)) -> Result<(PathBuf, String), String> {
+    let (asset, sum) = r.download().ok_or("this release has no Windows installer with a checksum")?;
     if asset.name.contains(['/', '\\']) || asset.name.contains("..") {
         return Err("odd file name on the release".into());
     }
-    let want = match sum {
-        Some(s) => {
-            let mut t = String::new();
-            get(&s.url)?.into_reader().take(64 * 1024).read_to_string(&mut t).map_err(|e| format!("couldn't read the checksum ({})", e.kind()))?;
-            Some(parse_sha256(&t, &asset.name).ok_or("the release's checksum file wasn't readable")?)
-        }
-        None => None,
-    };
+    let mut t = String::new();
+    get(&sum.url)?.into_reader().take(64 * 1024).read_to_string(&mut t).map_err(|e| format!("couldn't read the checksum ({})", e.kind()))?;
+    let want = parse_sha256(&t, &asset.name).ok_or("the release's checksum file wasn't readable")?;
     let dir = work_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make the download folder ({})", e.kind()))?;
     let dest = dir.join(&asset.name);
     let total = asset.size;
-    save_checked(get(&asset.url)?.into_reader(), &dest, total, want.as_deref(), &|d| progress(d, total))?;
-    Ok(dest)
+    save_checked(get(&asset.url)?.into_reader(), &dest, total, &want, &|d| progress(d, total))?;
+    Ok((dest, want))
 }
 
 pub fn skip_current() {
@@ -405,6 +425,11 @@ fn under_program_files(dir: &Path) -> bool {
     })
 }
 
+/// "Restart to update" was called off: back to the usual way.
+pub fn dont_restart() {
+    *INSTALL_ON_EXIT.lock().unwrap() = None;
+}
+
 /// Install the ready update when trees closes; `relaunch` starts the new trees.
 pub fn install_on_exit(relaunch: bool) {
     *INSTALL_ON_EXIT.lock().unwrap() = Some(relaunch);
@@ -425,14 +450,14 @@ pub fn on_exit(auto: bool) {
         return;
     }
     #[cfg(windows)]
-    let _ = win::launch_helper(&file, r.version, relaunch);
+    let _ = win::launch_helper(&file, &st.sha256, r.version, relaunch);
     #[cfg(not(windows))]
-    let _ = (file, relaunch);
+    let _ = (file, relaunch, st.sha256);
 }
 
 pub const HELPER_FLAG: &str = "--apply-update";
 
-/// `trees --apply-update <installer> <pid> <all|user> <version> [<relaunch exe>]`.
+/// `trees --apply-update <installer> <pid> <all|user> <version> <sha256> [<relaunch exe>]`.
 /// True when this process was the helper (main then exits).
 pub fn helper_main() -> bool {
     let args: Vec<String> = std::env::args().collect();
@@ -478,14 +503,14 @@ mod win {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    pub fn launch_helper(installer: &Path, v: Version, relaunch: bool) -> Result<(), String> {
+    pub fn launch_helper(installer: &Path, sha256: &str, v: Version, relaunch: bool) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let all = exe.parent().is_some_and(under_program_files);
         let dir = work_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let helper = dir.join("trees-update-helper.exe");
         std::fs::copy(&exe, &helper).map_err(|e| e.to_string())?;
-        let mut args = vec![HELPER_FLAG.to_string(), installer.to_string_lossy().into(), std::process::id().to_string(), if all { "all" } else { "user" }.into(), v.to_string()];
+        let mut args = vec![HELPER_FLAG.to_string(), installer.to_string_lossy().into(), std::process::id().to_string(), if all { "all" } else { "user" }.into(), v.to_string(), sha256.to_string()];
         if relaunch {
             args.push(exe.to_string_lossy().into());
         }
@@ -510,21 +535,24 @@ mod win {
     }
 
     pub fn helper(a: &[String]) {
-        let (Some(installer), Some(pid), Some(scope), Some(version)) = (a.first(), a.get(1).and_then(|p| p.parse().ok()), a.get(2), a.get(3)) else { return };
+        let (Some(installer), Some(pid), Some(scope), Some(version), Some(sha256)) = (a.first(), a.get(1).and_then(|p| p.parse().ok()), a.get(2), a.get(3), a.get(4)) else { return };
         wait_for_exit(pid);
         std::thread::sleep(Duration::from_millis(500));
-        let status = std::process::Command::new(installer).args(installer_switches(scope == "all")).current_dir(work_dir()).status();
-        let (ok, message) = match status {
-            Ok(s) if s.success() => (true, String::new()),
-            Ok(s) if matches!(s.code(), Some(2) | Some(5)) => (false, "The update was cancelled (Windows' permission prompt declined?).".into()),
-            Ok(s) => (false, format!("The installer stopped with code {}.", s.code().unwrap_or(-1))),
-            Err(e) => (false, format!("The installer didn't start ({}).", e.kind())),
+        // `_held` keeps the file as checked for as long as the installer runs.
+        let (ok, message) = match open_verified(Path::new(installer), sha256) {
+            Err(e) => (false, e),
+            Ok(_held) => match std::process::Command::new(installer).args(installer_switches(scope == "all")).current_dir(work_dir()).status() {
+                Ok(s) if s.success() => (true, String::new()),
+                Ok(s) if matches!(s.code(), Some(2) | Some(5)) => (false, "The update was cancelled (Windows' permission prompt declined?).".into()),
+                Ok(s) => (false, format!("The installer stopped with code {}.", s.code().unwrap_or(-1))),
+                Err(e) => (false, format!("The installer didn't start ({}).", e.kind())),
+            },
         };
         let _ = std::fs::create_dir_all(crate::settings::config_dir());
         if let Ok(b) = serde_json::to_vec(&Outcome { version: version.clone(), ok, message }) {
             let _ = std::fs::write(outcome_path(), b);
         }
-        if let Some(exe) = a.get(4) {
+        if let Some(exe) = a.get(5) {
             let mut cmd = std::process::Command::new(exe);
             if let Some(d) = Path::new(exe).parent() {
                 cmd.current_dir(d);
@@ -550,13 +578,15 @@ mod tests {
         assert_eq!(Version::parse("0.2"), None);
         assert_eq!(Version::parse("0.2.0-beta"), None);
         let list = json!([
-            rel("v0.3.0", true, &[("trees-0.3.0-windows-x64-setup.exe", "uploaded")]),
+            rel("v0.3.0", true, &[("trees-0.3.0-windows-x64-setup.exe", "uploaded"), ("trees-0.3.0-windows-x64-setup.exe.sha256", "uploaded")]),
+            rel("v0.6.0", false, &[("trees-0.6.0-windows-x64-setup.exe", "uploaded")]),
             rel("v0.2.5", false, &[("trees-0.2.5-windows-x64-setup.exe", "uploaded"), ("trees-0.2.5-windows-x64-setup.exe.sha256", "uploaded")]),
             rel("v0.4.0", false, &[("trees-0.4.0-windows-x64-setup.exe", "uploaded"), ("trees-0.4.0-windows-x64-setup.exe.sha256", "new")]),
             rel("v0.5.0", false, &[("trees-0.5.0-windows-x64.zip", "uploaded")]),
         ]);
         let l = parse_releases(&list.to_string()).unwrap();
-        // 0.4.0 is still uploading its checksum, 0.5.0 has no installer.
+        // 0.4.0 is still uploading its checksum, 0.5.0 has no installer,
+        // 0.6.0 has no checksum at all.
         assert_eq!(l.iter().map(|r| r.version).collect::<Vec<_>>(), [Version(0, 3, 0), Version(0, 2, 5)]);
         let now = Version(0, 2, 0);
         assert_eq!(pick(&l, true, now, None).unwrap().version, Version(0, 3, 0));
@@ -582,11 +612,34 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("x.exe");
         let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"; // "hello"
-        assert!(save_checked(&b"hello"[..], &f, 5, Some(sum), &|_| {}).is_ok());
+        assert!(save_checked(&b"hello"[..], &f, 5, sum, &|_| {}).is_ok());
         assert!(f.is_file());
-        assert!(save_checked(&b"hellO"[..], &f, 5, Some(sum), &|_| {}).is_err());
-        assert!(save_checked(&b"hell"[..], &d.join("y.exe"), 5, None, &|_| {}).is_err());
+        assert!(save_checked(&b"hellO"[..], &f, 5, sum, &|_| {}).is_err());
+        assert!(save_checked(&b"hello"[..], &d.join("y.exe"), 5, "", &|_| {}).is_err(), "no checksum, no file");
+        assert!(save_checked(&b"hell"[..], &d.join("y.exe"), 5, sum, &|_| {}).is_err());
         assert!(!d.join("y.exe").exists() && !d.join("y.part").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_installer_is_checked_again_and_held() {
+        let d = std::env::temp_dir().join(format!("trees-upd-verify-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("setup.exe");
+        std::fs::write(&f, b"hello").unwrap();
+        let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let held = open_verified(&f, sum).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(std::fs::write(&f, b"other").is_err(), "can't be changed while held");
+            assert!(std::fs::remove_file(&f).is_err() && std::fs::rename(&f, d.join("b.exe")).is_err());
+            assert_eq!(std::fs::read(&f).unwrap(), b"hello", "but can be read (and run)");
+        }
+        drop(held);
+        assert!(open_verified(&f, "").is_err());
+        std::fs::write(&f, b"hellO").unwrap();
+        assert!(open_verified(&f, sum).is_err(), "changed since the download");
+        assert!(open_verified(&d.join("gone.exe"), sum).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

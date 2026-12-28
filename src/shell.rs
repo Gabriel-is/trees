@@ -175,17 +175,165 @@ pub struct ShareItems {
     pub devices: Vec<String>,
 }
 
-/// The shell's right-click menu for these items (all in one folder) at the
-/// mouse. `extended` adds the Shift+right-click extras.
-pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool, share: &ShareItems) -> MenuOutcome {
+/// More items than this get trees' own menu: the shell builds an ID list and
+/// a data object per item and runs every extension's handler over all of them
+/// on the UI thread (Ctrl+A on 100k search results froze the app, BUGS-wed #8).
+pub const NATIVE_MENU_MAX: usize = 500;
+
+/// All of `paths` sit directly in the same folder (letter case ignored on Windows).
+pub fn same_folder(paths: &[PathBuf]) -> bool {
+    let key = |p: &PathBuf| {
+        let s = p.parent().map(|d| d.to_string_lossy().trim_end_matches(['\\', '/']).to_string()).unwrap_or_default();
+        if cfg!(windows) { s.replace('/', "\\").to_lowercase() } else { s }
+    };
+    let mut it = paths.iter().map(key);
+    match it.next() {
+        Some(first) => it.all(|k| k == first),
+        None => true,
+    }
+}
+
+/// Whether the shell's own menu can show these items correctly and cheaply.
+/// The shell menu is built from one parent folder: items from several folders
+/// (a search) would be resolved inside the first one's folder, so its verbs
+/// (Copy, Send to, 7-Zip, shredders...) would act on the wrong files.
+pub fn native_menu_ok(paths: &[PathBuf]) -> bool {
+    !paths.is_empty() && paths.len() <= NATIVE_MENU_MAX && same_folder(paths)
+}
+
+/// The shell's right-click menu for these items at the mouse, or
+/// `Unsupported` (use trees' own menu) when they span folders or are too many.
+/// `extended` adds the Shift+right-click extras; `ours` puts trees' items on
+/// top (when the Windows menu is the right-click menu, not "More options").
+pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool, share: &ShareItems, ours: bool) -> MenuOutcome {
+    if !native_menu_ok(paths) {
+        return MenuOutcome::Unsupported;
+    }
     #[cfg(windows)]
     {
-        win::context_menu(hwnd, paths, None, extended, share)
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Building);
+        let out = win::context_menu(hwnd, paths, None, extended, share, ours);
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
+        out
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, paths, extended, share);
+        let _ = (hwnd, paths, extended, share, ours);
         MenuOutcome::Unsupported
+    }
+}
+
+/// Run one of the Windows menu's commands by its verb (a verb pinned to
+/// trees' menu). Same limits as the menu itself.
+pub fn run_verb(hwnd: isize, paths: &[PathBuf], verb: &str) -> Result<()> {
+    if !native_menu_ok(paths) {
+        return Err(anyhow!("Windows' menu can't act on items from several folders at once"));
+    }
+    #[cfg(windows)]
+    {
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Invoking);
+        let r = win::invoke_verb(hwnd, paths, verb);
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
+        r
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, verb);
+        Err(anyhow!("not available here"))
+    }
+}
+
+/// Verbs trees handles itself (or that point back at trees), so they aren't
+/// offered for pinning: Rename and Delete go through trees (undo works).
+const OWN_VERBS: [&str; 4] = ["rename", "delete", "trees", "sift"];
+
+/// Commands seen in Windows menus this session, as (verb, label), for the
+/// "pin to trees' menu" list. Only those with a canonical verb can be pinned.
+static SEEN_VERBS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn note_verb(verb: &str, label: &str) {
+    if verb.is_empty() || OWN_VERBS.iter().any(|v| v.eq_ignore_ascii_case(verb)) {
+        return;
+    }
+    let label = crate::ctxmenu::clean_label(label);
+    if label.is_empty() {
+        return;
+    }
+    let mut seen = SEEN_VERBS.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|(v, _)| v == verb) && seen.len() < 300 {
+        seen.push((verb.to_string(), label));
+    }
+}
+
+pub fn seen_verbs() -> Vec<(String, String)> {
+    SEEN_VERBS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A verb that points back at trees, or at sift (trees' old name): not shown
+/// in trees' copy of the Windows menu.
+pub fn is_own_verb(verb: &str) -> bool {
+    verb.eq_ignore_ascii_case("trees") || verb.eq_ignore_ascii_case("sift")
+}
+
+/// More than this many items aren't dragged out to other apps (the shell
+/// builds an ID list per item on the UI thread).
+pub const DRAG_OUT_MAX: usize = 5000;
+
+/// Hand files to Windows' drag and drop, so they can be dropped on
+/// Explorer, the desktop, a browser's upload box, Discord... Runs until the
+/// drop or Esc. Returns the drop effect (0 = cancelled). Windows only.
+pub fn drag_out(hwnd: isize, paths: &[PathBuf]) -> Result<u32> {
+    if paths.is_empty() || paths.len() > DRAG_OUT_MAX {
+        return Err(anyhow!("can't drag {} items out at once", paths.len()));
+    }
+    #[cfg(windows)]
+    {
+        // Asking the shell for the files' data is work; the drag itself waits
+        // for the person.
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Building);
+        let r = win::drag_out(hwnd, paths);
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
+        r
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Err(anyhow!("not available here"))
+    }
+}
+
+/// The mouse is over something other than trees' window (another app, the
+/// desktop, the taskbar), even if trees' window is behind it.
+pub fn pointer_outside_window(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        hwnd != 0 && win::pointer_outside_window(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+/// An "Open in sift" entry left in Explorer's menu by sift (trees' old
+/// name): its command runs sift.exe.
+pub fn is_stale_sift_command(cmd: &str) -> bool {
+    let c = cmd.to_ascii_lowercase().replace('/', "\\");
+    c.contains("\\sift.exe") || c.trim_start_matches('"').starts_with("sift.exe")
+}
+
+/// Remove the current user's stale "Open in sift" entries (hunt A B3: they
+/// outlived the rename when trees was installed for all users, or never by
+/// the installer). Only keys whose command runs sift.exe. Returns how many.
+pub fn remove_stale_sift_verbs() -> usize {
+    #[cfg(windows)]
+    {
+        win::remove_stale_sift_verbs()
+    }
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
 
@@ -193,7 +341,10 @@ pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool, share: &Shar
 pub fn background_menu(hwnd: isize, dir: &Path, extended: bool) -> MenuOutcome {
     #[cfg(windows)]
     {
-        win::context_menu(hwnd, &[], Some(dir), extended, &ShareItems::default())
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Building);
+        let out = win::context_menu(hwnd, &[], Some(dir), extended, &ShareItems::default(), false);
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
+        out
     }
     #[cfg(not(windows))]
     {
@@ -216,6 +367,20 @@ pub fn clipboard_set(hwnd: isize, paths: &[PathBuf], cut: bool) -> bool {
     }
 }
 
+/// Whether files copied in any program are waiting on the clipboard. Cheap
+/// enough to ask every frame (the clipboard isn't opened).
+pub fn clipboard_has_files() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: takes a format number, no pointers.
+        unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(windows::Win32::System::Ole::CF_HDROP.0 as u32) }.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Files on the system clipboard and whether they were cut.
 pub fn clipboard_get(hwnd: isize) -> Option<(Vec<PathBuf>, bool)> {
     #[cfg(windows)]
@@ -231,14 +396,16 @@ pub fn clipboard_get(hwnd: isize) -> Option<(Vec<PathBuf>, bool)> {
 
 /// Explorer's own picture for a file (a real thumbnail when there is one,
 /// else its icon), as RGBA, premultiplied when `.3` is true. Windows only.
-pub fn thumbnail(path: &Path, px: u32) -> Option<(u32, u32, Vec<u8>, bool)> {
+/// `cached_only`: just a thumbnail Windows already has, without reading the
+/// file (online-only files would be downloaded to make one).
+pub fn thumbnail(path: &Path, px: u32, cached_only: bool) -> Option<(u32, u32, Vec<u8>, bool)> {
     #[cfg(windows)]
     {
-        win::thumbnail(path, px)
+        win::thumbnail(path, px, cached_only)
     }
     #[cfg(not(windows))]
     {
-        let _ = (path, px);
+        let _ = (path, px, cached_only);
         None
     }
 }
@@ -325,7 +492,7 @@ mod win {
         DefSubclassProc, DragQueryFileW, ILFindLastID, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, IShellItemImageFactory, RemoveWindowSubclass,
         SHBindToParent, SHCreateItemFromParsingName, SHGetDesktopFolder, SHOpenWithDialog, SHParseDisplayName, SetWindowSubclass, ShellExecuteW, CMF_CANRENAME,
         CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, DROPFILES, GCS_VERBW, HDROP,
-        OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
+        OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SIIGBF_BIGGERSIZEOK, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenuEx, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
@@ -455,7 +622,48 @@ mod win {
         String::from_utf16_lossy(&buf[..n])
     }
 
-    pub fn context_menu(hwnd: isize, paths: &[PathBuf], background: Option<&Path>, extended: bool, share: &super::ShareItems) -> MenuOutcome {
+    /// Drop repeated entries (two handlers adding the same command, hunt A
+    /// B3) and the entries that point back at trees or sift, and note the
+    /// verbs for pinning. Top level only; submenus are left as they are.
+    unsafe fn tidy(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, cm: &IContextMenu, first: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MFT_SEPARATOR, MF_BYPOSITION, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MIIM_SUBMENU};
+        let n = GetMenuItemCount(Some(menu)).max(0) as u32;
+        let mut items: Vec<(bool, String)> = Vec::new();
+        let mut own: Vec<usize> = Vec::new();
+        for pos in 0..n {
+            let mut buf = [0u16; 260];
+            let mut mii = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_STRING | MIIM_SUBMENU,
+                dwTypeData: windows::core::PWSTR(buf.as_mut_ptr()),
+                cch: buf.len() as u32 - 1,
+                ..Default::default()
+            };
+            if GetMenuItemInfoW(menu, pos, true, &mut mii).is_err() {
+                items.push((false, String::new()));
+                continue;
+            }
+            let sep = mii.fType.0 & MFT_SEPARATOR.0 != 0;
+            let len = (mii.cch as usize).min(buf.len());
+            let label = if sep { String::new() } else { String::from_utf16_lossy(&buf[..len]) };
+            if !sep && mii.hSubMenu.is_invalid() && mii.wID >= first && mii.wID < 0x8000 {
+                let verb = verb_of(cm, mii.wID - first);
+                if super::is_own_verb(&verb) {
+                    own.push(pos as usize);
+                } else {
+                    super::note_verb(&verb, &label);
+                }
+            }
+            items.push((sep, label));
+        }
+        let mut gone = crate::ctxmenu::duplicate_positions(&items, &own);
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        for pos in gone {
+            let _ = DeleteMenu(menu, pos as u32, MF_BYPOSITION);
+        }
+    }
+
+    pub fn context_menu(hwnd: isize, paths: &[PathBuf], background: Option<&Path>, extended: bool, share: &super::ShareItems, ours: bool) -> MenuOutcome {
         let hwnd = hwnd_of(hwnd);
         let Ok((cm, _ids)) = menu_for(hwnd, paths, background) else { return MenuOutcome::Unsupported };
         unsafe {
@@ -469,6 +677,7 @@ mod win {
                 let _ = DestroyMenu(menu);
                 return MenuOutcome::Unsupported;
             }
+            tidy(menu, &cm, FIRST);
             // trees' own items go first, above the shell's.
             const ASK_CLAUDE: u32 = 0x8001;
             const TAGS: u32 = 0x8002;
@@ -480,7 +689,7 @@ mod win {
             const SHARE_OFF: u32 = 0x8008;
             // "Send to trees" devices: SEND_TO + index.
             const SEND_TO: u32 = 0x8100;
-            if background.is_none() {
+            if background.is_none() && ours {
                 use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING};
                 // Inserted at the top one by one, so last first.
                 let one_folder = paths.len() == 1 && paths[0].is_dir();
@@ -519,7 +728,9 @@ mod win {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(hwnd);
+            crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Open);
             let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0 as u32;
+            crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Invoking);
             if subclassed {
                 let _ = RemoveWindowSubclass(hwnd, Some(subclass), 0x51F7);
             }
@@ -684,10 +895,14 @@ mod win {
         }
     }
 
-    pub fn thumbnail(path: &Path, px: u32) -> Option<(u32, u32, Vec<u8>, bool)> {
+    pub fn thumbnail(path: &Path, px: u32, cached_only: bool) -> Option<(u32, u32, Vec<u8>, bool)> {
         unsafe {
             let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
-            let hbmp: HBITMAP = f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK).ok()?;
+            let mut flags = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK;
+            if cached_only {
+                flags |= SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY;
+            }
+            let hbmp: HBITMAP = f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, flags).ok()?;
             let out = bitmap_rgba(hbmp);
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
             out
@@ -746,6 +961,173 @@ mod win {
         }
     }
 
+    /// The shell's own data object for the items (CF_HDROP, shell ID lists,
+    /// file contents for virtual targets), as Explorer hands out. Items from
+    /// one folder come from that folder; a mix (search results) from the
+    /// desktop folder with absolute ID lists, as Explorer's search view does.
+    fn drag_data(hwnd: HWND, paths: &[PathBuf]) -> Result<windows::Win32::System::Com::IDataObject> {
+        let ids = pidls(paths)?;
+        unsafe {
+            if super::same_folder(paths) {
+                let folder: IShellFolder = SHBindToParent(ids.0[0], None)?;
+                let children: Vec<*const ITEMIDLIST> = ids.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
+                Ok(folder.GetUIObjectOf(hwnd, &children, None)?)
+            } else {
+                let desktop = SHGetDesktopFolder()?;
+                let abs: Vec<*const ITEMIDLIST> = ids.0.iter().map(|p| *p as *const _).collect();
+                Ok(desktop.GetUIObjectOf(hwnd, &abs, None)?)
+            }
+        }
+    }
+
+    pub fn drag_out(hwnd: isize, paths: &[PathBuf]) -> Result<u32> {
+        use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+        use windows::Win32::UI::Shell::SHDoDragDrop;
+        let hwnd = hwnd_of(hwnd);
+        let data = drag_data(hwnd, paths)?;
+        unsafe {
+            // A null drop source: the shell's default one (Esc cancels, the
+            // button going up drops, drag images from the data object).
+            crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Dragging);
+            let effect = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+            // winit took the mouse capture on button-down and counts on seeing
+            // the button-up to give it back; Windows' drag loop ate that. A
+            // release here resets winit's count (WM_CAPTURECHANGED), so clicks
+            // on other windows aren't kept by trees afterwards.
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            Ok(effect?.0)
+        }
+    }
+
+    pub fn pointer_outside_window(h: isize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return false;
+            }
+            let under = WindowFromPoint(pt);
+            under.is_invalid() || GetAncestor(under, GA_ROOT) != hwnd_of(h)
+        }
+    }
+
+    pub fn remove_stale_sift_verbs() -> usize {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{RegDeleteTreeW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+        let mut removed = 0;
+        for key in [r"Software\Classes\Directory\shell\sift", r"Software\Classes\Drive\shell\sift", r"Software\Classes\Directory\Background\shell\sift"] {
+            let sub = HSTRING::from(format!(r"{key}\command"));
+            let mut buf = [0u16; 1024];
+            let mut size = (buf.len() * 2) as u32;
+            let r = unsafe {
+                RegGetValueW(HKEY_CURRENT_USER, &sub, PCWSTR::null(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size))
+            };
+            if r != ERROR_SUCCESS {
+                continue;
+            }
+            let n = (size as usize / 2).min(buf.len());
+            let cmd = String::from_utf16_lossy(&buf[..n]);
+            if super::is_stale_sift_command(cmd.trim_end_matches('\0')) && unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) } == ERROR_SUCCESS {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// The file list an app reads from a drop (CF_HDROP: what winit apps,
+    /// browsers and chat apps ask for).
+    #[cfg(test)]
+    pub fn dragged_file_list(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::{OleInitialize, ReleaseStgMedium, CF_HDROP};
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        unsafe {
+            let _ = OleInitialize(None);
+            let data = drag_data(HWND::default(), paths)?;
+            let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            let mut medium = data.GetData(&fmt)?;
+            let drop = HDROP(medium.u.hGlobal.0);
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let mut out = Vec::new();
+            for i in 0..n {
+                let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            }
+            ReleaseStgMedium(&mut medium);
+            Ok(out)
+        }
+    }
+
     #[allow(dead_code)]
     fn _assert_interface<T: Interface>() {}
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    /// Dropping on another app has to give it the same file list Explorer
+    /// does, for one folder and for search results from several.
+    #[cfg(windows)]
+    #[test]
+    fn dragged_out_files_carry_a_plain_file_list() {
+        let d = std::env::temp_dir().join(format!("trees-dragout-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(d.join("a"));
+        let _ = std::fs::create_dir_all(d.join("b"));
+        let d = crate::labels::real_path(&d).unwrap_or(d);
+        let files = [d.join("a").join("clip one.mp4"), d.join("a").join("Zoë.mkv"), d.join("b").join("two.mp4")];
+        for f in &files {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let sorted = |mut v: Vec<PathBuf>| {
+            v.sort();
+            v
+        };
+        assert_eq!(win::dragged_file_list(&files[..1]).unwrap(), files[..1]);
+        assert_eq!(sorted(win::dragged_file_list(&files[..2]).unwrap()), sorted(files[..2].to_vec()), "one folder");
+        assert_eq!(sorted(win::dragged_file_list(&files).unwrap()), sorted(files.to_vec()), "several folders");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn native_menu_only_for_one_folder_and_a_sane_count() {
+        let p = |s: &str| PathBuf::from(s);
+        if cfg!(windows) {
+            assert!(native_menu_ok(&[p(r"D:\A\clip.mp4"), p(r"d:\a\Notes.txt")]));
+            assert!(!native_menu_ok(&[p(r"D:\A\clip.mp4"), p(r"E:\B\notes.txt")]));
+            assert!(!native_menu_ok(&[p(r"D:\A\clip.mp4"), p(r"D:\A\sub\x.txt")]));
+        } else {
+            assert!(native_menu_ok(&[p("/a/clip.mp4"), p("/a/notes.txt")]));
+            assert!(!native_menu_ok(&[p("/a/clip.mp4"), p("/b/notes.txt")]));
+        }
+        assert!(!native_menu_ok(&[]));
+        let many: Vec<PathBuf> = (0..=NATIVE_MENU_MAX).map(|i| p(&format!("/a/{i}"))).collect();
+        assert!(!native_menu_ok(&many));
+        assert!(native_menu_ok(&many[..NATIVE_MENU_MAX]));
+    }
+
+    #[test]
+    fn only_sift_commands_count_as_stale() {
+        assert!(is_stale_sift_command(r#""C:\Users\g\AppData\Local\Programs\sift\sift.exe" "%V""#));
+        assert!(is_stale_sift_command(r#"C:/Programs/SIFT/SIFT.EXE "%V""#));
+        assert!(is_stale_sift_command(r#""sift.exe" "%V""#));
+        assert!(!is_stale_sift_command(r#""C:\Users\g\AppData\Local\Programs\sift\trees.exe" "%V""#));
+        assert!(!is_stale_sift_command(r#""C:\tools\mysift.exe" "%V""#));
+        assert!(!is_stale_sift_command(""));
+    }
+
+    #[test]
+    fn own_verbs_are_not_offered_for_pinning() {
+        note_verb("rename", "Rename");
+        note_verb("Trees", "Open in trees");
+        note_verb("test.verb.pin", "&Pin me\tCtrl+P");
+        note_verb("test.verb.pin", "again");
+        note_verb("test.verb.blank", "");
+        let seen = seen_verbs();
+        assert!(!seen.iter().any(|(v, _)| v == "rename" || v == "Trees" || v == "test.verb.blank"));
+        assert_eq!(seen.iter().filter(|(v, _)| v == "test.verb.pin").count(), 1);
+        assert!(seen.iter().any(|(v, l)| v == "test.verb.pin" && l == "Pin me"));
+        assert!(is_own_verb("SIFT") && is_own_verb("trees") && !is_own_verb("open"));
+    }
 }

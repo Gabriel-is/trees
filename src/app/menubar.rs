@@ -34,6 +34,9 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         ("Arrows, Home, End, PgUp, PgDn", "Move (Shift: select)"),
         ("Letters", "Jump to a name"),
         ("Esc", "Clear search or selection"),
+        ("Right-click", "trees' menu (View → Right-click menu… sets it up)"),
+        ("Alt+right-click", "The Windows menu, with every app's extras"),
+        ("Shift+right-click", "Info card (on empty space: the Windows folder menu)"),
     ]),
     ("Previews", &[
         ("Space", "Play / pause the preview pane"),
@@ -62,7 +65,7 @@ impl App {
         let has_sel = !self.tab_ref().selected.is_empty();
         let (can_back, can_fwd) = (self.tab_ref().can_go_back(), !self.tab_ref().forward.is_empty());
         let can_up = self.tab_ref().loc != Location::Computer;
-        let has_clip = self.clip.is_some();
+        let has_clip = self.clip.is_some() || crate::shell::clipboard_has_files();
         egui::menu::bar(ui, |ui| {
             ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.style_mut().spacing.menu_width = 280.0;
@@ -76,7 +79,7 @@ impl App {
             ui.menu_button("File", |ui| {
                 if item(ui, true, "New tab", "Ctrl+T") {
                     let loc = self.tab_ref().loc.clone();
-                    let mut t = Tab::new(loc);
+                    let mut t = Tab::new(loc).sorted_by(self.settings.sort);
                     t.reload(ctx);
                     self.tabs.push(t);
                     self.active = self.tabs.len() - 1;
@@ -179,10 +182,18 @@ impl App {
                 if ui.checkbox(&mut ins, "Folder insights (Ctrl+I)").on_hover_text("With nothing selected, the right pane shows what's in the folder you're in").changed() {
                     self.toggle_insights();
                 }
+                let mut peek = self.settings.folder_peek;
+                if ui.checkbox(&mut peek, "Folder peek on hover").on_hover_text("Rest the mouse on a folder to see its size, types and first few items").changed() {
+                    self.settings.folder_peek = peek;
+                    self.save_soon();
+                }
                 if item(ui, true, "Folder faces…", "") {
                     self.fui.decks_open = true;
                 }
-                ui.menu_button("Folder columns (details)", |ui| {
+                if item(ui, true, "Right-click menu…", "") {
+                    self.menu_prefs_open = true;
+                }
+                ui.menu_button("Details columns", |ui| {
                     self.extra_cols_menu(ui);
                 });
                 let mut hidden = self.settings.show_hidden;
@@ -209,7 +220,7 @@ impl App {
                 }
                 ui.menu_button("Sort by", |ui| {
                     use crate::entries::SortKey;
-                    for (k, label) in [(SortKey::Name, "Name"), (SortKey::Modified, "Date modified"), (SortKey::Type, "Type"), (SortKey::Size, "Size")] {
+                    for (k, label) in [(SortKey::Name, "Name"), (SortKey::Modified, "Date modified"), (SortKey::Type, "Type"), (SortKey::Size, "Size"), (SortKey::Created, "Date created")] {
                         let on = self.settings.sort.key == k;
                         let txt = if on { format!("{label}  {}", if self.settings.sort.descending { "↓" } else { "↑" }) } else { label.to_string() };
                         if ui.selectable_label(on, txt).clicked() {
@@ -254,7 +265,7 @@ impl App {
                 });
                 if item(ui, true, "Refresh", "F5") {
                     self.tab().reload(ctx);
-                    self.drives = shell::drives();
+                    self.refresh_drives();
                 }
             });
             ui.menu_button("Go", |ui| {
