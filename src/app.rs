@@ -622,6 +622,9 @@ impl App {
                 };
                 self.undo.push(u);
                 self.toast_undo(msg);
+            } else if j.replaced_for_good.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                // Everything was replaced for good: done, but nothing to undo.
+                self.toast(if j.kind == OpKind::Move { "Moved; the old items were replaced permanently" } else { "Copied; the old items were replaced permanently" });
             }
             if matches!(j.kind, OpKind::Copy | OpKind::Move) && !done.is_empty() {
                 let dir = done[0].parent().map(Path::to_path_buf);
@@ -2081,6 +2084,7 @@ impl App {
         // A copy/move hit an existing name: ask, as Explorer does.
         if let Some(j) = self.jobs.iter().find(|j| j.pending_conflict().is_some()).cloned() {
             let (src, dst) = j.pending_conflict().unwrap();
+            let for_good = j.replace_is_permanent();
             modal(ctx, &th, "conflict", |ui| {
                 ui.heading("Replace or skip?");
                 ui.add_space(6.0);
@@ -2092,13 +2096,19 @@ impl App {
                 let info = |p: &Path| Entry::from_path(p).map(|e| format!("{} · {}", if e.is_dir { "folder".into() } else { human_size(e.size) }, entries::human_time(e.modified))).unwrap_or_default();
                 ui.label(RichText::new(format!("New:       {}", info(&src))).small());
                 ui.label(RichText::new(format!("Existing:  {}", info(&dst))).small());
+                if for_good {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("The Recycle Bin can't take the existing item here. Replacing it deletes it for good, and this can't be undone.").color(th.danger));
+                }
                 ui.add_space(8.0);
-                let mut all = ui.ctx().data_mut(|d| *d.get_temp_mut_or(egui::Id::new("conflict-all"), false));
+                // Its own tick for deleting for good: never carried over from Replace.
+                let all_id = egui::Id::new(("conflict-all", for_good));
+                let mut all = ui.ctx().data_mut(|d| *d.get_temp_mut_or(all_id, false));
                 ui.checkbox(&mut all, "Do this for all remaining conflicts");
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("conflict-all"), all));
+                ui.ctx().data_mut(|d| d.insert_temp(all_id, all));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Replace").color(Color32::WHITE)).fill(th.accent)).clicked() {
+                    if !for_good && ui.add(egui::Button::new(RichText::new("Replace").color(Color32::WHITE)).fill(th.accent)).clicked() {
                         j.answer(Conflict::Replace, all);
                     }
                     if ui.button("Keep both").clicked() {
@@ -2106,6 +2116,10 @@ impl App {
                     }
                     if ui.button("Skip").clicked() {
                         j.answer(Conflict::Skip, all);
+                    }
+                    // Not where "Replace" was, so a double click can't hit it.
+                    if for_good && ui.add(egui::Button::new(RichText::new("Replace permanently").color(Color32::WHITE)).fill(th.danger)).clicked() {
+                        j.answer(Conflict::ReplacePermanently, all);
                     }
                     if ui.button("Cancel").clicked() {
                         j.request_cancel();
