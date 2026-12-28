@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 /// Connections handled at the same time (downloads hold one each).
 pub const WORKERS: usize = 24;
 /// Of the connections being handled or waiting, at most this many from one
-/// address, so one device can't take every worker.
-pub const PER_ADDR: usize = 16;
+/// address, so one device can't take every worker (a browser opens six).
+pub const PER_ADDR: usize = 10;
 /// Accepted connections waiting for a worker.
 pub const QUEUE: usize = 16;
 /// Request line + headers, in bytes.
@@ -252,10 +252,7 @@ impl Server {
     }
 
     pub fn unblock(&self) {
-        if !self.stop.swap(true, Ordering::SeqCst) {
-            // Wake the accept loop.
-            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500));
-        }
+        self.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -271,6 +268,9 @@ pub fn serve(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>) -> std:
 
 pub fn serve_with(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>, workers: usize, queue: usize) -> std::io::Result<Arc<Server>> {
     let listener = TcpListener::bind(addr)?;
+    // The accept loop looks every `ACCEPT_EVERY` whether it should stop. (It
+    // can't be woken by connecting to it once the network address is gone.)
+    listener.set_nonblocking(true)?;
     let bound = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = sync_channel::<Conn>(queue);
@@ -291,15 +291,16 @@ pub fn serve_with(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>, wo
     let s = stop.clone();
     let open = PerAddr::default();
     std::thread::Builder::new().name("share-server".into()).spawn(move || {
-        for conn in listener.incoming() {
-            if s.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(conn) = conn else {
-                // Out of handles or similar: don't spin.
-                std::thread::sleep(Duration::from_millis(50));
+        while !s.load(Ordering::SeqCst) {
+            let Ok((conn, _)) = listener.accept() else {
+                // Nobody there, or out of handles or similar.
+                std::thread::sleep(ACCEPT_EVERY);
                 continue;
             };
+            // On Windows it takes after the listener.
+            if conn.set_nonblocking(false).is_err() {
+                continue;
+            }
             let (Ok(peer), Ok(local)) = (conn.peer_addr(), conn.local_addr()) else { continue };
             // Not from here: closed without reading anything.
             if !admit(peer.ip(), local.ip()) {
@@ -323,6 +324,8 @@ pub fn serve_with(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>, wo
     })?;
     Ok(Arc::new(Server { addr: bound, stop }))
 }
+
+const ACCEPT_EVERY: Duration = Duration::from_millis(40);
 
 /// Turned-away connections waiting for their 503.
 const BUSY_QUEUE: usize = 64;
@@ -676,6 +679,19 @@ mod tests {
         assert!(body.join().unwrap() < Duration::from_secs(15));
         assert!(head.join().unwrap() < HEAD_DEADLINE + Duration::from_secs(15));
         server.unblock();
+    }
+
+    #[test]
+    fn a_stopped_server_gives_its_port_back() {
+        let server = echo_server(1, 1);
+        let addr = server.server_addr();
+        assert!(send(addr, b"GET /x HTTP/1.1\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 401"));
+        server.unblock();
+        let until = Instant::now() + Duration::from_secs(10);
+        while TcpListener::bind(addr).is_err() {
+            assert!(Instant::now() < until, "still taken");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub enum OpKind {
     Move,
     Recycle,
     Delete,
+    Undo,
 }
 
 impl OpKind {
@@ -27,6 +28,7 @@ impl OpKind {
             OpKind::Move => "Moving",
             OpKind::Recycle => "Moving to Recycle Bin",
             OpKind::Delete => "Deleting",
+            OpKind::Undo => "Undoing",
         }
     }
 }
@@ -79,6 +81,8 @@ pub struct Progress {
     kept: Mutex<Vec<(PathBuf, String)>>,
     /// How many items were replaced for good (never offered for undo).
     pub replaced_for_good: AtomicU64,
+    /// What a failed undo left to do, to try again.
+    pub again: Mutex<Option<Undo>>,
     ask: Mutex<Ask>,
     cv: Condvar,
     pub started: std::time::Instant,
@@ -102,6 +106,7 @@ impl Progress {
             skipped: Mutex::new(Vec::new()),
             kept: Mutex::new(Vec::new()),
             replaced_for_good: AtomicU64::new(0),
+            again: Mutex::new(None),
             ask: Mutex::new(Ask::default()),
             cv: Condvar::new(),
             started: std::time::Instant::now(),
@@ -232,6 +237,25 @@ impl Progress {
     fn error(&self, e: impl std::fmt::Display) {
         self.errors.lock().unwrap().push(e.to_string());
     }
+
+    /// Runs a job's work and marks it finished whatever happens: one that
+    /// crashed would otherwise count as running until trees is closed.
+    fn work(&self, f: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            // What it held when it stopped is still good to read.
+            self.current.clear_poison();
+            self.errors.clear_poison();
+            self.done.clear_poison();
+            self.steps.clear_poison();
+            self.binned.clear_poison();
+            self.skipped.clear_poison();
+            self.kept.clear_poison();
+            self.again.clear_poison();
+            self.ask.clear_poison();
+            self.error("Something went wrong in trees, so this stopped early. Look at the folder to see what was done.");
+        }
+        self.finished.store(true, Ordering::Release);
+    }
 }
 
 /// "head", up to eight names, and the first reason.
@@ -260,11 +284,39 @@ pub fn start(kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Arc<
         .name("trees-fileop".into())
         // Copies walk folders recursively: room for very deep trees.
         .stack_size(64 << 20)
-        .spawn(move || {
-            run(&job, kind, &sources, dest.as_deref());
-            job.finished.store(true, Ordering::Release);
-        })
+        .spawn(move || job.work(|| run(&job, kind, &sources, dest.as_deref())))
         .expect("spawn file op");
+    p
+}
+
+/// Undo something on its own thread. `after`: undos still running. This one
+/// waits for them, because each expects the later ones to be undone already.
+pub fn start_undo(u: Undo, after: Vec<Arc<Progress>>) -> Arc<Progress> {
+    let p = Progress::new(OpKind::Undo);
+    p.total_items.store(1, Ordering::Relaxed);
+    *p.current.lock().unwrap() = u.label();
+    let job = p.clone();
+    std::thread::Builder::new()
+        .name("trees-undo".into())
+        .stack_size(64 << 20)
+        .spawn(move || {
+            job.work(|| {
+                while !job.cancelled() && after.iter().any(|a| !a.finished.load(Ordering::Acquire)) {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                if job.cancelled() {
+                    return; // before it began: nothing was touched
+                }
+                match u.clone().apply() {
+                    Ok(()) => job.done.lock().unwrap().push((PathBuf::new(), PathBuf::new())),
+                    Err(e) => {
+                        *job.again.lock().unwrap() = u.left();
+                        job.error(format!("{e:#}"));
+                    }
+                }
+            })
+        })
+        .expect("spawn undo");
     p
 }
 
@@ -275,12 +327,19 @@ fn run(p: &Progress, kind: OpKind, sources: &[PathBuf], dest: Option<&Path>) {
             // One call for the batch: on Windows that's one shell operation,
             // so Explorer's "Undo delete" and the Recycle Bin see it together.
             *p.current.lock().unwrap() = format!("{} items", sources.len());
+            let there: Vec<&PathBuf> = sources.iter().filter(|s| present(s)).collect();
             match bin::delete_all(sources) {
                 Ok(()) => {
                     p.done_items.store(sources.len() as u64, Ordering::Relaxed);
                     p.done.lock().unwrap().extend(sources.iter().map(|s| (s.clone(), PathBuf::new())));
                 }
-                Err(e) => p.error(format!("Couldn't move to the Recycle Bin: {e}")),
+                Err(e) => {
+                    // Some may have gone before it stopped: those can be undone.
+                    let went: Vec<_> = there.iter().filter(|s| !present(s)).map(|s| (s.to_path_buf(), PathBuf::new())).collect();
+                    p.done_items.store(went.len() as u64, Ordering::Relaxed);
+                    p.done.lock().unwrap().extend(went);
+                    p.error(format!("Couldn't move to the Recycle Bin: {e}"));
+                }
             }
         }
         OpKind::Delete => {
@@ -319,6 +378,7 @@ fn run(p: &Progress, kind: OpKind, sources: &[PathBuf], dest: Option<&Path>) {
             }
             p.report_leftovers();
         }
+        OpKind::Undo => {} // start_undo
     }
 }
 
@@ -863,19 +923,17 @@ fn copy_file(p: &Progress, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resul
             }
             let n = from.read(&mut buf)?;
             if n == 0 {
+                // The end came early (a share dropping out)?
+                if total < meta.len() {
+                    bail!("only part of {} could be read", display_name(src));
+                }
                 // A move deletes the original next: have the copy on the disk
                 // first, not only in memory (a drive pulled right after
                 // "Moved"). Tiny files skip the wait, there can be thousands.
-                if p.kind == OpKind::Move {
-                    // The end came early (a share dropping out)?
-                    if total < meta.len() {
-                        bail!("only part of {} could be read", display_name(src));
-                    }
-                    if total >= SYNC_FROM {
-                        match to.sync_all() {
-                            Err(e) if !cant_sync(&e) => return Err(e.into()),
-                            _ => {}
-                        }
+                if p.kind == OpKind::Move && total >= SYNC_FROM {
+                    match to.sync_all() {
+                        Err(e) if !cant_sync(&e) => return Err(e.into()),
+                        _ => {}
                     }
                 }
                 if to.metadata()?.len() != total {
@@ -893,6 +951,7 @@ fn copy_file(p: &Progress, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resul
         let _ = fs::remove_file(dst); // ours: created new above
         return copied;
     }
+    keep_origin(src, dst);
     // Keep the original's dates and read-only flag, as Explorer does.
     if let Ok(m) = meta.modified() {
         let _ = to.set_modified(m);
@@ -901,6 +960,25 @@ fn copy_file(p: &Progress, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resul
     keep_attributes(dst, meta);
     Ok(true)
 }
+
+/// "This came from the internet" goes along with the file, so Windows still
+/// warns before running the copy. Drives that can't hold the mark go without.
+#[cfg(windows)]
+fn keep_origin(src: &Path, dst: &Path) {
+    let mark = |p: &Path| {
+        let mut s = any_length(p).into_os_string();
+        s.push(":Zone.Identifier");
+        s
+    };
+    let mut text = Vec::new();
+    let read = fs::File::open(mark(src)).and_then(|f| f.take(64 * 1024).read_to_end(&mut text));
+    if read.is_ok() && !text.is_empty() {
+        let _ = fs::write(mark(dst), text);
+    }
+}
+
+#[cfg(not(windows))]
+fn keep_origin(_src: &Path, _dst: &Path) {}
 
 /// From this size a moved file is flushed to disk before its original goes.
 const SYNC_FROM: u64 = 64 * 1024;
@@ -1042,6 +1120,26 @@ impl Undo {
         }
     }
 
+    fn paths(&self) -> Vec<&Path> {
+        match self {
+            Undo::Renamed { from, to } => vec![from, to],
+            Undo::Transferred { steps, .. } => steps.iter().flat_map(|s| [s.from.as_path(), s.to.as_path()]).collect(),
+            Undo::Created(p) => vec![p],
+            Undo::Recycled(v) => v.iter().map(PathBuf::as_path).collect(),
+        }
+    }
+
+    /// Whether the other change was to some of the same items, or to
+    /// something inside or around them. The earlier of the two then can't be
+    /// undone first: its paths may name something else by now.
+    pub fn meets(&self, other: &Undo) -> bool {
+        let inside = |a: &Undo, b: &Undo| {
+            let around: HashSet<String> = b.paths().into_iter().map(path_key).collect();
+            a.paths().into_iter().any(|p| p.ancestors().any(|x| around.contains(&path_key(x))))
+        };
+        inside(self, other) || inside(other, self)
+    }
+
     /// The undo entry for a finished job, if it can be undone.
     pub fn for_job(p: &Progress) -> Option<Undo> {
         match p.kind {
@@ -1054,7 +1152,22 @@ impl Undo {
                 let done: Vec<_> = p.done.lock().unwrap().iter().map(|(s, _)| s.clone()).collect();
                 (!done.is_empty()).then_some(Undo::Recycled(done))
             }
-            OpKind::Delete => None,
+            OpKind::Delete | OpKind::Undo => None,
+        }
+    }
+
+    /// What there still is to undo after `apply` failed, if trying again
+    /// makes sense (a file that was in use, a drive that was away).
+    fn left(self) -> Option<Undo> {
+        match self {
+            Undo::Renamed { from, to } => present(&to).then_some(Undo::Renamed { from, to }),
+            Undo::Created(p) => present(&p).then_some(Undo::Created(p)),
+            Undo::Recycled(v) => {
+                let v: Vec<PathBuf> = v.into_iter().filter(|p| !present(p)).collect();
+                (!v.is_empty()).then_some(Undo::Recycled(v))
+            }
+            // Partly undone: starting over could take it further apart.
+            Undo::Transferred { .. } => None,
         }
     }
 
@@ -1063,7 +1176,8 @@ impl Undo {
     pub fn apply(self) -> Result<()> {
         match self {
             Undo::Renamed { from, to } => {
-                if from.exists() {
+                // "Photo" back to "photo" is the same file, not another one.
+                if present(&from) && !same_but_case(&to, &from) {
                     bail!("{} exists again", from.display());
                 }
                 fs::rename(to, from)?;
@@ -1520,12 +1634,16 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf> {
     // A case-only rename ("photo" → "Photo") is fine on Windows even though
     // the target "exists" (it's the same file).
     // On a disk where case counts it can be another file.
-    let case_only = target.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase() && fs::canonicalize(path).ok() == fs::canonicalize(&target).ok();
-    if target.exists() && !case_only {
+    if target.exists() && !same_but_case(path, &target) {
         bail!("There's already an item named {new_name} here.");
     }
     fs::rename(path, &target)?;
     Ok(target)
+}
+
+/// Two spellings of one file's name.
+fn same_but_case(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() && fs::canonicalize(a).ok() == fs::canonicalize(b).ok()
 }
 
 pub fn new_folder(dir: &Path) -> Result<PathBuf> {
@@ -1799,6 +1917,121 @@ mod tests {
         while !p.finished.load(Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn undos_run_one_after_another_on_their_own_thread() {
+        let d = tmp("undoqueue");
+        fs::write(d.join("a.txt"), "x").unwrap();
+        rename(&d.join("a.txt"), "b.txt").unwrap();
+        rename(&d.join("b.txt"), "c.txt").unwrap();
+        let first = Progress::new(OpKind::Undo); // still running
+        let later = start_undo(Undo::Renamed { from: d.join("b.txt"), to: d.join("c.txt") }, vec![first.clone()]);
+        let last = start_undo(Undo::Renamed { from: d.join("a.txt"), to: d.join("b.txt") }, vec![first.clone(), later.clone()]);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(names(&d), ["c.txt"], "waits its turn");
+        first.finished.store(true, Ordering::Release);
+        finish(&last);
+        assert!(errors(&later).is_empty() && errors(&last).is_empty());
+        assert_eq!(names(&d), ["a.txt"]);
+        // Cancelled before its turn: it does nothing.
+        let never = start_undo(Undo::Created(d.join("a.txt")), vec![Progress::new(OpKind::Undo)]);
+        never.request_cancel();
+        finish(&never);
+        assert!(never.done.lock().unwrap().is_empty());
+        assert_eq!(names(&d), ["a.txt"]);
+        done(&d);
+    }
+
+    #[test]
+    fn a_failed_undo_can_be_tried_again() {
+        let d = tmp("undoagain");
+        fs::write(d.join("new.txt"), "x").unwrap();
+        fs::write(d.join("old.txt"), "in the way").unwrap();
+        let p = start_undo(Undo::Renamed { from: d.join("old.txt"), to: d.join("new.txt") }, Vec::new());
+        finish(&p);
+        assert!(errors(&p)[0].contains("exists again"), "{:?}", errors(&p));
+        let again = p.again.lock().unwrap().take().unwrap();
+        fs::remove_file(d.join("old.txt")).unwrap();
+        let p = start_undo(again, Vec::new());
+        finish(&p);
+        assert!(errors(&p).is_empty());
+        assert_eq!(names(&d), ["old.txt"]);
+        // Nothing left to undo: no second try.
+        assert!(Undo::Created(d.join("gone")).left().is_none());
+        done(&d);
+    }
+
+    #[test]
+    fn changes_to_the_same_files_are_told_apart() {
+        let gone = |p: &str| Undo::Recycled(vec![p.into()]);
+        let moved = |from: &str, to: &str| {
+            let step = Step { from: from.into(), to: to.into(), arrived: true, replaced: false, pick: None };
+            Undo::Transferred { moved: true, steps: vec![step], kept: Vec::new() }
+        };
+        assert!(gone("/x/a.txt").meets(&gone("/x/a.txt")));
+        assert!(!gone("/x/a.txt").meets(&gone("/x/b.txt")));
+        assert!(!gone("/x/a").meets(&gone("/x/ab")), "only a longer name");
+        assert!(moved("/x/f", "/y/f").meets(&Undo::Renamed { from: "/y/f".into(), to: "/y/g".into() }));
+        assert!(moved("/x/f", "/y/f").meets(&gone("/y")), "the folder around it");
+        assert!(gone("/y").meets(&moved("/x/f", "/y/f")));
+    }
+
+    #[test]
+    fn undoing_a_change_of_case_works() {
+        let d = tmp("undocase");
+        fs::write(d.join("photo.txt"), "x").unwrap();
+        let to = rename(&d.join("photo.txt"), "Photo.txt").unwrap();
+        Undo::Renamed { from: d.join("photo.txt"), to }.apply().unwrap();
+        assert_eq!(names(&d), ["photo.txt"]);
+        done(&d);
+    }
+
+    #[test]
+    fn a_job_that_crashes_still_ends() {
+        let p = Progress::new(OpKind::Copy);
+        p.work(|| {
+            let _held = p.errors.lock().unwrap();
+            panic!("test");
+        });
+        assert!(p.finished.load(Ordering::Acquire));
+        assert_eq!(errors(&p).len(), 1, "and what it held can be read");
+    }
+
+    #[test]
+    fn a_recycle_that_stops_halfway_offers_undo_for_what_went() {
+        let d = tmp("halfbin");
+        for n in ["a.txt", "toobig.txt", "z.txt"] {
+            fs::write(d.join(n), n).unwrap();
+        }
+        let p = start(OpKind::Recycle, vec![d.join("a.txt"), d.join("toobig.txt"), d.join("z.txt")], None);
+        finish(&p);
+        assert_eq!(errors(&p).len(), 1);
+        assert_eq!(names(&d), ["toobig.txt", "z.txt"]);
+        let u = Undo::for_job(&p).unwrap();
+        assert_eq!(u.label(), "Restore 1 item from the Recycle Bin");
+        u.apply().unwrap();
+        assert_eq!(names(&d), ["a.txt", "toobig.txt", "z.txt"]);
+        done(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_still_says_it_came_from_the_internet() {
+        let d = tmp("origin");
+        fs::write(d.join("setup.exe"), "x").unwrap();
+        let mark = |p: PathBuf| PathBuf::from(format!("{}:Zone.Identifier", p.display()));
+        fs::write(mark(d.join("setup.exe")), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        fs::File::options().write(true).open(d.join("setup.exe")).unwrap().set_modified(old).unwrap();
+        fs::create_dir(d.join("to")).unwrap();
+        let p = start(OpKind::Copy, vec![d.join("setup.exe")], Some(d.join("to")));
+        finish(&p);
+        assert!(errors(&p).is_empty());
+        assert!(read(mark(d.join("to").join("setup.exe"))).contains("ZoneId=3"));
+        let when = |p: PathBuf| fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(when(d.join("setup.exe")), when(d.join("to").join("setup.exe")), "and keeps its date");
+        done(&d);
     }
 
     fn errors(p: &Progress) -> Vec<String> {

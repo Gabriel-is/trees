@@ -169,7 +169,8 @@ pub struct Pairing {
     pub incoming: bool,
     pub peer_id: String,
     pub name: String,
-    ip: IpAddr,
+    /// The other device (its port only when the pairing started here).
+    addr: SocketAddr,
     created: Instant,
     code: String,
     key: String,
@@ -221,6 +222,8 @@ pub struct PairView {
     pub peer_id: String,
     pub name: String,
     pub code: String,
+    /// This trees is paired with that device already; Pair replaces that.
+    pub again: bool,
 }
 
 pub fn view(hub: &Hub) -> Option<PairView> {
@@ -228,7 +231,13 @@ pub fn view(hub: &Hub) -> Option<PairView> {
     if slot.as_ref().is_some_and(|p| p.expired()) {
         *slot = None;
     }
-    slot.as_ref().map(|p| PairView { incoming: p.incoming, peer_id: p.peer_id.clone(), name: p.name.clone(), code: p.code.clone() })
+    slot.as_ref().map(|p| PairView {
+        incoming: p.incoming,
+        peer_id: p.peer_id.clone(),
+        name: p.name.clone(),
+        code: p.code.clone(),
+        again: hub.peers.lock().is_ok_and(|l| l.get(&p.peer_id).is_some()),
+    })
 }
 
 /// The person pressed Pair (or Cancel) after comparing the codes. `seen` is
@@ -241,7 +250,18 @@ pub fn answer(hub: &Hub, seen: &PairView, accept: bool) {
     let p = slot.take().unwrap();
     if !accept && p.incoming {
         if let Ok(mut g) = hub.guard.lock() {
-            g.pair_declined(p.ip, Instant::now());
+            g.pair_declined(p.addr.ip(), Instant::now());
+        }
+    }
+    if !accept && !p.incoming {
+        // Take the prompt off the other screen too. If that doesn't arrive,
+        // it goes by itself after `PAIR_TTL`.
+        if let (Some(me), addr, key) = (my_id(hub), p.addr, p.key.clone()) {
+            std::thread::spawn(move || {
+                if let Some(sig) = sign(&key, CANCEL, &cancel_text(&me)) {
+                    let _ = post(addr, "/api/pair/cancel", &json!({"id": me, "sig": sig}));
+                }
+            });
         }
     }
     if accept && !p.expired() {
@@ -395,6 +415,13 @@ impl Exchange {
 const ASK: &str = "ask";
 const PROOF: &str = "proof";
 const OFFER: &str = "offer";
+const CANCEL: &str = "cancel";
+
+/// What a cancel signs. The key is that one pairing's own, so it can't be
+/// used against another.
+fn cancel_text(id: &str) -> String {
+    format!("trees-pair-{VERSION}\ncancel\n{id}")
+}
 
 /// This trees' own id.
 fn my_id(hub: &Hub) -> Option<String> {
@@ -500,11 +527,29 @@ pub fn on_reveal(hub: &Hub, args: &Value, ip: IpAddr) -> Result<Value, Refusal> 
     }
     let (code, key) = derive(h.secret, &their_pub, [(id, &their_pub), (&me, &h.my_pub)]).map_err(|e| (400, e))?;
     hellos.codes.push((strike_key(ip), now));
-    *slot = Some(Pairing { incoming: true, peer_id: h.id, name: h.name, ip, created: now, code, key });
+    *slot = Some(Pairing { incoming: true, peer_id: h.id, name: h.name, addr: SocketAddr::new(ip, 0), created: now, code, key });
     drop(slot);
     drop(hellos);
     hub.repaint();
     Ok(json!({"pub": hex(&h.my_pub)}))
+}
+
+/// The device that started the pairing on this screen gave it up: only it has
+/// the key the cancel is signed with. No strike and no waiting time for it.
+pub fn on_cancel(hub: &Hub, args: &Value, ip: IpAddr) -> Result<(), Refusal> {
+    let (Some(id), Some(sig)) = (token(args, "id"), hex32(&args["sig"])) else { return Err(bad_request()) };
+    let mut slot = hub.pairing.lock().map_err(|_| broken())?;
+    let Some(p) = slot.as_ref().filter(|p| p.incoming && p.peer_id == id && p.addr.ip() == ip) else {
+        return Ok(()); // answered or timed out in the meantime
+    };
+    if !signed(&p.key, CANCEL, &cancel_text(id), &sig) {
+        return Err(bad_request());
+    }
+    let name = p.name.clone();
+    *slot = None;
+    drop(slot);
+    hub.note(format!("{name} cancelled the pairing"));
+    Ok(())
 }
 
 /// A proof given, waiting for its offer.
@@ -528,7 +573,7 @@ pub fn prove(hub: &Hub, args: &Value, ip: IpAddr, local: SocketAddr) -> Result<V
     let (Some(from), Some(nonce), Some(sig)) = (token(args, "from"), token(args, "nonce"), hex32(&args["sig"])) else { return Err(NoProof::Bad) };
     // First the pairing, then the peers: `answer` moves one to the other while
     // it holds the pairing.
-    if hub.pairing.lock().is_ok_and(|s| s.as_ref().is_some_and(|p| p.incoming && !p.expired() && p.peer_id == from && p.ip == ip)) {
+    if hub.pairing.lock().is_ok_and(|s| s.as_ref().is_some_and(|p| p.incoming && !p.expired() && p.peer_id == from && p.addr.ip() == ip)) {
         return Err(NoProof::Pending);
     }
     let (peer, me) = {
@@ -623,7 +668,7 @@ pub fn start_outgoing(hub: &Hub, addr: SocketAddr, peer_id: &str, name: &str) ->
     if slot.as_ref().is_some_and(|p| !p.expired()) {
         return Err(OTHER.into());
     }
-    *slot = Some(Pairing { incoming: false, peer_id: peer_id.to_string(), name: name.to_string(), ip: addr.ip(), created: Instant::now(), code, key });
+    *slot = Some(Pairing { incoming: false, peer_id: peer_id.to_string(), name: name.to_string(), addr, created: Instant::now(), code, key });
     drop(slot);
     hub.repaint();
     Ok(())

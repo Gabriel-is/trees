@@ -21,6 +21,9 @@ pub struct Device {
     pub peer_id: String,
 }
 
+/// Most devices listed: anyone on the network can announce any number.
+const MAX_DEVICES: usize = 64;
+
 static DEVICES: RwLock<Vec<Device>> = RwLock::new(Vec::new());
 static DAEMON: Mutex<Option<ServiceDaemon>> = Mutex::new(None);
 /// The full mDNS name this trees is announced under, while it is.
@@ -96,7 +99,9 @@ fn handle(ev: ServiceEvent) {
             let dev = Device { id: id_for(&full), name, addr: SocketAddr::new(ip, info.get_port()), fullname: full, peer_id };
             if let Ok(mut list) = DEVICES.write() {
                 list.retain(|d| d.fullname != dev.fullname);
-                list.push(dev);
+                if list.len() < MAX_DEVICES {
+                    list.push(dev);
+                }
             }
         }
         ServiceEvent::ServiceRemoved(_, full) => {

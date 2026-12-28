@@ -140,6 +140,7 @@ impl AgentUi {
 const NOT_A_PATH: Refusal = Refusal::new("bad_path", "Give a full path, without \"..\".");
 const GONE: Refusal = Refusal::new("not_found", "There is nothing at that path.");
 const NO_TAB: Refusal = Refusal::new("no_such_tab", "There is no tab with that number; see state.");
+const QUESTION_OPEN: Refusal = Refusal::new("question_open", "The user is answering a question about files. Try again after that.");
 const FAILED: Refusal = Refusal::new("failed", "That didn't work. The user can see why in the app.");
 
 /// A full path in its plain form. Device paths, `..` and named streams have
@@ -225,18 +226,21 @@ fn count(n: usize) -> String {
 fn what_goes(paths: &[PathBuf]) -> String {
     let mut s = count(paths.len());
     for p in paths.iter().filter(|p| p.is_dir()).take(20) {
-        let n = std::fs::read_dir(p).map(|d| d.take(10_000).count()).unwrap_or(0);
-        s.push_str(&format!(" {} holds {n}.", p.file_name().unwrap_or_default().to_string_lossy()));
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        s.push_str(&match std::fs::read_dir(p) {
+            Ok(d) => format!(" {name} holds {}.", d.take(10_000).count()),
+            Err(_) => format!(" What's in {name} can't be read."),
+        });
     }
     s
 }
 
 /// Changes when another file is at one of these paths, or something in the
-/// folders does (the first few thousand items, outer ones first; a folder
-/// swapped for one with the same things in it counts as the same).
+/// folders does (the first few thousand items, outer ones first).
 fn fingerprint(paths: &[PathBuf]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut born = std::collections::hash_map::DefaultHasher::new();
     let mut add = |p: &Path, m: std::io::Result<std::fs::Metadata>| {
         p.hash(&mut h);
         m.ok().map(|m| (m.len(), m.modified().ok(), m.created().ok(), m.is_dir())).hash(&mut h);
@@ -252,12 +256,15 @@ fn fingerprint(paths: &[PathBuf]) -> u64 {
     }
     let mut left = 5000;
     while let Some(d) = folders.pop_front() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten().take(left) {
+        // A drive that goes away gives errors without end: stop at the first.
+        for e in std::fs::read_dir(&d).into_iter().flatten().map_while(Result::ok).take(left) {
             left -= 1;
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 // Not its date: Windows brings that up to date in the listing
                 // some time later. What's in it is looked at instead.
+                // The date it was made does stay, and tells an empty one apart.
                 add(&e.path(), Err(std::io::ErrorKind::Other.into()));
+                e.metadata().ok().and_then(|m| m.created().ok()).hash(&mut born);
                 folders.push_back(e.path());
             } else {
                 add(&e.path(), e.metadata());
@@ -267,6 +274,7 @@ fn fingerprint(paths: &[PathBuf]) -> u64 {
             break;
         }
     }
+    born.finish().hash(&mut h);
     h.finish()
 }
 
@@ -350,7 +358,7 @@ fn must_wait(c: &Call, asks: &[Call], hold: bool, any_jobs: bool) -> Option<Refu
         return None;
     }
     if asks.iter().any(|a| a.id < c.id && on_files(a)) {
-        return Some(Refusal::new("question_open", "The user is answering a question about files. Try again after that."));
+        return Some(QUESTION_OPEN);
     }
     let deletes = matches!(c.command.as_str(), "recycle" | "delete_forever");
     (hold || (deletes && any_jobs)).then_some(Refusal::new("busy", "trees is still copying, moving or deleting. Try again when running_jobs in state is 0."))
@@ -404,15 +412,18 @@ impl Host for Hands<'_> {
             "pinned": a.settings.pinned,
             "tags": a.labels.tags.iter().map(|t| t.0.name.as_str()).collect::<Vec<_>>(),
             "running_jobs": a.jobs.len(),
-            "can_undo": a.undo.last().map(|u| u.label()),
+            "can_undo": a.undo.last().map(|u| u.1.label()),
         })
     }
 
     fn check(&mut self, c: &Call) -> Verdict {
         let asks: Vec<Call> = self.0.agent.surface.asks().into_iter().map(|a| a.call).collect();
-        let running = |deletes: bool| self.0.jobs.iter().any(|j| !j.finished.load(std::sync::atomic::Ordering::Acquire) && (!deletes || matches!(j.kind, OpKind::Recycle | OpKind::Delete)));
+        let running = |deletes: bool| self.0.jobs.iter().any(|j| !j.finished.load(std::sync::atomic::Ordering::Acquire) && (!deletes || matches!(j.kind, OpKind::Recycle | OpKind::Delete | OpKind::Undo)));
         // The person's own deletes count like an agent's, from the question on.
-        let hold = !self.0.agent.jobs.is_empty() || self.0.confirm.is_some() || running(true);
+        let hold = !self.0.agent.jobs.is_empty() || running(true);
+        if on_files(c) && !c.dry_run && self.0.confirm.is_some() {
+            return Verdict::Refuse(QUESTION_OPEN);
+        }
         if let Some(r) = must_wait(c, &asks, hold, running(false)) {
             return Verdict::Refuse(r);
         }
@@ -429,7 +440,7 @@ impl Host for Hands<'_> {
                 }
                 if c.command == "undo" {
                     // Another change to undo on top: that's another question.
-                    let n = self.0.undo.len() as u64;
+                    let n = self.0.undo.last().map_or(0, |u| u.0);
                     return Verdict::Ask(Some(note_changes(&mut self.0.agent.seen, c.id, n, text)));
                 }
                 let from = call_paths(c).map(|p| p.0).unwrap_or_default();
@@ -451,7 +462,7 @@ impl Hands<'_> {
         if c.command == "undo" && c.text("what") == Some("files") {
             // It may be the user's own change.
             return match self.0.undo.last() {
-                Some(u) => Verdict::Ask(Some(format!("{}.", u.label()))),
+                Some((_, u)) => Verdict::Ask(Some(format!("{}.", u.label()))),
                 None => Verdict::Refuse(Refusal::new("nothing_to_undo", "There is nothing to undo.")),
             };
         }
@@ -596,7 +607,11 @@ impl Hands<'_> {
                 a.agent.layout.value = a.agent.before.pop().ok_or(Refusal::new("nothing_to_undo", "There is nothing to undo."))?;
                 a.use_layout();
             }
-            "undo" => a.apply(Action::Undo, ctx),
+            "undo" => {
+                let u = a.undo.take(None).ok_or(Refusal::new("nothing_to_undo", "There is nothing to undo."))?;
+                let j = a.start_undo(u);
+                return Ok(a.agent_waits(c, j));
+            }
             "open" => {
                 let p = first.ok_or(NOT_A_PATH)?;
                 there(&p)?;
@@ -633,7 +648,7 @@ pub fn log_name(a: &Action) -> Option<&'static str> {
         Action::Recycle(_) => "recycle",
         Action::DeleteForever(_) => "delete_forever",
         Action::Paste | Action::DropOn { .. } => "copy_or_move",
-        Action::Undo => "undo",
+        Action::Undo | Action::UndoToast(_) => "undo",
         Action::NewFolder => "new_folder",
         Action::NewTextFile => "new_text_file",
         Action::TagFiles { .. } | Action::Untag { .. } => "tag",
@@ -652,6 +667,11 @@ impl App {
     fn agent_job(&mut self, c: &Call, kind: OpKind, paths: Vec<PathBuf>, to: Option<PathBuf>) -> Ran {
         let j = fileops::start(kind, paths, to);
         self.jobs.push(j.clone());
+        self.agent_waits(c, j)
+    }
+
+    /// The agent gets its answer when the job ends.
+    fn agent_waits(&mut self, c: &Call, j: Arc<Progress>) -> Ran {
         self.agent.jobs.push(AgentJob { call: c.id, client: c.client.clone(), job: j, asking: None });
         Ran::Later
     }
@@ -906,7 +926,7 @@ impl App {
                 self.agent.problem = None;
                 self.save_soon();
             }
-            ui.label(RichText::new("Agents you allow can look around, search, copy, move and rename. Deleting, opening files and anything in system folders asks you first. Sharing and this window are always yours alone.").color(th.text_weak));
+            ui.label(RichText::new("Agents you allow can look around, search, copy, move and rename. Deleting, opening files and changing anything in system folders asks you first. Sharing and this window are always yours alone.").color(th.text_weak));
             if let Some(p) = &self.agent.problem {
                 ui.label(RichText::new(p).color(th.warn));
             }
@@ -1023,7 +1043,9 @@ fn side_at(x: f32, left: f32, width: f32) -> (&'static str, usize) {
 /// Text from an agent with nothing hidden in it: characters that turn text
 /// around or don't show could make a name look like another one.
 fn visible_text(s: &str) -> String {
-    s.chars().map(|c| if (c.is_control() && c != '\n') || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') { '□' } else { c }).collect()
+    // Fillers that take up room but show nothing, and the tag characters.
+    let blank = |c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{206f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' | '\u{e0000}'..='\u{e007f}');
+    s.chars().map(|c| if c != '\n' && (crate::share::hidden_char(c) || blank(c)) { '□' } else { c }).collect()
 }
 
 fn setup_command(client: &str) -> String {
@@ -1195,6 +1217,14 @@ mod tests {
         // However much else is asked in between, the change isn't forgotten.
         (10..1000).for_each(|id| drop(ask(&[], id)));
         assert_eq!(then.0, ask(&file, 1));
+        // An empty folder in the place of another empty one.
+        std::fs::create_dir_all(d.join("e/box")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        let before = fingerprint(&[d.join("e")]);
+        std::fs::rename(d.join("e/box"), d.join("gone")).unwrap();
+        std::fs::rename(d.join("other"), d.join("e/box")).unwrap();
+        assert_ne!(before, fingerprint(&[d.join("e")]));
         let v = judge(&call("copy_to", json!({"paths": [d.join("in/x").display().to_string()], "folder": d.join("out").display().to_string()}), false));
         assert!(matches!(&v, Verdict::Ask(Some(t)) if t.contains("combined")), "{v:?}");
         let _ = std::fs::remove_dir_all(&d);
@@ -1256,6 +1286,7 @@ mod tests {
     #[test]
     fn names_cant_hide_characters() {
         assert_eq!(visible_text("a\u{202e}gpj.exe\u{200b}"), "a□gpj.exe□");
+        assert_eq!(visible_text("a\u{3164}\u{e0041}\u{ad}\u{61c}b\nc"), "a□□□□b\nc");
     }
 
     #[test]
