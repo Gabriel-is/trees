@@ -47,20 +47,35 @@ const TOOL_TIME: Duration = Duration::from_secs(90);
 const INFO_ITEMS: u64 = 400_000;
 const INFO_TIME: Duration = Duration::from_secs(15);
 
+/// How long requests already received may still take once the client has
+/// closed its end.
+const EOF_GRACE: Duration = Duration::from_secs(30);
+
 pub fn serve() {
+    serve_on(std::io::stdin().lock(), std::io::stdout(), EOF_GRACE, |msg, env| handle_with(msg, env));
+}
+
+/// A tool call being worked on.
+struct Call {
+    id: Value,
+    stop: Arc<AtomicBool>,
+}
+
+fn serve_on<W: Write + Send + 'static>(input: impl BufRead, out: W, grace: Duration, tool: fn(&Value, &Env) -> Option<Value>) {
     use std::collections::HashMap;
     use std::sync::Mutex;
-    let stdin = std::io::stdin();
-    let out = Arc::new(Mutex::new(std::io::stdout()));
-    let send = |out: &Mutex<std::io::Stdout>, r: &Value| {
+    let out = Arc::new(Mutex::new(out));
+    let send = |out: &Mutex<W>, r: &Value| {
         let mut o = out.lock().unwrap();
         let _ = writeln!(o, "{r}");
         let _ = o.flush();
     };
     // Tool calls run on their own threads so a slow one doesn't hold up the
     // next request (even a ping), and `notifications/cancelled` can stop it.
-    let running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
-    for line in stdin.lock().lines() {
+    // A call is answered by whoever takes it off this list.
+    let running: Arc<Mutex<HashMap<u64, Call>>> = Arc::default();
+    let mut calls = 0u64;
+    for line in input.lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
@@ -75,28 +90,40 @@ pub fn serve() {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         if method == "notifications/cancelled" {
             if let Some(id) = msg.get("params").and_then(|p| p.get("requestId")) {
-                if let Some(stop) = running.lock().unwrap().get(&id.to_string()) {
-                    stop.store(true, Ordering::Relaxed);
-                }
+                // A cancelled request gets no answer (MCP: SHOULD NOT respond).
+                running.lock().unwrap().retain(|_, c| {
+                    let keep = c.id != *id;
+                    if !keep {
+                        c.stop.store(true, Ordering::Relaxed);
+                    }
+                    keep
+                });
             }
             continue;
         }
         if let (Some(id), "tools/call") = (msg.get("id").cloned(), method) {
-            let key = id.to_string();
+            calls += 1;
+            let key = calls;
             let stop = Arc::new(AtomicBool::new(false));
-            running.lock().unwrap().insert(key.clone(), stop.clone());
-            let (tool_out, running) = (out.clone(), running.clone());
+            running.lock().unwrap().insert(key, Call { id: id.clone(), stop: stop.clone() });
+            let (tool_out, still) = (out.clone(), running.clone());
             let spawned = std::thread::Builder::new().name("trees-mcp-tool".into()).stack_size(TOOL_STACK).spawn(move || {
-                let env = Env { stop: stop.clone(), ..Env::default() };
-                let reply = handle_with(&msg, &env);
-                running.lock().unwrap().remove(&key);
-                // A cancelled request gets no answer (MCP: SHOULD NOT respond).
-                if let Some(r) = reply.filter(|_| !stop.load(Ordering::Relaxed)) {
-                    send(&tool_out, &r);
+                let env = Env { stop, ..Env::default() };
+                let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tool(&msg, &env)))
+                    .unwrap_or_else(|_| Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "the tool failed"}})));
+                // Answered before the list lets go of it, so the end below
+                // never cuts an answer off.
+                let mut still = still.lock().unwrap();
+                if still.remove(&key).is_some() {
+                    if let Some(r) = reply {
+                        send(&tool_out, &r);
+                    }
                 }
             });
             if spawned.is_err() {
-                send(&out, &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "couldn't start the tool"}}));
+                if let Some(c) = running.lock().unwrap().remove(&key) {
+                    send(&out, &json!({"jsonrpc": "2.0", "id": c.id, "error": {"code": -32603, "message": "couldn't start the tool"}}));
+                }
             }
             continue;
         }
@@ -104,9 +131,14 @@ pub fn serve() {
             send(&out, &r);
         }
     }
-    // The client went away: stop whatever is still running.
-    for stop in running.lock().unwrap().values() {
-        stop.store(true, Ordering::Relaxed);
+    // No more requests: finish the ones there are, within reason.
+    let until = Instant::now() + grace;
+    while Instant::now() < until && !running.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for (_, c) in running.lock().unwrap().drain() {
+        c.stop.store(true, Ordering::Relaxed);
+        send(&out, &json!({"jsonrpc": "2.0", "id": c.id, "error": {"code": -32603, "message": "stopped: the input was closed and this took too long"}}));
     }
 }
 
@@ -774,6 +806,57 @@ mod tests {
         assert!(names.contains(&"search_files".to_string()) && names.contains(&"disk_usage".to_string()));
         let r = handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "nope"})).unwrap();
         assert_eq!(r["error"]["code"], -32601);
+    }
+
+    /// What a test server wrote.
+    #[derive(Clone, Default)]
+    struct Out(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for Out {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs the server over `lines`, then end of input. Calls take
+    /// `arguments.ms`; the answers by id.
+    fn serve_lines(lines: &[Value], grace: Duration) -> std::collections::BTreeMap<i64, Value> {
+        fn slow(msg: &Value, env: &Env) -> Option<Value> {
+            let ms = msg["params"]["arguments"]["ms"].as_u64().expect("a number");
+            env.wait(Duration::from_millis(ms), || false);
+            Some(json!({"jsonrpc": "2.0", "id": msg["id"], "result": ms}))
+        }
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let out = Out::default();
+        serve_on(input.as_bytes(), out.clone(), grace, slow);
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let answers: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let by_id: std::collections::BTreeMap<i64, Value> = answers.iter().map(|a| (a["id"].as_i64().unwrap(), a.clone())).collect();
+        assert_eq!(by_id.len(), answers.len(), "one answer each: {text}");
+        by_id
+    }
+
+    #[test]
+    fn requests_already_received_are_answered_after_the_input_closes() {
+        let call = |id: i64, ms: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"arguments": {"ms": ms}}});
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}});
+        let ping = json!({"jsonrpc": "2.0", "id": 4, "method": "ping"});
+        let t0 = Instant::now();
+        let got = serve_lines(&[call(1, json!(400)), call(2, json!(10)), call(3, json!(60_000)), cancel, ping, call(5, json!("x"))], Duration::from_secs(20));
+        assert!(t0.elapsed() < Duration::from_secs(10), "it doesn't wait for a cancelled one");
+        assert_eq!(got.keys().copied().collect::<Vec<_>>(), [1, 2, 4, 5]);
+        assert_eq!((&got[&1]["result"], &got[&2]["result"]), (&json!(400), &json!(10)));
+        assert_eq!(got[&5]["error"]["code"], -32603, "a tool that fails still answers");
+        // But not forever.
+        let t0 = Instant::now();
+        let got = serve_lines(&[call(1, json!(60_000)), call(2, json!(10))], Duration::from_millis(500));
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        assert_eq!(got[&2]["result"], 10);
+        assert!(got[&1]["error"]["message"].as_str().unwrap().contains("took too long"));
     }
 
     #[test]
