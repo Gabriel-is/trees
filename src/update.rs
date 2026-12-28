@@ -425,6 +425,11 @@ fn under_program_files(dir: &Path) -> bool {
     })
 }
 
+/// "Restart to update" was called off: back to the usual way.
+pub fn dont_restart() {
+    *INSTALL_ON_EXIT.lock().unwrap() = None;
+}
+
 /// Install the ready update when trees closes; `relaunch` starts the new trees.
 pub fn install_on_exit(relaunch: bool) {
     *INSTALL_ON_EXIT.lock().unwrap() = Some(relaunch);

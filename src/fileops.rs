@@ -866,8 +866,17 @@ fn copy_file(p: &Progress, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resul
                 // A move deletes the original next: have the copy on the disk
                 // first, not only in memory (a drive pulled right after
                 // "Moved"). Tiny files skip the wait, there can be thousands.
-                if p.kind == OpKind::Move && total >= SYNC_FROM {
-                    to.sync_all()?;
+                if p.kind == OpKind::Move {
+                    // The end came early (a share dropping out)?
+                    if total < meta.len() {
+                        bail!("only part of {} could be read", display_name(src));
+                    }
+                    if total >= SYNC_FROM {
+                        match to.sync_all() {
+                            Err(e) if !cant_sync(&e) => return Err(e.into()),
+                            _ => {}
+                        }
+                    }
                 }
                 if to.metadata()?.len() != total {
                     bail!("the copy came out incomplete");
@@ -896,6 +905,27 @@ fn copy_file(p: &Progress, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resul
 /// From this size a moved file is flushed to disk before its original goes.
 const SYNC_FROM: u64 = 64 * 1024;
 
+/// The drive has no way to flush (some virtual and redirected ones), as
+/// opposed to a flush that went wrong.
+fn cant_sync(e: &io::Error) -> bool {
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED
+    e.kind() == io::ErrorKind::Unsupported || cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50 | 120))
+}
+
+/// `p` in the form Windows takes at any length (`\\?\...`), if it's long.
+#[cfg(windows)]
+fn any_length(p: &Path) -> PathBuf {
+    let Ok(abs) = std::path::absolute(p) else { return p.to_path_buf() };
+    let Some(s) = abs.to_str() else { return p.to_path_buf() };
+    if s.len() < 240 || s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        p.to_path_buf()
+    } else if let Some(share) = s.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{share}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{s}"))
+    }
+}
+
 /// Read-only, hidden and system carry over. Not the marks that belong to
 /// where the original lives: a full copy of an online-only file isn't
 /// "offline".
@@ -907,7 +937,7 @@ fn keep_attributes(dst: &Path, meta: &fs::Metadata) {
     const NORMAL: u32 = 0x80;
     let keep = meta.file_attributes() & (0x1 | 0x2 | 0x4 | ARCHIVE);
     // SAFETY: the HSTRING outlives the call.
-    let _ = unsafe { SetFileAttributesW(&windows::core::HSTRING::from(dst), FILE_FLAGS_AND_ATTRIBUTES(if keep == 0 { NORMAL } else { keep })) };
+    let _ = unsafe { SetFileAttributesW(&windows::core::HSTRING::from(any_length(dst).as_path()), FILE_FLAGS_AND_ATTRIBUTES(if keep == 0 { NORMAL } else { keep })) };
 }
 
 #[cfg(not(windows))]
@@ -2184,6 +2214,16 @@ mod tests {
             unsafe { SetFileAttributesW(&windows::core::HSTRING::from(f.as_path()), FILE_FLAGS_AND_ATTRIBUTES(0x80)) }.unwrap();
         }
         done(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_paths_get_the_long_form() {
+        let long = "x".repeat(250);
+        assert_eq!(any_length(Path::new(r"C:\a\b.txt")), Path::new(r"C:\a\b.txt"));
+        assert_eq!(any_length(Path::new(&format!(r"C:\{long}"))), Path::new(&format!(r"\\?\C:\{long}")));
+        assert_eq!(any_length(Path::new(&format!(r"\\srv\share\{long}"))), Path::new(&format!(r"\\?\UNC\srv\share\{long}")));
+        assert_eq!(any_length(Path::new(&format!(r"\\?\C:\{long}"))), Path::new(&format!(r"\\?\C:\{long}")));
     }
 
     #[test]

@@ -326,7 +326,11 @@ pub fn top_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
 /// The walk to answer a search of `roots` (every drive): the cached one,
 /// a running one, or a new one. A stale finished walk still answers while
 /// its replacement runs.
-fn pc_walk(roots: &[PathBuf]) -> Arc<Walk> {
+///
+/// The hold is taken while the cache is locked: a search starting right after
+/// this one could otherwise replace the walk and stop it before this search
+/// had claimed it, which looked like "0 matches".
+fn pc_walk(roots: &[PathBuf]) -> Using {
     let roots = top_roots(roots.to_vec());
     let mut c = CACHE.lock().unwrap();
     if let Some(n) = &c.pc_next {
@@ -343,14 +347,14 @@ fn pc_walk(roots: &[PathBuf]) -> Arc<Walk> {
             if w.stale() && c.pc_next.is_none() {
                 c.pc_next = Some(Walk::start(roots));
             }
-            w
+            Using::new(w)
         }
         _ => {
             let w = Walk::start(roots);
             for old in [c.pc.replace(w.clone()), c.pc_next.take()].into_iter().flatten() {
                 old.supersede();
             }
-            w
+            Using::new(w)
         }
     }
 }
@@ -365,23 +369,24 @@ pub fn warm(roots: &[PathBuf]) {
 
 /// The walk to answer a search below `dir`: the drives' list if it covers
 /// `dir`, else a fresh (or recent) walk of `dir` itself.
-fn folder_walk(dir: &Path) -> Arc<Walk> {
+/// (Held from the start, as in `pc_walk`.)
+fn folder_walk(dir: &Path) -> Using {
     let mut c = CACHE.lock().unwrap();
     if let Some(w) = &c.pc {
         if w.covers(dir) && !w.stale() {
-            return w.clone();
+            return Using::new(w.clone());
         }
     }
     if let Some(w) = &c.folder {
         if w.covers(dir) && (!w.done.load(Ordering::Acquire) || !w.stale()) {
-            return w.clone();
+            return Using::new(w.clone());
         }
     }
     let w = Walk::start(vec![dir.to_path_buf()]);
     if let Some(old) = c.folder.replace(w.clone()) {
         old.supersede();
     }
-    w
+    Using::new(w)
 }
 
 /// Files carrying a tag, a person or a star, looked up before the first item
@@ -515,13 +520,13 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
 const CHUNKS_PER_ROUND: usize = 2048;
 
 /// Match `walk` (running or done) against `m`, at most `cap` results.
-fn run(mut m: Matcher, walk: Arc<Walk>, scope: Option<PathBuf>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+fn run(mut m: Matcher, hold: Using, scope: Option<PathBuf>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
     let done = Arc::new(AtomicBool::new(false));
     let took_ms = Arc::new(AtomicU64::new(0));
     let capped = Arc::new(AtomicBool::new(false));
-    let progress = Progress { scanned: walk.scanned.clone(), done: done.clone(), took_ms: took_ms.clone(), capped: capped.clone() };
+    let progress = Progress { scanned: hold.0.scanned.clone(), done: done.clone(), took_ms: took_ms.clone(), capped: capped.clone() };
     std::thread::spawn(move || {
-        let hold = Using::new(walk);
+        let hold = hold;
         let walk = &hold.0;
         let t0 = Instant::now();
         if let Some(find) = m.lookup.take() {
@@ -698,7 +703,7 @@ mod tests {
         // first batch must still stop at the cap.
         let w = walk_of(&d);
         let (tx, rx) = std::sync::mpsc::channel();
-        let p = run(Matcher::of_kind(entries::Kind::Video), w.clone(), None, 25, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let p = run(Matcher::of_kind(entries::Kind::Video), Using::new(w.clone()), None, 25, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
         let t = Instant::now();
         while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(5));
@@ -708,7 +713,7 @@ mod tests {
         assert!(p.capped.load(Ordering::Relaxed));
         // Under the cap: everything, not "capped".
         let (tx, rx) = std::sync::mpsc::channel();
-        let p = run(Matcher::of_kind(entries::Kind::Video), w, None, 1000, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let p = run(Matcher::of_kind(entries::Kind::Video), Using::new(w), None, 1000, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
         let t = Instant::now();
         while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(5));
@@ -760,7 +765,7 @@ mod tests {
 
     fn names_in(w: Arc<Walk>, scope: &Path, m: Matcher) -> Vec<String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let p = run(m, w, Some(scope.to_path_buf()), 1000, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let p = run(m, Using::new(w), Some(scope.to_path_buf()), 1000, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
         let t = Instant::now();
         while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(5));
@@ -801,6 +806,35 @@ mod tests {
             seen && top.items.iter().any(|it| &*it.name == "listed-hunt.txt")
         });
         assert!(landed);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn searches_started_together_all_get_their_answer() {
+        // A second search could stop the first one's walk before the first
+        // had claimed it: "0 matches".
+        let d = std::env::temp_dir().join(format!("trees-search-together-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for i in 0..40 {
+            std::fs::create_dir_all(d.join(format!("s{i}/sub"))).unwrap();
+            std::fs::write(d.join(format!("s{i}/sub/find-me.txt")), "x").unwrap();
+        }
+        for _ in 0..5 {
+            let runs: Vec<_> = (0..40)
+                .map(|i| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let p = start_with(Matcher::new("find-me"), Some(d.join(format!("s{i}"))), &[], tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+                    (p, rx)
+                })
+                .collect();
+            for (i, (p, rx)) in runs.iter().enumerate() {
+                let t = Instant::now();
+                while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(rx.try_iter().flatten().count(), 1, "s{i}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -2086,10 +2086,21 @@ impl App {
         self.quit = next;
         match act {
             CloseAct::Nothing => {}
-            CloseAct::Hold => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
+            CloseAct::Hold => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                // Closed from the taskbar: bring the question into view.
+                if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             CloseAct::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
         if self.quit == Quit::Stopping {
+            // Also the ones that started meanwhile.
+            for j in &self.jobs {
+                j.request_cancel();
+            }
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
@@ -2100,20 +2111,22 @@ impl App {
             modal(ctx, &th, "quit", |ui| {
                 ui.heading("Stop and close?");
                 ui.add_space(6.0);
-                ui.label("trees is still working on your files. If you close now, it stops and removes the file it's in the middle of. Files already finished stay where they are.");
+                ui.label("trees is still working on your files. If you close now, it stops and removes the unfinished copy of the item it's on. Items already finished stay where they are.");
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::new(RichText::new("Stop and close").color(Color32::WHITE)).fill(th.danger)).clicked() {
-                        for j in &self.jobs {
-                            j.request_cancel();
-                        }
                         self.quit = Quit::Stopping;
                     }
                     if ui.button("Keep working").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
                         self.quit = Quit::No;
+                        crate::update::dont_restart();
                     }
                 });
             });
+            if self.quit == Quit::Stopping {
+                self.toast("Stopping…");
+                ctx.request_repaint();
+            }
             return;
         }
         // A copy/move hit an existing name: ask, as Explorer does.
@@ -2365,7 +2378,7 @@ impl eframe::App for App {
         self.closing(ctx);
         // A question or a menu that's up when the frame starts has the keys:
         // Enter mustn't also open the files behind it, nor Esc drop a search.
-        let asking = self.confirm.is_some() || self.fallback.is_some() || self.quit == Quit::Asking || self.jobs.iter().any(|j| j.pending_conflict().is_some());
+        let asking = self.confirm.is_some() || self.fallback.is_some() || self.quit == Quit::Asking || self.jobs.iter().any(|j| j.pending_conflict().is_some()) || crate::share::pairing().is_some() || crate::share::first_offer().is_some();
         self.share_tick(ctx);
         self.players(frame);
         let th = self.theme;

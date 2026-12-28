@@ -33,6 +33,7 @@
 - Closing trees in the middle of a copy asks first, and doesn't leave half a file behind.
 - Pressing Enter or Delete on a question, such as "Delete permanently?", no longer also acts on the files behind it.
 - Paste in the right-click menu works for files copied in other programs.
+- Searches started at nearly the same moment no longer come back empty.
 - Online-only files (OneDrive and others) are no longer downloaded just by looking at them.
 - TypeScript files no longer count as videos.
 - A slow folder that finished loading late could replace your search results.

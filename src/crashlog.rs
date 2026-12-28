@@ -260,9 +260,16 @@ mod tests {
         std::thread::spawn(move || watchdog(&l, Duration::from_millis(100), Duration::from_millis(20)));
         set_state("view Files, tab 'All videos'".into());
         let f = Frame::begin();
-        std::thread::sleep(Duration::from_millis(400));
+        // A busy PC can keep the watchdog waiting: give it time to notice,
+        // then time to (wrongly) notice again.
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        let t = std::time::Instant::now();
+        while !read().contains("All videos") && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
         drop(f);
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let text = read();
         assert_eq!(text.matches("=== UI stall at").count(), 1, "{text}");
         assert!(text.contains("All videos"));
         let _ = std::fs::remove_dir_all(&d);
