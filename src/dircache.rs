@@ -16,14 +16,30 @@ use std::time::{Duration, Instant};
 /// How old an answer may get before the next look re-checks it.
 pub const TTL: Duration = Duration::from_secs(5);
 
+/// What a background look found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    Missing,
+    File,
+    Folder,
+}
+
+fn look(p: &Path) -> Seen {
+    match std::fs::metadata(p) {
+        Ok(m) if m.is_dir() => Seen::Folder,
+        Ok(_) => Seen::File,
+        Err(_) => Seen::Missing,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
-    is_dir: Option<bool>,
+    seen: Option<Seen>,
     checked: Option<Instant>,
     pending: bool,
 }
 
-type Check = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+type Check = Arc<dyn Fn(&Path) -> Seen + Send + Sync>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
@@ -37,10 +53,10 @@ pub struct DirCache {
 impl DirCache {
     /// `wake` runs when an answer changed (request a repaint).
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::with_check(|p: &Path| p.is_dir(), wake, TTL)
+        Self::with_check(look, wake, TTL)
     }
 
-    pub fn with_check(check: impl Fn(&Path) -> bool + Send + Sync + 'static, wake: impl Fn() + Send + Sync + 'static, ttl: Duration) -> Self {
+    pub fn with_check(check: impl Fn(&Path) -> Seen + Send + Sync + 'static, wake: impl Fn() + Send + Sync + 'static, ttl: Duration) -> Self {
         DirCache { slots: Arc::default(), check: Arc::new(check), wake: Arc::new(wake), ttl }
     }
 
@@ -50,12 +66,23 @@ impl DirCache {
         self.known(p).unwrap_or(true)
     }
 
+    /// A folder the sidebar keeps an eye on is known to be missing right now
+    /// (its server is asleep, its drive is unplugged). Only reads what's
+    /// already known: a path nobody watches, such as a file being opened, or
+    /// an answer gone old, is never "missing".
+    pub fn gone(&self, p: &Path) -> bool {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        // While a re-check runs (it can wait on the server for a minute) the
+        // last answer stands.
+        slots.get(p).is_some_and(|s| s.seen == Some(Seen::Missing) && (s.pending || s.checked.is_some_and(|t| t.elapsed() < self.ttl)))
+    }
+
     /// The last answer, or None before the first check finished.
     pub fn known(&self, p: &Path) -> Option<bool> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let s = slots.entry(p.to_path_buf()).or_insert(Slot { is_dir: None, checked: None, pending: false });
+        let s = slots.entry(p.to_path_buf()).or_insert(Slot { seen: None, checked: None, pending: false });
         let stale = s.checked.is_none_or(|t| t.elapsed() >= self.ttl);
-        let answer = s.is_dir;
+        let answer = s.seen.map(|s| s == Seen::Folder);
         if stale && !s.pending {
             s.pending = true;
             drop(slots);
@@ -78,9 +105,9 @@ impl DirCache {
         let run = move || {
             let now = check(&p);
             let mut map = slots.lock().unwrap_or_else(|e| e.into_inner());
-            let s = map.entry(p).or_insert(Slot { is_dir: None, checked: None, pending: false });
-            let changed = s.is_dir != Some(now);
-            *s = Slot { is_dir: Some(now), checked: Some(Instant::now()), pending: false };
+            let s = map.entry(p).or_insert(Slot { seen: None, checked: None, pending: false });
+            let changed = s.seen != Some(now);
+            *s = Slot { seen: Some(now), checked: Some(Instant::now()), pending: false };
             drop(map);
             if changed {
                 wake();
@@ -113,7 +140,7 @@ mod tests {
         let gate = Arc::new(Mutex::new(()));
         let held = gate.lock().unwrap();
         let g = gate.clone();
-        let c = DirCache::with_check(move |_| { let _x = g.lock(); false }, || {}, Duration::from_secs(60));
+        let c = DirCache::with_check(move |_| { let _x = g.lock(); Seen::Missing }, || {}, Duration::from_secs(60));
         let t = Instant::now();
         // Unknown counts as present; a stuck check doesn't stall the frame.
         assert!(c.is_dir(Path::new(r"\\nas\share")));
@@ -124,12 +151,41 @@ mod tests {
         assert!(!c.is_dir(Path::new(r"\\nas\share")));
     }
 
+    /// Opening a file twice: neither asking about it nor a finished check may
+    /// make it look missing.
+    #[test]
+    fn files_and_unwatched_paths_are_never_gone() {
+        let f = std::env::temp_dir().join(format!("trees-dircache-{}.txt", std::process::id()));
+        std::fs::write(&f, b"x").unwrap();
+        let c = DirCache::new(|| {});
+        for _ in 0..3 {
+            assert!(!c.gone(&f));
+        }
+        assert!(c.slots.lock().unwrap().is_empty(), "asking doesn't start watching");
+        c.is_dir(&f);
+        wait_for(|| c.known(&f) == Some(false));
+        assert!(!c.gone(&f), "a file isn't a folder, but it's there");
+        std::fs::remove_file(&f).unwrap();
+        assert!(!c.gone(Path::new("never asked about")));
+    }
+
+    #[test]
+    fn a_missing_folder_is_gone_until_the_answer_gets_old() {
+        let c = DirCache::with_check(|_| Seen::Missing, || {}, Duration::from_millis(300));
+        let p = Path::new(r"\\nas\share");
+        c.is_dir(p);
+        wait_for(|| c.known(p) == Some(false));
+        assert!(c.gone(p));
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(!c.gone(p), "old news: look again");
+    }
+
     #[test]
     fn one_check_per_ttl_and_wakes_on_change() {
         let calls = Arc::new(AtomicUsize::new(0));
         let wakes = Arc::new(AtomicUsize::new(0));
         let (n, w) = (calls.clone(), wakes.clone());
-        let c = DirCache::with_check(move |_| { n.fetch_add(1, Ordering::SeqCst); true }, move || { w.fetch_add(1, Ordering::SeqCst); }, Duration::from_secs(60));
+        let c = DirCache::with_check(move |_| { n.fetch_add(1, Ordering::SeqCst); Seen::Folder }, move || { w.fetch_add(1, Ordering::SeqCst); }, Duration::from_secs(60));
         let p = Path::new("x");
         c.is_dir(p);
         wait_for(|| c.known(p).is_some());

@@ -69,10 +69,6 @@ pub struct TreesMenu {
 }
 
 pub enum Action {
-    /// From trees' own right-click menu: an action over the menu's items,
-    /// built only when clicked (a menu over 50k results doesn't clone them
-    /// all every frame it's open). Resolved in `fallback_menu`.
-    MenuPaths(fn(Vec<PathBuf>) -> Action),
     Open(PathBuf),
     OpenNewTab(PathBuf),
     Navigate(Location),
@@ -785,10 +781,9 @@ impl App {
 
     fn apply(&mut self, a: Action, ctx: &egui::Context) {
         match a {
-            Action::MenuPaths(_) => {} // resolved by fallback_menu before it gets here
             Action::Open(p) => {
                 // A pin on a server that's asleep: don't wait out the SMB timeout here.
-                if self.dirs.known(&p) == Some(false) {
+                if self.dirs.gone(&p) {
                     self.toast(format!("{} isn't there right now (drive unplugged or server asleep?).", p.display()));
                     return;
                 }

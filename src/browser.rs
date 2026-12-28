@@ -219,6 +219,11 @@ impl App {
     /// under the pointer, so whoever asks first takes the payload. A folder
     /// tile has to get it before the background behind it does.
     fn background_drop(&mut self, ctx: &egui::Context, bg: &egui::Response) {
+        // Search results and whole-subtree lists come from many folders:
+        // letting go there mustn't move files up into the one searched.
+        if self.tab_ref().search.is_some() {
+            return;
+        }
         if let Some(d) = self.tab_ref().loc.folder().map(Path::to_path_buf) {
             if let Some(p) = bg.dnd_release_payload::<DragFiles>() {
                 let copy = ctx.input(|i| i.modifiers.ctrl);
@@ -1261,6 +1266,7 @@ impl App {
         // The open "Send to" submenu (clicks there aren't "outside").
         let mut sub_rect: Option<egui::Rect> = None;
         let mut customize = false;
+        let mut changed = false;
         let max_h = (ctx.screen_rect().height() - 24.0).max(120.0);
         let frame = egui::Frame::menu(&ctx.style()).fill(th.card).stroke(Stroke::new(1.0_f32, th.line)).corner_radius(8).inner_margin(egui::Margin::symmetric(4, 5));
         let area = egui::Area::new(egui::Id::new("fallback-menu")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
@@ -1345,6 +1351,13 @@ impl App {
                                     let color = if *i == Item::DeleteForever { th.danger } else { th.text };
                                     if row(ui, label, i.shortcut(), color, true) {
                                         close = true;
+                                        // These three act on the selection: never on
+                                        // another one than the menu was opened for
+                                        // (Ctrl+Tab with the menu up).
+                                        if matches!(i, Item::Cut | Item::Copy | Item::MoreOptions) && !same_items(&paths, &self.tab_ref().selected_paths()) {
+                                            changed = true;
+                                            continue;
+                                        }
                                         let f = first.clone();
                                         out.push(match i {
                                             Item::Open => Action::Open(f),
@@ -1386,6 +1399,9 @@ impl App {
             });
         });
         self.actions.extend(out);
+        if changed {
+            self.toast("The selection changed. Open the menu again.");
+        }
         if customize {
             self.menu_prefs_open = true;
         }
@@ -1399,6 +1415,14 @@ impl App {
 // ------------------------------------------------------------ helpers
 
 /// The largest rect of aspect `ar` (w/h) centered in `r`.
+/// The same files, in any order.
+fn same_items(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    a.len() == b.len() && {
+        let have: std::collections::HashSet<&PathBuf> = a.iter().collect();
+        b.iter().all(|p| have.contains(p))
+    }
+}
+
 pub fn fit(r: Rect, ar: f32) -> Rect {
     let ar = if ar.is_finite() && ar > 0.0 { ar } else { 1.0 };
     let (w, h) = if r.width() / r.height() > ar { (r.height() * ar, r.height()) } else { (r.width(), r.width() / ar) };
