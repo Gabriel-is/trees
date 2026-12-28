@@ -940,22 +940,27 @@ mod win {
     /// file contents for virtual targets), as Explorer hands out. Items from
     /// one folder come from that folder; a mix (search results) from the
     /// desktop folder with absolute ID lists, as Explorer's search view does.
-    pub fn drag_out(hwnd: isize, paths: &[PathBuf]) -> Result<u32> {
-        use windows::Win32::System::Com::IDataObject;
-        use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-        use windows::Win32::UI::Shell::SHDoDragDrop;
-        let hwnd = hwnd_of(hwnd);
+    fn drag_data(hwnd: HWND, paths: &[PathBuf]) -> Result<windows::Win32::System::Com::IDataObject> {
         let ids = pidls(paths)?;
         unsafe {
-            let data: IDataObject = if super::same_folder(paths) {
+            if super::same_folder(paths) {
                 let folder: IShellFolder = SHBindToParent(ids.0[0], None)?;
                 let children: Vec<*const ITEMIDLIST> = ids.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
-                folder.GetUIObjectOf(hwnd, &children, None)?
+                Ok(folder.GetUIObjectOf(hwnd, &children, None)?)
             } else {
                 let desktop = SHGetDesktopFolder()?;
                 let abs: Vec<*const ITEMIDLIST> = ids.0.iter().map(|p| *p as *const _).collect();
-                desktop.GetUIObjectOf(hwnd, &abs, None)?
-            };
+                Ok(desktop.GetUIObjectOf(hwnd, &abs, None)?)
+            }
+        }
+    }
+
+    pub fn drag_out(hwnd: isize, paths: &[PathBuf]) -> Result<u32> {
+        use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+        use windows::Win32::UI::Shell::SHDoDragDrop;
+        let hwnd = hwnd_of(hwnd);
+        let data = drag_data(hwnd, paths)?;
+        unsafe {
             // A null drop source: the shell's default one (Esc cancels, the
             // button going up drops, drag images from the data object).
             let effect = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
@@ -1003,6 +1008,31 @@ mod win {
         removed
     }
 
+    /// The file list an app reads from a drop (CF_HDROP: what winit apps,
+    /// browsers and chat apps ask for).
+    #[cfg(test)]
+    pub fn dragged_file_list(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::{OleInitialize, ReleaseStgMedium, CF_HDROP};
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        unsafe {
+            let _ = OleInitialize(None);
+            let data = drag_data(HWND::default(), paths)?;
+            let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            let mut medium = data.GetData(&fmt)?;
+            let drop = HDROP(medium.u.hGlobal.0);
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let mut out = Vec::new();
+            for i in 0..n {
+                let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+                let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            }
+            ReleaseStgMedium(&mut medium);
+            Ok(out)
+        }
+    }
+
     #[allow(dead_code)]
     fn _assert_interface<T: Interface>() {}
 }
@@ -1010,6 +1040,29 @@ mod win {
 #[cfg(test)]
 mod menu_tests {
     use super::*;
+
+    /// Dropping on another app has to give it the same file list Explorer
+    /// does, for one folder and for search results from several.
+    #[cfg(windows)]
+    #[test]
+    fn dragged_out_files_carry_a_plain_file_list() {
+        let d = std::env::temp_dir().join(format!("trees-dragout-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(d.join("a"));
+        let _ = std::fs::create_dir_all(d.join("b"));
+        let d = crate::labels::real_path(&d).unwrap_or(d);
+        let files = [d.join("a").join("clip one.mp4"), d.join("a").join("Zoë.mkv"), d.join("b").join("two.mp4")];
+        for f in &files {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let sorted = |mut v: Vec<PathBuf>| {
+            v.sort();
+            v
+        };
+        assert_eq!(win::dragged_file_list(&files[..1]).unwrap(), files[..1]);
+        assert_eq!(sorted(win::dragged_file_list(&files[..2]).unwrap()), sorted(files[..2].to_vec()), "one folder");
+        assert_eq!(sorted(win::dragged_file_list(&files).unwrap()), sorted(files.to_vec()), "several folders");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn native_menu_only_for_one_folder_and_a_sane_count() {
