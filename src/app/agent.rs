@@ -1,0 +1,932 @@
+//! Agent access: an AI agent (or a script) can use trees through the same
+//! list of commands, over a local API, MCP or the command line. The rules are
+//! in the agent-surface crate; what trees offers and what it asks about is
+//! here. Off until it's turned on under Tools.
+
+use std::path::Component;
+
+use agent_surface::http::{Clients, Server};
+use agent_surface::layout::{self, Layout, Panel};
+use agent_surface::watch::{Change as FileChange, Watched};
+use agent_surface::{Call, Command, Host, Kind as Arg, Level, Ran, Refusal, Surface, Verdict};
+use serde_json::{json, Value};
+
+use super::*;
+use crate::entries::SortKey;
+
+/// "Allow" can't be clicked before the question has been up this long: a
+/// click meant for something else mustn't land on it.
+const READ_FIRST: f64 = 0.8;
+
+pub struct AgentUi {
+    pub surface: Arc<Surface>,
+    server: Option<Server>,
+    clients: Option<Clients>,
+    pub open: bool,
+    name: String,
+    problem: Option<String>,
+    /// The question on screen, and since when.
+    shown: Option<(u64, f64)>,
+    /// Copies and moves an agent is waiting for: (call, job).
+    jobs: Vec<(u64, Arc<Progress>)>,
+    /// Where the active tab was last frame, to tell when it moved.
+    was_at: Option<Location>,
+    pub panels: Vec<Panel>,
+    pub layout: Watched<Layout>,
+    /// Layouts from before an agent's changes.
+    before: Vec<Layout>,
+    save_at: Option<f64>,
+    /// Sizes were set from outside: the panels must take them this frame.
+    pub resized: bool,
+    /// What layout.toml was like at the start, until the first frame.
+    found: Option<FileChange>,
+}
+
+pub fn folder() -> PathBuf {
+    crate::settings::config_dir().join("agent")
+}
+
+fn panels() -> Vec<Panel> {
+    vec![
+        Panel::new("toolbar", "Back, forward, the address and search.", &["top", "bottom"]).always_shown(),
+        Panel::new("places", "Pinned folders, tags and drives.", &["left", "right"]).always_shown().sized(150.0, 220.0, 360.0),
+        Panel::new("files", "The files of the open folder.", &["center"]).always_shown(),
+        Panel::new("preview", "The selected file, or what's in the folder.", &["right", "left"]).sized(240.0, 320.0, 640.0),
+        Panel::new("status", "Counts, sizes and running jobs.", &["bottom", "top"]).always_shown(),
+    ]
+}
+
+fn commands(panels: &[Panel]) -> Vec<Command> {
+    let path = || Arg::Text { max: 4096 };
+    let paths = || Arg::Texts { items: 200, max: 4096 };
+    let mut c = vec![
+        Command::new("list", Level::Read, "The files in the active tab, as shown: a folder or search results.").opt("from", Arg::Int { min: 0, max: 100_000_000 }, "Skip this many first.").opt("limit", Arg::Int { min: 1, max: 1000 }, "How many; 200 if left out."),
+        Command::new("go_to", Level::Change, "Open a folder in the active tab.").arg("folder", path(), "Its full path, or \"This PC\".").no_undo("use go with back"),
+        Command::new("go", Level::Change, "Move the active tab back, forward or up a folder.").arg("where", Arg::choice(&["back", "forward", "up"]), "Which way.").no_undo("go the other way"),
+        Command::new("open_tab", Level::Change, "Open a folder in a new tab, and show it.").arg("folder", path(), "Its full path.").no_undo("use close_tab"),
+        Command::new("close_tab", Level::Change, "Close a tab. The last one stays.").arg("tab", Arg::Int { min: 0, max: 10_000 }, "Its number in state, from 0.").no_undo("open the folder again"),
+        Command::new("switch_tab", Level::Change, "Show another tab.").arg("tab", Arg::Int { min: 0, max: 10_000 }, "Its number in state, from 0.").no_undo("switch back"),
+        Command::new("select", Level::Change, "Select files in the active tab, instead of what's selected now.").arg("paths", paths(), "Full paths; an empty list selects nothing.").no_undo("select something else"),
+        Command::new("search", Level::Change, "Search from the active tab's folder; read the results with list.").arg("text", Arg::Text { max: 500 }, "As typed in the search box, for example: beach type:video").opt("everywhere", Arg::Bool, "Search every drive.").no_undo("use go_to"),
+        Command::new("set_view", Level::Change, "Change how files are shown.")
+            .opt("view", Arg::choice(&["grid", "details"]), "Thumbnails or a list with columns.")
+            .opt("tile", Arg::Number { min: 80.0, max: 400.0 }, "Thumbnail width.")
+            .opt("sort", Arg::choice(&["name", "modified", "type", "size", "created"]), "What to sort by.")
+            .opt("descending", Arg::Bool, "Largest, newest or Z first.")
+            .opt("show_hidden", Arg::Bool, "Show hidden files.")
+            .opt("show_extensions", Arg::Bool, "Show file extensions.")
+            .no_undo("set it back"),
+        Command::new("new_folder", Level::Change, "Make a new folder.").arg("folder", path(), "Its full path; the folder it goes in must exist.").undoable(),
+        Command::new("rename", Level::Change, "Rename a file or folder.").arg("path", path(), "Full path.").arg("name", Arg::Text { max: 255 }, "The new name, without a folder.").undoable(),
+        Command::new("copy_to", Level::Change, "Copy files into a folder. The user decides when a name is taken.").arg("paths", paths(), "Full paths.").arg("folder", path(), "Where to.").undoable(),
+        Command::new("move_to", Level::Change, "Move files into a folder. The user decides when a name is taken.").arg("paths", paths(), "Full paths.").arg("folder", path(), "Where to.").undoable(),
+        Command::new("tag", Level::Change, "Put a tag on files, or take it off.").arg("paths", paths(), "Full paths.").arg("tag", Arg::Text { max: 100 }, "The name of a tag there is; see state.").arg("on", Arg::Bool, "On or off.").no_undo("call it again with on the other way"),
+        Command::new("undo", Level::Change, "Take back the last file change (the user is asked), or the last layout change.").arg("what", Arg::choice(&["files", "layout"]), "Which.").no_undo("do the change again"),
+        Command::new("open", Level::Change, "Open a file with its usual program. The user is asked.").arg("path", path(), "Full path.").no_undo("close the program"),
+        Command::new("recycle", Level::Destructive, "Move files to the Recycle Bin.").arg("paths", paths(), "Full paths.").dry_run().undoable(),
+        Command::new("delete_forever", Level::Destructive, "Delete files for good, without the Recycle Bin.").arg("paths", paths(), "Full paths.").dry_run().no_undo("they're gone"),
+        Command::new("sharing", Level::UserOnly, "Sharing files on the home network, its links and keys.").no_undo("it's the user's own"),
+        Command::new("pairing", Level::UserOnly, "Pairing with another computer.").no_undo("it's the user's own"),
+        Command::new("agent_access", Level::UserOnly, "Which agents may use trees, and for what.").no_undo("it's the user's own"),
+        Command::new("install_update", Level::UserOnly, "Installing a new version of trees.").no_undo("it's the user's own"),
+    ];
+    c.extend(layout::commands(panels));
+    c
+}
+
+impl AgentUi {
+    pub fn new(ctx: &egui::Context, settings: &Settings) -> AgentUi {
+        let panels = panels();
+        // The file is about where panels are; until there is one, sizes and
+        // the preview pane are as the settings have them.
+        let mut start = Layout::new(&panels);
+        let _ = start.resize(&panels, "places", settings.sidebar_width);
+        let _ = start.resize(&panels, "preview", settings.pane_width);
+        let _ = start.set_hidden(&panels, "preview", !settings.preview_pane);
+        let (layout, found) = Watched::open(&crate::settings::config_dir().join("layout.toml"), start);
+        let c = ctx.clone();
+        let surface = Surface::builder("trees", env!("CARGO_PKG_VERSION"), "trees is a file explorer on the user's own computer. The user sees everything you do in its window.")
+            .commands(commands(&panels))
+            .event("folder_opened", "the active tab shows another folder")
+            .event("job_finished", "a copy, move or delete ended")
+            .log_file(folder().join("changes.jsonl"))
+            .wake(move || c.request_repaint())
+            .build();
+        AgentUi { surface, server: None, clients: None, open: false, name: String::new(), problem: None, shown: None, jobs: Vec::new(), was_at: None, panels, layout, before: Vec::new(), save_at: None, resized: false, found: Some(found) }
+    }
+
+    pub fn asking(&self) -> bool {
+        self.server.is_some() && !self.surface.asks().is_empty()
+    }
+}
+
+const NOT_A_PATH: Refusal = Refusal::new("bad_path", "Give a full path, without \"..\".");
+const GONE: Refusal = Refusal::new("not_found", "There is nothing at that path.");
+const NO_TAB: Refusal = Refusal::new("no_such_tab", "There is no tab with that number; see state.");
+const FAILED: Refusal = Refusal::new("failed", "That didn't work. The user can see why in the app.");
+
+/// A full path in its plain form. Device paths, `..` and named streams have
+/// no business here.
+fn plain(p: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(p);
+    let odd = p.starts_with(r"\\?\") || p.starts_with(r"\\.\") || p.starts_with("//") || p.contains('\0') || p.split(['/', '\\']).any(|c| c == "..");
+    let colon = cfg!(windows) && p.char_indices().any(|(i, c)| c == ':' && i != 1);
+    (path.is_absolute() && !odd && !colon).then_some(path)
+}
+
+/// On another computer: only looking at it already sends the user's sign-in there.
+fn elsewhere(p: &Path) -> bool {
+    p.to_string_lossy().replace('/', "\\").starts_with(r"\\")
+}
+
+/// Folders where a new or changed file can make programs run or behave
+/// differently: Windows, programs, app data (it has the Startup folder), dot
+/// folders like .ssh. Short names (PROGRA~1) can hide any of them.
+fn touchy(p: &Path) -> bool {
+    const NAMES: &[&str] = &["windows", "program files", "program files (x86)", "programdata", "appdata", "startup", "$recycle.bin", "system volume information", "etc", "bin", "sbin", "usr", "library"];
+    let names = |p: &Path| {
+        p.components().any(|c| match c {
+            Component::Normal(n) => {
+                let n = n.to_string_lossy().to_lowercase();
+                let n = n.trim_end_matches(['.', ' ']);
+                NAMES.contains(&n) || n.starts_with('.') || n.split('~').nth(1).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+            }
+            _ => false,
+        })
+    };
+    // Through links too; the nearest folder that exists says where it is.
+    names(p) || p.ancestors().find_map(crate::labels::real_path).is_some_and(|r| names(&r) || elsewhere(&r))
+}
+
+fn call_paths(c: &Call) -> Result<Vec<PathBuf>, Refusal> {
+    let mut v: Vec<&str> = c.texts("paths");
+    v.extend(c.text("path"));
+    v.extend(c.text("folder").filter(|f| *f != "This PC"));
+    v.into_iter().map(|p| plain(p).ok_or(NOT_A_PATH)).collect()
+}
+
+fn ext(name: &str) -> String {
+    Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// "3 items. Photos holds 12." The number changes when the folder does, and
+/// then the question is asked again.
+fn what_goes(paths: &[PathBuf]) -> String {
+    let mut s = format!("{} item{}.", paths.len(), if paths.len() == 1 { "" } else { "s" });
+    for p in paths.iter().filter(|p| p.is_dir()).take(20) {
+        let n = std::fs::read_dir(p).map(|d| d.take(10_000).count()).unwrap_or(0);
+        s.push_str(&format!(" {} holds {n}.", p.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    s
+}
+
+/// What trees thinks of a call, apart from what's in its window.
+fn judge(c: &Call) -> Verdict {
+    let paths = match call_paths(c) {
+        Ok(p) => p,
+        Err(r) => return Verdict::Refuse(r),
+    };
+    if paths.iter().any(|p| elsewhere(p)) {
+        // Before anything looks at the path.
+        return if c.dry_run { Verdict::Refuse(Refusal::new("no_dry_run", "No dry run for files on other computers.")) } else { Verdict::Ask(Some("This is on another computer. Opening it sends your Windows sign-in there.".into())) };
+    }
+    let changes = matches!(c.command.as_str(), "new_folder" | "rename" | "copy_to" | "move_to" | "recycle" | "delete_forever");
+    let mut why = Vec::new();
+    if matches!(c.command.as_str(), "recycle" | "delete_forever") {
+        why.push(what_goes(&paths));
+    }
+    if changes && paths.iter().any(|p| touchy(p)) {
+        why.push("This is in a folder that Windows or your programs use.".into());
+    }
+    if c.command == "open" && !paths.iter().any(|p| p.is_dir()) {
+        why.push("Opening a file can run a program.".into());
+    }
+    if let (Some(p), Some(n)) = (c.text("path"), c.text("name")) {
+        if ext(p) != ext(n) {
+            why.push("This changes what kind of file it is.".into());
+        }
+    }
+    if why.is_empty() { Verdict::Allow } else { Verdict::Ask(Some(why.join(" "))) }
+}
+
+/// trees, as the commands see it.
+struct Hands<'a>(&'a mut App, &'a egui::Context);
+
+impl Host for Hands<'_> {
+    fn state(&mut self) -> Value {
+        let a = &*self.0;
+        let t = a.tab_ref();
+        let place = |t: &Tab| t.loc.folder().map(|p| p.display().to_string()).unwrap_or_else(|| "This PC".into());
+        json!({
+            "tabs": a.tabs.iter().map(|t| json!({"title": t.title(), "folder": place(t)})).collect::<Vec<_>>(),
+            "active_tab": a.active,
+            "folder": place(t),
+            "loading": t.loading.is_some(),
+            "items": t.visible.len(),
+            "search": t.search.as_ref().map(|s| json!({"text": s.query, "everywhere": s.everywhere, "done": s.done.load(std::sync::atomic::Ordering::Acquire)})),
+            "selected": t.selected_entries().iter().take(100).map(|e| e.path.display().to_string()).collect::<Vec<_>>(),
+            "selected_count": t.selection_stats().count,
+            "view": {"view": if a.settings.view == ViewMode::Grid { "grid" } else { "details" }, "tile": a.settings.tile,
+                "sort": sort_name(a.settings.sort.key), "descending": a.settings.sort.descending,
+                "show_hidden": a.settings.show_hidden, "show_extensions": a.settings.show_extensions},
+            "drives": a.drives.iter().map(|d| d.mount.display().to_string()).collect::<Vec<_>>(),
+            "pinned": a.settings.pinned,
+            "tags": a.labels.tags.iter().map(|t| t.0.name.as_str()).collect::<Vec<_>>(),
+            "running_jobs": a.jobs.len(),
+            "can_undo": a.undo.last().map(|u| u.label()),
+        })
+    }
+
+    fn check(&mut self, c: &Call) -> Verdict {
+        if c.command == "undo" && c.text("what") == Some("files") {
+            // It may be the user's own change.
+            return match self.0.undo.last() {
+                Some(u) => Verdict::Ask(Some(format!("{}.", u.label()))),
+                None => Verdict::Refuse(Refusal::new("nothing_to_undo", "There is nothing to undo.")),
+            };
+        }
+        judge(c)
+    }
+
+    fn run(&mut self, c: &Call) -> Result<Ran, Refusal> {
+        let (a, ctx) = (&mut *self.0, self.1);
+        let paths = call_paths(c)?;
+        let first = paths.first().cloned();
+        let there = |p: &PathBuf| if p.symlink_metadata().is_ok() { Ok(()) } else { Err(GONE) };
+        let folder = |p: &PathBuf| if p.is_dir() { Ok(()) } else { Err(Refusal::new("not_a_folder", "There is no folder at that path.")) };
+        let ok = || Ok(json!("ok").into());
+        match c.command.as_str() {
+            "list" => {
+                let t = a.tab_ref();
+                let from = c.int("from").unwrap_or(0) as usize;
+                let limit = c.int("limit").unwrap_or(200) as usize;
+                let files: Vec<Value> = (from..t.visible.len()).take(limit).filter_map(|i| t.visible_entry(i)).map(|e| {
+                    let time = e.modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+                    json!({"path": e.path.display().to_string(), "folder": e.is_dir, "size": e.size, "modified": time, "selected": t.selected.contains(&e.path)})
+                }).collect();
+                return Ok(json!({"files": files, "total": t.visible.len(), "loading": t.loading.is_some()}).into());
+            }
+            "go_to" => {
+                let loc = match first {
+                    Some(p) => {
+                        folder(&p)?;
+                        Location::Folder(p)
+                    }
+                    None => Location::Computer,
+                };
+                a.apply(Action::Navigate(loc), ctx);
+            }
+            "go" => match c.text("where") {
+                Some("back") => a.tab().go_back(ctx),
+                Some("forward") => a.tab().go_forward(ctx),
+                _ => a.tab().go_up(ctx),
+            },
+            "open_tab" => {
+                let p = first.ok_or(NOT_A_PATH)?;
+                folder(&p)?;
+                a.apply(Action::OpenNewTab(p), ctx);
+                a.active = a.tabs.len() - 1;
+            }
+            "close_tab" | "switch_tab" => {
+                let i = c.int("tab").unwrap_or(-1) as usize;
+                if i >= a.tabs.len() {
+                    return Err(NO_TAB);
+                }
+                if c.command == "switch_tab" {
+                    a.active = i;
+                } else if a.tabs.len() == 1 {
+                    return Err(Refusal::new("last_tab", "The last tab stays open."));
+                } else {
+                    a.close_tab(i);
+                }
+            }
+            "select" => {
+                let t = a.tab();
+                let shown: std::collections::HashSet<PathBuf> = (0..t.visible.len()).filter_map(|i| t.visible_entry(i)).map(|e| e.path.clone()).collect();
+                if !paths.iter().all(|p| shown.contains(p)) {
+                    return Err(Refusal::new("not_shown", "Only files the active tab shows can be selected; see list."));
+                }
+                t.scroll_to = paths.first().and_then(|p| (0..t.visible.len()).find(|i| t.visible_entry(*i).is_some_and(|e| e.path == *p)));
+                t.selected = paths.into_iter().collect();
+            }
+            "search" => {
+                a.sui.everywhere = c.flag("everywhere").unwrap_or(false);
+                a.tab().filter = c.text("text").unwrap_or_default().to_string();
+                a.start_typed_search(ctx);
+            }
+            "set_view" => {
+                let s = &mut a.settings;
+                match c.text("view") {
+                    Some("grid") => s.view = ViewMode::Grid,
+                    Some(_) => s.view = ViewMode::Details,
+                    None => {}
+                }
+                s.tile = c.number("tile").map_or(s.tile, |t| t as f32);
+                s.show_extensions = c.flag("show_extensions").unwrap_or(s.show_extensions);
+                s.show_hidden = c.flag("show_hidden").unwrap_or(s.show_hidden);
+                if let Some(k) = c.text("sort") {
+                    s.extra_sort = None;
+                    s.sort.key = SORTS.iter().find(|x| x.0 == k).map_or(SortKey::Name, |x| x.1);
+                }
+                s.sort.descending = c.flag("descending").unwrap_or(s.sort.descending);
+                let (sort, hidden) = (s.sort, s.show_hidden);
+                for t in &mut a.tabs {
+                    t.refilter(hidden);
+                    t.resort(sort, hidden);
+                }
+                a.save_soon();
+            }
+            "new_folder" => {
+                let p = first.ok_or(NOT_A_PATH)?;
+                folder(&p.parent().map(Path::to_path_buf).ok_or(NOT_A_PATH)?)?;
+                if p.symlink_metadata().is_ok() {
+                    return Err(Refusal::new("exists", "There is already something with that name."));
+                }
+                std::fs::create_dir(&p).map_err(|e| FAILED.detail(e.to_string()))?;
+                a.undo.push(Undo::Created(p));
+                a.refresh_tabs();
+            }
+            "rename" => {
+                let p = first.ok_or(NOT_A_PATH)?;
+                there(&p)?;
+                let new = fileops::rename(&p, c.text("name").unwrap_or_default().trim()).map_err(|e| Refusal::new("cant_rename", "It can't have that name: the name is taken or not allowed, or the file is in use.").detail(format!("{e:#}")))?;
+                a.thumbs.forget(&p);
+                if new != p {
+                    a.undo.push(Undo::Renamed { from: p, to: new.clone() });
+                }
+                a.refresh_tabs();
+                return Ok(json!({"path": new.display().to_string()}).into());
+            }
+            "copy_to" | "move_to" => {
+                let mut paths = paths;
+                let to = paths.pop().ok_or(NOT_A_PATH)?;
+                folder(&to)?;
+                paths.iter().try_for_each(there)?;
+                let kind = if c.command == "copy_to" { OpKind::Copy } else { OpKind::Move };
+                return Ok(a.agent_job(c.id, kind, paths, Some(to)));
+            }
+            "recycle" | "delete_forever" => {
+                paths.iter().try_for_each(there)?;
+                if paths.iter().any(|p| p.parent().is_none()) {
+                    return Err(Refusal::new("a_drive", "A whole drive can't be deleted."));
+                }
+                if c.dry_run {
+                    return Ok(json!({"would_delete": what_goes(&paths)}).into());
+                }
+                a.hover_stop_if_in(&paths);
+                let kind = if c.command == "recycle" { OpKind::Recycle } else { OpKind::Delete };
+                return Ok(a.agent_job(c.id, kind, paths, None));
+            }
+            "tag" => {
+                paths.iter().try_for_each(there)?;
+                let name = crate::labels::fold(c.text("tag").unwrap_or_default());
+                let id = a.labels.tags.iter().find(|t| crate::labels::fold(&t.0.name) == name).map(|t| t.0.id).ok_or(Refusal::new("no_such_tag", "There is no tag with that name; see state."))?;
+                a.labels.set_tag_on(&paths, id, c.flag("on").unwrap_or(true)).map_err(|e| FAILED.detail(e))?;
+            }
+            "undo" if c.text("what") == Some("layout") => {
+                a.agent.layout.value = a.agent.before.pop().ok_or(Refusal::new("nothing_to_undo", "There is nothing to undo."))?;
+                a.use_layout();
+            }
+            "undo" => a.apply(Action::Undo, ctx),
+            "open" => {
+                let p = first.ok_or(NOT_A_PATH)?;
+                there(&p)?;
+                a.apply(Action::Open(p), ctx);
+            }
+            _ => {
+                let ui = &mut a.agent;
+                let old = ui.layout.value.clone();
+                let answer = ui.layout.value.run(&ui.panels, c).unwrap_or(Err(Refusal::new("unknown_command", "There is no such command.")))?;
+                if ui.layout.value != old {
+                    ui.before.push(old);
+                    if ui.before.len() > 50 {
+                        ui.before.remove(0);
+                    }
+                    a.use_layout();
+                }
+                return Ok(answer.into());
+            }
+        }
+        ok()
+    }
+}
+
+const SORTS: &[(&str, SortKey)] = &[("name", SortKey::Name), ("modified", SortKey::Modified), ("type", SortKey::Type), ("size", SortKey::Size), ("created", SortKey::Created)];
+
+fn sort_name(k: SortKey) -> &'static str {
+    SORTS.iter().find(|x| x.1 == k).map_or("name", |x| x.0)
+}
+
+/// The change log's name for something the person did.
+pub fn log_name(a: &Action) -> Option<&'static str> {
+    Some(match a {
+        Action::CommitRename => "rename",
+        Action::Recycle(_) => "recycle",
+        Action::DeleteForever(_) => "delete_forever",
+        Action::Paste | Action::DropOn { .. } => "copy_or_move",
+        Action::Undo => "undo",
+        Action::NewFolder => "new_folder",
+        Action::NewTextFile => "new_text_file",
+        Action::TagFiles { .. } | Action::Untag { .. } => "tag",
+        _ => return None,
+    })
+}
+
+impl App {
+    fn refresh_tabs(&mut self) {
+        let now = self.now;
+        for t in &mut self.tabs {
+            t.dirty_since.get_or_insert(now);
+        }
+    }
+
+    fn agent_job(&mut self, call: u64, kind: OpKind, paths: Vec<PathBuf>, to: Option<PathBuf>) -> Ran {
+        let j = fileops::start(kind, paths, to);
+        self.jobs.push(j.clone());
+        self.agent.jobs.push((call, j));
+        Ran::Later
+    }
+
+    /// Once a frame: run what agents asked for, and tell them what happened.
+    pub(super) fn agent_tick(&mut self, ctx: &egui::Context) {
+        if self.settings.agent_on != self.agent.server.is_some() && self.agent.problem.is_none() {
+            self.start_or_stop_agents();
+        }
+        let surface = self.agent.surface.clone();
+        surface.poll(&mut Hands(self, ctx));
+        let done = |j: &Progress| j.finished.load(std::sync::atomic::Ordering::Acquire);
+        self.agent.jobs.retain(|(call, j)| {
+            if !done(j) {
+                return true;
+            }
+            let errors = j.errors.lock().unwrap().clone();
+            let n = j.done.lock().unwrap().len();
+            surface.emit("job_finished", json!({"done": n, "problems": errors.len()}));
+            // Why is for the person: it's in the toast, and in the log here.
+            let r = if errors.is_empty() { Ok(json!({"done": n})) } else { Err(Refusal::new("partly_done", "Not everything worked; look at the folder. The user can see why in the app.").detail(errors.join("\n"))) };
+            surface.complete(*call, r);
+            false
+        });
+        let at = self.tab_ref().loc.clone();
+        if self.agent.was_at.as_ref() != Some(&at) {
+            surface.emit("folder_opened", json!({"folder": at.folder().map(|p| p.display().to_string())}));
+            self.agent.was_at = Some(at);
+        }
+        if !self.agent.jobs.is_empty() || !surface.asks().is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        self.layout_tick(ctx);
+    }
+
+    fn start_or_stop_agents(&mut self) {
+        let ui = &mut self.agent;
+        if !self.settings.agent_on {
+            // Refuses whatever agents still have waiting.
+            ui.server = None;
+            return;
+        }
+        let started = std::fs::create_dir_all(folder()).and_then(|_| Clients::load(&folder())).and_then(|c| Ok((c, Server::start(ui.surface.clone(), &folder())?)));
+        match started {
+            Ok((c, s)) => (ui.clients, ui.server) = (Some(c), Some(s)),
+            Err(e) => ui.problem = Some(format!("Agent access couldn't start: {e}")),
+        }
+    }
+
+    // ------------------------------------------------------------- layout
+
+    /// Keep the layout, its file and the settings the rest of trees reads
+    /// (preview pane, widths) the same, whichever of them changed.
+    fn layout_tick(&mut self, ctx: &egui::Context) {
+        // The file wins over the settings, at the start too.
+        let change = self.agent.found.take().filter(|f| *f != FileChange::None).unwrap_or_else(|| self.agent.layout.poll());
+        match change {
+            FileChange::Loaded => {
+                let ui = &mut self.agent;
+                let gone = ui.layout.value.normalize(&ui.panels);
+                if let Some(g) = gone.first() {
+                    let g = format!("layout.toml: {}", visible_text(g));
+                    self.toast(truncate(&g, 160));
+                }
+                self.layout_to_settings();
+                ctx.request_repaint();
+            }
+            FileChange::Broken(e) => self.toast(format!("layout.toml can't be used: {}", truncate(e.lines().next().unwrap_or_default(), 120))),
+            FileChange::None => {}
+        }
+        let s = &self.settings;
+        let ui = &mut self.agent;
+        let old = ui.layout.value.clone();
+        let _ = ui.layout.value.set_hidden(&ui.panels, "preview", !s.preview_pane);
+        let _ = ui.layout.value.resize(&ui.panels, "places", s.sidebar_width);
+        let _ = ui.layout.value.resize(&ui.panels, "preview", s.pane_width);
+        if ui.layout.value != old {
+            ui.save_at = Some(self.now + 1.0);
+        }
+        // Only when it settles: not for every pixel of a drag.
+        if ui.save_at.is_some_and(|t| self.now >= t) {
+            ui.save_at = None;
+            if let Err(e) = ui.layout.save() {
+                self.toast(format!("The layout wasn't saved: {e}."));
+            }
+        } else if ui.save_at.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+    }
+
+    fn layout_to_settings(&mut self) {
+        let l = &self.agent.layout.value;
+        let s = &mut self.settings;
+        s.preview_pane = l.slot("preview").is_some_and(|p| !p.hidden);
+        s.sidebar_width = l.slot("places").and_then(|p| p.size).unwrap_or(s.sidebar_width);
+        s.pane_width = l.slot("preview").and_then(|p| p.size).unwrap_or(s.pane_width);
+        self.agent.resized = true;
+        self.save_soon();
+    }
+
+    /// The layout was changed here: show it and save it.
+    pub(super) fn use_layout(&mut self) {
+        self.layout_to_settings();
+        self.agent.save_at = Some(self.now);
+    }
+
+    /// The panels to draw at one side, outermost first.
+    pub(super) fn panels_at(&self, region: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.agent.layout.value.shown(region).iter().map(|s| s.panel.clone()).collect();
+        if matches!(region, "right" | "bottom") {
+            v.reverse();
+        }
+        v
+    }
+
+    pub(super) fn move_panel(&mut self, panel: &str, region: &str, place: usize) {
+        let ui = &mut self.agent;
+        if ui.layout.value.move_to(&ui.panels, panel, region, place).is_ok() {
+            self.use_layout();
+        }
+    }
+
+    /// The top edge of a side panel: drag it to the other side of the window.
+    pub(super) fn panel_grip(&mut self, ui: &mut egui::Ui, panel: &str) {
+        let th = self.theme;
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::drag());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to the other side of the window");
+        if resp.hovered() || resp.dragged() {
+            for i in -1..=1 {
+                ui.painter().circle_filled(r.center() + vec2(i as f32 * 7.0, 0.0), 1.8, th.text_faint);
+            }
+        }
+        let screen = ui.ctx().screen_rect();
+        let Some(p) = resp.interact_pointer_pos() else { return };
+        let (region, place) = side_at(p.x, screen.left(), screen.width());
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let x = if region == "left" { screen.left() } else { screen.right() - 6.0 };
+            let mark = egui::Rect::from_min_size(egui::pos2(x, screen.top()), vec2(6.0, screen.height()));
+            ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("panel-drop"))).rect_filled(mark, CornerRadius::ZERO, th.accent);
+        }
+        if resp.drag_stopped() {
+            self.move_panel(panel, region, place);
+        }
+    }
+
+    pub(super) fn panels_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Panels", |ui| {
+            for (panel, name, sides) in [("places", "Places", ["left", "right"]), ("preview", "Preview", ["left", "right"]), ("toolbar", "Toolbar", ["top", "bottom"]), ("status", "Status bar", ["top", "bottom"])] {
+                ui.horizontal(|ui| {
+                    ui.label(name);
+                    for side in sides {
+                        let on = self.agent.layout.value.regions.get(side).is_some_and(|s| s.iter().any(|s| s.panel == panel));
+                        if ui.selectable_label(on, side).clicked() && !on {
+                            self.move_panel(panel, side, usize::MAX);
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            if ui.button("Put everything back").clicked() {
+                self.agent.layout.value = Layout::new(&self.agent.panels);
+                self.use_layout();
+                ui.close_menu();
+            }
+            if ui.button("Show layout.toml").clicked() {
+                self.actions.push(Action::Reveal(crate::settings::config_dir().join("layout.toml")));
+                ui.close_menu();
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ windows
+
+    /// An agent's question. Only this can answer it.
+    pub(super) fn agent_question(&mut self, ctx: &egui::Context) {
+        let Some(ask) = self.agent.surface.asks().into_iter().next() else {
+            self.agent.shown = None;
+            return;
+        };
+        let since = match self.agent.shown {
+            Some((id, t)) if id == ask.id => t,
+            _ => {
+                self.agent.shown = Some((ask.id, self.now));
+                self.now
+            }
+        };
+        let ready = self.now - since >= READ_FIRST;
+        let answer = question(ctx, &self.theme, &ask, ready);
+        if let Some(yes) = answer {
+            self.agent.surface.answer(ask.id, yes);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    pub(super) fn agent_window(&mut self, ctx: &egui::Context) {
+        if !self.agent.open {
+            return;
+        }
+        let th = self.theme;
+        let mut open = true;
+        let mut forget = None;
+        let mut allow = None;
+        let screen = ctx.screen_rect().size();
+        egui::Window::new("Agent access").open(&mut open).default_width(480.0).max_width(screen.x - 40.0).max_height(screen.y - 80.0).vscroll(true).show(ctx, |ui| {
+            let mut on = self.settings.agent_on;
+            if ui.checkbox(&mut on, "Let agents use trees").changed() {
+                self.settings.agent_on = on;
+                self.agent.problem = None;
+                self.save_soon();
+            }
+            ui.label(RichText::new("Agents you allow can look around, search, copy, move and rename. Deleting, opening files and anything in system folders asks you first. Sharing and this window are always yours alone.").color(th.text_weak));
+            if let Some(p) = &self.agent.problem {
+                ui.label(RichText::new(p).color(th.warn));
+            }
+            if self.agent.server.is_none() {
+                return;
+            }
+            ui.separator();
+            for a in self.agent.clients.iter().flat_map(|c| &c.list) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&a.client.name).strong());
+                    ui.label(RichText::new(match a.client.level {
+                        Level::Read => "can look",
+                        Level::Change => "can look and change",
+                        _ => "can also ask to delete",
+                    }).color(th.text_weak));
+                    if ui.button("Copy setup command").on_hover_text("Paste it in a terminal to add trees to Claude Code").clicked() {
+                        ui.ctx().copy_text(setup_command(&a.client.name));
+                    }
+                    if ui.button("Remove").clicked() {
+                        forget = Some(a.client.name.clone());
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.agent.name).hint_text("New agent's name").desired_width(150.0));
+                let name = self.agent.name.trim().to_string();
+                let fine = name.len() <= 40 && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                for (text, level) in [("Look", Level::Read), ("Look and change", Level::Change), ("Also ask to delete", Level::Destructive)] {
+                    if ui.add_enabled(fine, egui::Button::new(text)).clicked() {
+                        allow = Some((name.clone(), level));
+                    }
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new("Latest").color(th.text_faint));
+            for e in self.agent.surface.log().iter().rev().take(30) {
+                let when = chrono::DateTime::from_timestamp(e.time as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%-I:%M %p").to_string()).unwrap_or_default();
+                let r = ui.label(format!("{when}  {}: {} ({})", if e.actor == "user" { "you" } else { &e.actor }, e.command, e.outcome));
+                r.on_hover_text(visible_text(&format!("{}{}", e.args, e.user_detail.as_ref().map(|d| format!("\n{d}")).unwrap_or_default())));
+            }
+        });
+        self.agent.open = open;
+        if let Some(c) = &mut self.agent.clients {
+            let r = match (&forget, &allow) {
+                (Some(n), _) => c.forget(n),
+                (_, Some((n, l))) => c.allow(n, *l).map(|_| ()),
+                _ => Ok(()),
+            };
+            if let (true, Some(s)) = (forget.is_some() || allow.is_some(), &self.agent.server) {
+                s.refresh();
+            }
+            match r {
+                Err(e) => self.toast(format!("That wasn't saved: {e}")),
+                Ok(()) if allow.is_some() => self.agent.name.clear(),
+                Ok(()) => {}
+            }
+        }
+    }
+}
+
+/// Draw one question; the person's answer, if they gave it this frame.
+fn question(ctx: &egui::Context, th: &Theme, ask: &agent_surface::Ask, ready: bool) -> Option<bool> {
+    let mut answer = None;
+    modal(ctx, th, "agent-ask", |ui| {
+        // Everything from the agent is shown as plain text, all of it.
+        ui.heading(format!("{} asks", ask.call.client));
+        ui.add_space(6.0);
+        ui.label(RichText::new(&ask.description).strong().color(th.text));
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() * 0.4).max(80.0)).show(ui, |ui| {
+            for (k, v) in &ask.call.args {
+                let lines: Vec<String> = match v {
+                    Value::Array(l) => l.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect(),
+                    Value::String(s) => vec![s.clone()],
+                    v => vec![v.to_string()],
+                };
+                ui.label(RichText::new(k).color(th.text_faint));
+                for l in lines {
+                    ui.add(egui::Label::new(RichText::new(visible_text(&l)).color(th.text)).wrap());
+                }
+            }
+        });
+        if let Some(d) = &ask.detail {
+            ui.add_space(6.0);
+            ui.label(RichText::new(visible_text(d)).color(th.warn));
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let color = if ask.level == Level::Destructive { th.danger } else { th.accent };
+            if ui.add_enabled(ready, egui::Button::new(RichText::new("Allow this once").color(Color32::WHITE)).fill(color)).clicked_by(egui::PointerButton::Primary) {
+                answer = Some(true);
+            }
+            if ui.button("Don't allow").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
+}
+
+/// Which side a dragged panel goes to, and its place there: near the edge is
+/// outermost.
+fn side_at(x: f32, left: f32, width: f32) -> (&'static str, usize) {
+    let f = (x - left) / width.max(1.0);
+    match f {
+        f if f < 0.1 => ("left", 0),
+        f if f < 0.5 => ("left", usize::MAX),
+        f if f < 0.9 => ("right", 0),
+        _ => ("right", usize::MAX),
+    }
+}
+
+/// Text from an agent with nothing hidden in it: characters that turn text
+/// around or don't show could make a name look like another one.
+fn visible_text(s: &str) -> String {
+    s.chars().map(|c| if (c.is_control() && c != '\n') || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') { '□' } else { c }).collect()
+}
+
+fn setup_command(client: &str) -> String {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "trees".into());
+    format!("claude mcp add trees-{client} -- \"{exe}\" --agent {client}")
+}
+
+/// `trees --agent <client>` (an MCP server) and `trees --do <client> …` (the
+/// command line): no window, they talk to the trees that's running.
+pub fn from_command_line(args: &[String]) -> Option<i32> {
+    let (mode, client) = (args.first()?.as_str(), args.get(1).cloned().unwrap_or_default());
+    let remote = agent_surface::remote::Remote::new(&folder(), &client);
+    match mode {
+        "--agent" => {
+            agent_surface::mcp::serve(Arc::new(remote), "trees", env!("CARGO_PKG_VERSION"), std::io::stdin().lock(), std::io::stdout());
+            Some(0)
+        }
+        "--do" => {
+            let mut words = args.get(2..).unwrap_or_default().to_vec();
+            if !words.first().is_some_and(|w| w == "list-commands" || w == "events") {
+                words.insert(0, "do".into());
+            } else if words[0] == "list-commands" {
+                words[0] = "list".into();
+            }
+            Some(agent_surface::cli::run(&remote, &words, &mut std::io::stdout()))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(command: &str, args: Value, dry_run: bool) -> Call {
+        Call { id: 1, client: "t".into(), command: command.into(), args: args.as_object().unwrap().clone(), dry_run }
+    }
+
+    fn asks(v: &Verdict) -> bool {
+        matches!(v, Verdict::Ask(_))
+    }
+
+    #[test]
+    fn every_command_says_what_it_does() {
+        let s = Surface::builder("trees", "1", "A file explorer.").commands(commands(&panels())).event("folder_opened", "the active tab shows another folder").build();
+        assert_eq!(agent_surface::conform::check(s.manifest()), Vec::<String>::new());
+        let level = |n: &str| s.manifest().commands.iter().find(|c| c.name == n).unwrap().level;
+        for n in ["recycle", "delete_forever"] {
+            assert_eq!(level(n), Level::Destructive, "{n}");
+        }
+        for n in ["sharing", "pairing", "agent_access", "install_update"] {
+            assert_eq!(level(n), Level::UserOnly, "{n}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn paths_that_reach_further_are_refused_or_asked_about() {
+        for bad in [r"a.txt", r"C:a.txt", r"\a.txt", r"C:\a\..\b", r"\\?\C:\a", r"\\.\PhysicalDrive0", r"C:\a.txt:hidden", "//server/x", ""] {
+            assert!(plain(bad).is_none(), "{bad}");
+        }
+        assert!(plain(r"C:\Videos\a b.mp4").is_some());
+        // Another computer: asked about before anything looks at it, and no dry run.
+        assert!(asks(&judge(&call("go_to", json!({"folder": r"\\server\share"}), false))));
+        assert!(matches!(judge(&call("recycle", json!({"paths": [r"\\server\share\a"]}), true)), Verdict::Refuse(_)));
+        for p in [r"C:\Windows\x", r"C:\PROGRA~1\x", r"C:\Users\a\AppData\Roaming\x", r"C:\Users\a\.ssh\x", r"C:\Program Files \x"] {
+            assert!(asks(&judge(&call("new_folder", json!({"folder": p}), false))), "{p}");
+        }
+        assert_eq!(judge(&call("new_folder", json!({"folder": r"C:\zz-trees-test\new"}), false)), Verdict::Allow);
+        assert_eq!(judge(&call("go_to", json!({"folder": "This PC"}), false)), Verdict::Allow);
+    }
+
+    #[test]
+    fn opening_files_and_changing_their_kind_asks() {
+        let d = std::env::temp_dir();
+        let p = |n: &str| d.join(n).display().to_string();
+        assert!(asks(&judge(&call("open", json!({"path": p("a.txt")}), false))));
+        let base = if cfg!(windows) { r"C:\zz-trees-test\" } else { "/zz-trees-test/" };
+        assert!(asks(&judge(&call("rename", json!({"path": format!("{base}a.txt"), "name": "a.exe"}), false))));
+        assert_eq!(judge(&call("rename", json!({"path": format!("{base}a.txt"), "name": "b.TXT"}), false)), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_delete_question_changes_when_the_folder_does() {
+        let d = std::env::temp_dir().join(format!("trees-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ask = || judge(&call("recycle", json!({"paths": [d.display().to_string()]}), false));
+        let before = ask();
+        std::fs::write(d.join("new.txt"), "x").unwrap();
+        assert!(asks(&before) && ask() != before);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Draws the question with these events, and says where each text is.
+    fn frame(ctx: &egui::Context, ask: &agent_surface::Ask, ready: bool, events: Vec<egui::Event>) -> (Option<bool>, Vec<(String, egui::Pos2)>) {
+        let mut answer = None;
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0))), events, ..Default::default() };
+        let out = ctx.run(input, |ctx| answer = question(ctx, &Theme::named("", true), ask, ready));
+        let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+            _ => None,
+        });
+        (answer, texts.collect())
+    }
+
+    #[test]
+    fn the_question_shows_everything_and_only_a_real_click_allows_it() {
+        struct Nothing;
+        impl Host for Nothing {
+            fn state(&mut self) -> Value {
+                Value::Null
+            }
+            fn run(&mut self, _: &Call) -> Result<Ran, Refusal> {
+                unreachable!()
+            }
+        }
+        let s = Surface::builder("trees", "1", "A file explorer.").commands(commands(&panels())).build();
+        let client = agent_surface::Client { name: "tester".into(), level: Level::Destructive };
+        let args = json!({"paths": ["C:\\a\\one.txt", "C:\\a\\two\u{202e}txt.exe"]});
+        s.submit(&client, "recycle", args.as_object().unwrap().clone(), false).unwrap();
+        s.poll(&mut Nothing);
+        let ask = s.asks().remove(0);
+        let ctx = egui::Context::default();
+        // The first frames only measure.
+        for _ in 0..3 {
+            frame(&ctx, &ask, true, vec![]);
+        }
+        let (_, texts) = frame(&ctx, &ask, true, vec![]);
+        let at = |t: &str| texts.iter().find(|x| x.0.contains(t)).unwrap_or_else(|| panic!("{t} isn't shown: {texts:?}")).1;
+        for t in ["tester asks", "Recycle Bin", "one.txt", "two□txt.exe"] {
+            at(t);
+        }
+        let click = |ready: bool, p: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(&ctx, &ask, ready, vec![egui::Event::PointerMoved(p)]);
+            let a = frame(&ctx, &ask, ready, vec![button(true)]).0;
+            a.or(frame(&ctx, &ask, ready, vec![button(false)]).0)
+        };
+        assert_eq!(click(false, at("Allow this once")), None, "too soon after it came up");
+        assert_eq!(click(true, at("Allow this once")), Some(true));
+        assert_eq!(click(true, at("Don't allow")), Some(false));
+        let key = |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+        assert_eq!(frame(&ctx, &ask, true, key(Key::Enter)).0, None, "Enter was meant for something else");
+        assert_eq!(frame(&ctx, &ask, true, key(Key::Escape)).0, Some(false));
+    }
+
+    #[test]
+    fn names_cant_hide_characters() {
+        assert_eq!(visible_text("a\u{202e}gpj.exe\u{200b}"), "a□gpj.exe□");
+    }
+
+    #[test]
+    fn panels_drop_where_they_are_let_go() {
+        assert_eq!(side_at(10.0, 0.0, 1000.0), ("left", 0));
+        assert_eq!(side_at(300.0, 0.0, 1000.0).0, "left");
+        assert_eq!(side_at(700.0, 0.0, 1000.0), ("right", 0));
+        assert_eq!(side_at(990.0, 0.0, 1000.0), ("right", usize::MAX));
+    }
+}

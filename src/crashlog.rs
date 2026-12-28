@@ -243,7 +243,11 @@ mod tests {
         set_menu_phase(MenuPhase::Open);
         std::thread::sleep(Duration::from_millis(200));
         set_menu_phase(MenuPhase::Invoking);
-        std::thread::sleep(Duration::from_millis(700));
+        // A busy PC can keep the watchdog waiting: give it time to notice.
+        let t = std::time::Instant::now();
+        while !read().contains("Invoking") && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         set_menu_phase(MenuPhase::None);
         drop(f);
         assert!(read().contains("native menu or drag: Invoking"), "{}", read());

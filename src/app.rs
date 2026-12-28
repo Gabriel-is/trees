@@ -20,6 +20,7 @@ use crate::tab::{Location, Tab, TabView};
 use crate::theme::Theme;
 use crate::thumbs::Thumbs;
 
+pub mod agent;
 mod folders;
 pub use folders::shows_face;
 mod menubar;
@@ -213,6 +214,8 @@ pub struct App {
     pub fallback: Option<TreesMenu>,
     /// Tags, favourites and people shared with scrub (app/tags.rs).
     pub labels: tags::LabelsUi,
+    /// Agent access and the panel layout (app/agent.rs).
+    pub agent: agent::AgentUi,
     /// Folder-exists answers for the sidebar, checked off the UI thread (dircache.rs).
     pub dirs: crate::dircache::DirCache,
     /// A drive list being read on a worker (volume info can stall on a sleeping disk).
@@ -331,7 +334,9 @@ impl App {
         let (probe_tx, probe_rx) = channel();
         let (size_tx, size_rx) = channel();
         let (img_tx, img_rx) = channel();
+        let agent = agent::AgentUi::new(&cc.egui_ctx, &settings);
         let mut app = App {
+            agent,
             thumbs: Thumbs::new(&cc.egui_ctx),
             theme,
             settings,
@@ -415,7 +420,7 @@ impl App {
         // window opens first; `poll` takes the list.
         app.refresh_drives();
         // For captures and screenshots: open a view of the start folder
-        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone or search:<text>).
+        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone, agents or search:<text>).
         if let (Some(v), Some(dir)) = (std::env::var("TREES_OPEN_VIEW").ok(), app.current_dir()) {
             match v.as_str() {
                 "treemap" => app.actions.push(Action::TreeMap(dir)),
@@ -430,6 +435,7 @@ impl App {
                 "compress" => app.actions.push(Action::Compress(vec![dir])),
                 "shared-links" => app.share.links_open = true,
                 "phone" => app.share.phone_open = true,
+                "agents" => app.agent.open = true,
                 _ => {
                     if let Some(q) = v.strip_prefix("search:") {
                         app.tab().filter = q.to_string();
@@ -2262,6 +2268,28 @@ impl App {
     }
 }
 
+/// TREES_CAPTURE=<file.png>: save a picture of the window there every second
+/// (for tests: the window needn't be on top, and nothing else is in it).
+fn capture(ctx: &egui::Context) {
+    static TO: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let Some(to) = TO.get_or_init(|| std::env::var_os("TREES_CAPTURE").map(PathBuf::from)) else { return };
+    let shot = ctx.input(|i| i.raw.events.iter().find_map(|e| match e {
+        egui::Event::Screenshot { image, .. } => Some(image.clone()),
+        _ => None,
+    }));
+    if let Some(s) = shot {
+        let bytes: Vec<u8> = s.pixels.iter().flat_map(|p| p.to_array()).collect();
+        let _ = image::save_buffer(to, &bytes, s.size[0] as u32, s.size[1] as u32, image::ColorType::Rgba8);
+    }
+    let last = egui::Id::new("capture-at");
+    let now = ctx.input(|i| i.time);
+    if now - ctx.data(|d| d.get_temp::<f64>(last)).unwrap_or(0.0) > 1.0 {
+        ctx.data_mut(|d| d.insert_temp(last, now));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(300));
+}
+
 fn egui_extras_install(_ctx: &egui::Context) {}
 
 pub fn truncate(s: &str, max: usize) -> String {
@@ -2328,6 +2356,64 @@ fn side_item(ui: &mut egui::Ui, th: &Theme, icon: Icon, label: &str, on: bool, b
     resp
 }
 
+impl App {
+    /// The toolbar or the status bar, at the top or the bottom.
+    fn bar(&mut self, panel: &str, top: bool, ctx: &egui::Context) {
+        let th = self.theme;
+        let place = |id: &'static str| if top { egui::TopBottomPanel::top(id) } else { egui::TopBottomPanel::bottom(id) };
+        if panel == "toolbar" {
+            place("toolbar").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(8, 7))).show(ctx, |ui| self.toolbar(ui, ctx));
+        } else {
+            place("status").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(12, 4)).stroke(Stroke::new(1.0_f32, th.line))).show(ctx, |ui| self.status_bar(ui));
+        }
+    }
+
+    /// The places or the preview pane, left or right. True if it's the pane
+    /// and it shows.
+    fn side_panel(&mut self, panel: &str, left: bool, resized: bool, ctx: &egui::Context) -> bool {
+        let th = self.theme;
+        // In a small window the side panels give way to the file list (hunt
+        // A A8); a width squeezed that way isn't saved, so it comes back.
+        let screen_w = ctx.screen_rect().width();
+        let places = panel == "places";
+        if !places && self.tab_ref().view != TabView::Files {
+            return false;
+        }
+        let (min, max, full, saved) = if places {
+            (150.0, (screen_w * 0.24).clamp(150.0, 360.0), 360.0, self.settings.sidebar_width)
+        } else {
+            (240.0, (screen_w * 0.32).clamp(240.0, 640.0), 640.0, self.settings.pane_width)
+        };
+        // An id per side: egui remembers where a panel was by its id.
+        let id = egui::Id::new((if places { "sidebar" } else { "pane" }, left));
+        if resized {
+            // Forget the remembered width, so the new one is taken.
+            ctx.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(id));
+        }
+        let side = if left { egui::SidePanel::left(id) } else { egui::SidePanel::right(id) };
+        let frame = if places { egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin::symmetric(8, 4)) } else { egui::Frame::new().fill(th.panel).inner_margin(egui::Margin::same(14)) };
+        let r = side.resizable(true).default_width(saved).width_range(min..=max).frame(frame).show(ctx, |ui| {
+            self.panel_grip(ui, panel);
+            if places {
+                self.sidebar(ui);
+            } else {
+                self.preview_pane(ui, ctx);
+            }
+        });
+        let w = r.response.rect.width();
+        let squeezed = max < full && w >= max - 1.0 && saved > w;
+        if (w - saved).abs() > 1.0 && !squeezed && !resized {
+            if places {
+                self.settings.sidebar_width = w;
+            } else {
+                self.settings.pane_width = w;
+            }
+            self.save_soon();
+        }
+        !places
+    }
+}
+
 pub fn modal(ctx: &egui::Context, th: &Theme, id: &str, add: impl FnOnce(&mut egui::Ui)) {
     // Dim everything behind.
     let screen = ctx.screen_rect();
@@ -2378,8 +2464,9 @@ impl eframe::App for App {
         self.closing(ctx);
         // A question or a menu that's up when the frame starts has the keys:
         // Enter mustn't also open the files behind it, nor Esc drop a search.
-        let asking = self.confirm.is_some() || self.fallback.is_some() || self.quit == Quit::Asking || self.jobs.iter().any(|j| j.pending_conflict().is_some()) || crate::share::pairing().is_some() || crate::share::first_offer().is_some();
+        let asking = self.confirm.is_some() || self.fallback.is_some() || self.quit == Quit::Asking || self.jobs.iter().any(|j| j.pending_conflict().is_some()) || crate::share::pairing().is_some() || crate::share::first_offer().is_some() || self.agent.asking();
         self.share_tick(ctx);
+        self.agent_tick(ctx);
         self.players(frame);
         let th = self.theme;
 
@@ -2389,45 +2476,24 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("tabs").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 })).show(ctx, |ui| {
             self.tab_strip(ui, ctx);
         });
-        egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(8, 7))).show(ctx, |ui| {
-            self.toolbar(ui, ctx);
-        });
-        self.egg_banner(ctx);
-        egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(12, 4)).stroke(Stroke::new(1.0_f32, th.line))).show(ctx, |ui| {
-            self.status_bar(ui);
-        });
-        // In a small window the side panels give way to the file list (hunt
-        // A A8); a width squeezed that way isn't saved, so it comes back.
-        let screen_w = ctx.screen_rect().width();
-        let side_max = (screen_w * 0.24).clamp(150.0, 360.0);
-        let pane_max = (screen_w * 0.32).clamp(240.0, 640.0);
-        let side = egui::SidePanel::left("sidebar")
-            .resizable(true)
-            .default_width(self.settings.sidebar_width)
-            .width_range(150.0..=side_max)
-            .frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin::symmetric(8, 4)))
-            .show(ctx, |ui| self.sidebar(ui));
-        let sw = side.response.rect.width();
-        let squeezed = |w: f32, max: f32, full: f32, saved: f32| max < full && w >= max - 1.0 && saved > w;
-        if (sw - self.settings.sidebar_width).abs() > 1.0 && !squeezed(sw, side_max, 360.0, self.settings.sidebar_width) {
-            self.settings.sidebar_width = sw;
-            self.save_soon();
+        for p in self.panels_at("top") {
+            self.bar(&p, true, ctx);
         }
-        let files_view = self.tab_ref().view == TabView::Files;
-        if self.settings.preview_pane && files_view {
-            let pane = egui::SidePanel::right("pane")
-                .resizable(true)
-                .default_width(self.settings.pane_width)
-                .width_range(240.0..=pane_max)
-                .frame(egui::Frame::new().fill(th.panel).inner_margin(egui::Margin::same(14)))
-                .show(ctx, |ui| self.preview_pane(ui, ctx));
-            let pw = pane.response.rect.width();
-            if (pw - self.settings.pane_width).abs() > 1.0 && !squeezed(pw, pane_max, 640.0, self.settings.pane_width) {
-                self.settings.pane_width = pw;
-                self.save_soon();
+        self.egg_banner(ctx);
+        for p in self.panels_at("bottom") {
+            self.bar(&p, false, ctx);
+        }
+        let resized = std::mem::take(&mut self.agent.resized);
+        let mut pane_shown = false;
+        for (region, left) in [("left", true), ("right", false)] {
+            for p in self.panels_at(region) {
+                pane_shown |= self.side_panel(&p, left, resized, ctx);
             }
-        } else if let Some(p) = &mut self.pane_player {
-            p.stop();
+        }
+        if !pane_shown {
+            if let Some(p) = &mut self.pane_player {
+                p.stop();
+            }
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 0 })).show(ctx, |ui| {
             match self.tab_ref().view {
@@ -2446,6 +2512,12 @@ impl eframe::App for App {
         self.dialogs(ctx);
         self.help_windows(ctx);
         self.share_windows(ctx);
+        self.agent_window(ctx);
+        capture(ctx);
+        // One question at a time: trees' own come first.
+        if self.confirm.is_none() && self.quit != Quit::Asking && !self.jobs.iter().any(|j| j.pending_conflict().is_some()) && crate::share::pairing().is_none() && crate::share::first_offer().is_none() {
+            self.agent_question(ctx);
+        }
         let about = format!(
             "trees {} on {} {}; video previews {}",
             env!("CARGO_PKG_VERSION"),
@@ -2488,6 +2560,9 @@ impl eframe::App for App {
                 self.menu_pending = Some((a, MENU_WAIT_FRAMES));
                 ctx.request_repaint();
                 continue;
+            }
+            if let Some(n) = agent::log_name(&a) {
+                self.agent.surface.user_did(n, serde_json::Value::Null);
             }
             self.apply(a, ctx);
         }
