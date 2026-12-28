@@ -351,7 +351,8 @@ pub type Seen = VecDeque<String>;
 // ---------------------------------------------------------------- client side (A)
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(10)).build()
+    // No redirects: only the device itself is ever talked to.
+    ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(10)).build()
 }
 
 fn post_json(addr: SocketAddr, path: &str, body: &Value) -> Result<Value, String> {
@@ -449,7 +450,8 @@ pub fn post_offer(hub: &Hub, addr: SocketAddr, peer: &Peer, nonce: &str, body: &
         .set(SIG_HEADER, &hex(sig.as_ref()))
         .send_string(&body);
     match r {
-        Ok(_) => Ok(()),
+        Ok(r) if r.status() == 200 => Ok(()),
+        Ok(r) => Err(format!("it answered {}", r.status())),
         Err(ureq::Error::Status(401, _)) => Err("it refused the offer (check both clocks, or pair again)".into()),
         Err(ureq::Error::Status(429, _)) => Err("it has too many offers waiting, or is refusing for a while after wrong tries; try again later".into()),
         Err(e) => Err(format!("it didn't answer: {e}")),

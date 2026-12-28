@@ -4,9 +4,15 @@
 //! Routes:
 //! - `GET /s/<token>`        the download page (no key: the token is the key)
 //! - `GET /s/<token>/file`   the file itself, streamed, Range supported
-//! - `GET /phone?k=<key>`    the phone page (sets a cookie so it stays signed in)
-//! - `GET /api/info`, `GET /api/links`, `POST /api/offer`, `PUT /api/upload?name=`
-//!   need the home key (`X-Trees-Key` header; GETs may use the phone's cookie)
+//! - `GET /phone?code=<code>` the phone page: the QR code's one-time code signs
+//!   the phone in (a cookie with a token of its own, see `phones`)
+//! - `GET /api/links`, `PUT /api/upload?name=` for a signed-in phone (uploads
+//!   also need the `X-Trees-Phone` header, which other sites can't send)
+//! - those, `GET /api/info` and `POST /api/offer` with the home key
+//!   (`X-Trees-Key` header)
+//!
+//! Every request must name this server's own address in `Host`: a web page
+//! elsewhere can point its own name at this address, but not change that.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -23,7 +29,12 @@ use super::{links, pages, pair, Hub};
 pub const KEY_HEADER: &str = "X-Trees-Key";
 /// Offers waiting for Accept / Decline at most.
 pub const MAX_OFFERS: usize = 20;
-const COOKIE: &str = "trees_key";
+/// Sent by the phone page's own script with every upload. A page of another
+/// site can't add it without asking this server first (which says no).
+pub const PHONE_HEADER: &str = "X-Trees-Phone";
+const COOKIE: &str = "trees_phone";
+/// The cookie of older versions held the home key: taken back at sign-in.
+const OLD_COOKIE: &str = "trees_key";
 
 /// Starts serving on `addr` (a fixed pool of workers, see `http`).
 pub fn serve(hub: Arc<Hub>, addr: SocketAddr) -> anyhow::Result<(Arc<Server>, SocketAddr)> {
@@ -114,6 +125,24 @@ pub fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
     (start <= end && end < len).then_some((start, end))
 }
 
+/// `Host` is exactly the address and port the request came in on. Anything
+/// else (a name above all) is a page elsewhere trying to reach this server
+/// through the browser of someone at home.
+fn host_ok(host: Option<&str>, local: SocketAddr) -> bool {
+    host.and_then(|h| h.trim().parse::<SocketAddr>().ok()).is_some_and(|h| h.port() == local.port() && super::unmap(h.ip()) == super::unmap(local.ip()))
+}
+
+/// The phone page's own script sent this: its header is there, and the
+/// browser names no other site.
+fn from_phone_page(req: &Request<'_>) -> bool {
+    let own = match (req.header("Origin"), req.header("Host")) {
+        (None, _) => true,
+        (Some(o), Some(h)) => o.strip_prefix("http://").is_some_and(|o| o.eq_ignore_ascii_case(h)),
+        (Some(_), None) => false,
+    };
+    own && req.header(PHONE_HEADER).is_some()
+}
+
 /// A small JSON body (pairing, offers): at most 64 KB is read.
 fn small_json(req: &mut Request<'_>) -> Value {
     let mut body = String::new();
@@ -134,6 +163,9 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
     }
     if hub.guard.lock().is_ok_and(|g| g.blocked(ip, Instant::now())) {
         return json_reply(429, json!({"error": "too many wrong tries; wait a while"}));
+    }
+    if !host_ok(req.header("Host"), req.local_addr()) {
+        return json_reply(421, json!({"error": "open this by its address, as trees shows it"}));
     }
     let url = req.url().to_string();
     let route = url.split('?').next().unwrap_or("").to_string();
@@ -204,17 +236,31 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
     }
     let key = hub.key();
     if route == "/phone" {
-        let from_query = query(&url, "k").filter(|k| !key.is_empty() && super::same(k.trim(), &key));
-        let from_cookie = cookie(req, COOKIE).filter(|k| !key.is_empty() && super::same(k, &key));
-        if from_query.is_none() && from_cookie.is_none() {
-            fail(hub, ip);
+        if method != Method::Get {
+            return Response::new(405, Vec::new()).with_header("Allow", "GET");
+        }
+        let code = query(&url, "code");
+        let page = || html_reply(200, pages::phone_page(&hub.name()));
+        if phone_signed_in(hub, req, &key) {
+            // Already signed in: the code is spent all the same.
+            if let (Some(c), Ok(mut p)) = (&code, hub.phones.lock()) {
+                p.use_up(c, Instant::now());
+            }
+            return page();
+        }
+        let agent = req.header("User-Agent").unwrap_or("");
+        let token = code.as_ref().and_then(|c| hub.phones.lock().ok()?.redeem(c, &key, agent, Instant::now(), links::now_secs()));
+        let Some(token) = token else {
+            // Opening the page unsigned isn't a guess; a wrong code is.
+            if code.is_some() {
+                fail(hub, ip);
+            }
             return html_reply(401, pages::pair_page());
-        }
-        let mut resp = html_reply(200, pages::phone_page(&hub.name(), &key));
-        if from_query.is_some() {
-            resp = resp.with_header("Set-Cookie", &format!("{COOKIE}={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"));
-        }
-        return resp;
+        };
+        hub.note(format!("Phone page opened on a new device ({}). Tools → Shared links lists it", super::phones::device_kind(agent)));
+        return page()
+            .with_header("Set-Cookie", &format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}", super::phones::SESSION_SECS))
+            .with_header("Set-Cookie", &format!("{OLD_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"));
     }
     // An offer signed by a paired trees (it never sends the home key).
     if method == Method::Post && route == "/api/offer" && req.header(pair::PEER_HEADER).is_some() {
@@ -233,10 +279,20 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
         args["from"] = json!(peer.name);
         return take_offer(hub, &args, ip);
     }
-    // Everything else needs the key: the header, or (for reading) the phone's cookie.
-    let by_header = get_header(req, KEY_HEADER).is_some_and(|k| !key.is_empty() && super::same(k.trim(), &key));
-    let by_cookie = method == Method::Get && cookie(req, COOKIE).is_some_and(|k| !key.is_empty() && super::same(&k, &key));
-    if !by_header && !by_cookie {
+    // What the phone page itself does, and nothing more.
+    let by_phone = match (&method, route.as_str()) {
+        (Method::Get, "/api/links") => phone_signed_in(hub, req, &key),
+        (Method::Put, "/api/upload") => from_phone_page(req) && phone_signed_in(hub, req, &key),
+        _ => false,
+    };
+    // Everything else needs the home key. One that's easy to guess opens nothing.
+    let by_key = || get_header(req, KEY_HEADER).is_some_and(|k| super::key_problem(&key).is_none() && super::same(k.trim(), &key));
+    if !by_phone && !by_key() {
+        if req.header(KEY_HEADER).is_none() && cookie(req, COOKIE).is_some() {
+            // A phone that was signed out while its page was open: not a
+            // guess (its token is 128 random bits).
+            return json_reply(401, json!({"error": "signed out: scan the code again"}));
+        }
         fail(hub, ip);
         // Slow down guessing.
         std::thread::sleep(Duration::from_millis(300));
@@ -275,6 +331,11 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
         }
         _ => json_reply(404, json!({"error": "no such thing here"})),
     }
+}
+
+/// The request carries the cookie of a signed-in phone.
+fn phone_signed_in(hub: &Hub, req: &Request<'_>, key: &str) -> bool {
+    cookie(req, COOKIE).is_some_and(|t| hub.phones.lock().is_ok_and(|mut p| p.check(&t, key, links::now_secs())))
 }
 
 fn take_offer(hub: &Hub, args: &Value, ip: IpAddr) -> Response {
@@ -413,7 +474,7 @@ mod tests {
     #[test]
     fn queries_decode() {
         assert_eq!(query("/api/upload?name=My%20Clip.mp4&x=1", "name").as_deref(), Some("My Clip.mp4"));
-        assert_eq!(query("/phone?k=ABC", "k").as_deref(), Some("ABC"));
+        assert_eq!(query("/phone?code=ABC", "code").as_deref(), Some("ABC"));
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%e2%9c%93"), "\u{2713}");
         assert_eq!(url_ip("http://192.168.1.5:47640/s/abc/file"), Some("192.168.1.5".parse().unwrap()));
@@ -476,15 +537,99 @@ mod tests {
         let base = format!("http://{addr}");
         assert!(matches!(ureq::get(&format!("{base}/api/info")).call(), Err(ureq::Error::Status(401, _))));
         assert!(matches!(ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "WRONGKEY99").call(), Err(ureq::Error::Status(401, _))));
-        assert!(matches!(ureq::get(&format!("{base}/phone?k=nope")).call(), Err(ureq::Error::Status(401, _))));
+        assert!(matches!(ureq::get(&format!("{base}/phone?code=nope")).call(), Err(ureq::Error::Status(401, _))));
+        assert!(matches!(ureq::get(&format!("{base}/phone?k=TESTKEY234")).call(), Err(ureq::Error::Status(401, _))), "the home key isn't a sign-in");
         let ok = ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "TESTKEY234").call().unwrap();
         assert_eq!(ok.status(), 200);
-        // The phone page signs in with ?k= and sets the cookie.
-        let phone = ureq::get(&format!("{base}/phone?k=TESTKEY234")).call().unwrap();
-        assert!(phone.header("Set-Cookie").unwrap().contains("HttpOnly"));
+        // A home key that's easy to guess opens nothing, even the right one.
+        *hub.key.lock().unwrap() = "1234567890".into();
+        assert!(matches!(ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "1234567890").call(), Err(ureq::Error::Status(401, _))));
+        *hub.key.lock().unwrap() = "TESTKEY234".into();
         // Sharing turned off: nothing answers.
         hub.on.store(false, Ordering::SeqCst);
         assert!(matches!(ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "TESTKEY234").call(), Err(ureq::Error::Status(503, _))));
+        server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn status(r: Result<ureq::Response, ureq::Error>) -> u16 {
+        match r {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(c, _)) => c,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Opens the phone page with the current code; its cookie ("name=value").
+    fn sign_in(hub: &Hub, base: &str) -> String {
+        let code = hub.phones.lock().unwrap().code(Instant::now());
+        let r = ureq::get(&format!("{base}/phone?code={code}")).set("User-Agent", "Mozilla/5.0 (iPhone)").call().unwrap();
+        r.header("Set-Cookie").unwrap().split(';').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_phone_signs_in_once_per_code_and_gets_its_own_token() {
+        let (hub, server, addr, dir) = start_test_hub("phone");
+        let base = format!("http://{addr}");
+        let code = hub.phones.lock().unwrap().code(Instant::now());
+        let r = ureq::get(&format!("{base}/phone?code={code}")).call().unwrap();
+        let set: Vec<String> = r.all("Set-Cookie").iter().map(|s| s.to_string()).collect();
+        assert!(set[0].starts_with("trees_phone=") && set[0].contains("HttpOnly") && set[0].contains("SameSite=Strict"), "{set:?}");
+        assert!(set[1].starts_with("trees_key=;") && set[1].contains("Max-Age=0"), "an old cookie with the home key goes");
+        let page = r.into_string().unwrap();
+        assert!(!page.contains("TESTKEY234") && !set.join(" ").contains("TESTKEY234"), "the home key never leaves");
+        let cookie = set[0].split(';').next().unwrap().to_string();
+        assert!(!page.contains(cookie.trim_start_matches("trees_phone=")), "nor does the token show in the page");
+        // The code is spent; the cookie carries on.
+        assert_eq!(status(ureq::get(&format!("{base}/phone?code={code}")).call()), 401);
+        assert_eq!(status(ureq::get(&format!("{base}/phone")).set("Cookie", &cookie).call()), 200);
+        assert_eq!(status(ureq::get(&format!("{base}/phone")).call()), 401);
+        assert_eq!(status(ureq::head(&format!("{base}/phone?code=x")).call()), 405, "a link preview doesn't spend a code");
+
+        // It can do what the page does, and nothing else.
+        assert_eq!(status(ureq::get(&format!("{base}/api/links")).set("Cookie", &cookie).call()), 200);
+        assert_eq!(status(ureq::get(&format!("{base}/api/info")).set("Cookie", &cookie).set(PHONE_HEADER, "1").call()), 401);
+        assert_eq!(status(ureq::post(&format!("{base}/api/offer")).set("Cookie", &cookie).set(PHONE_HEADER, "1").send_string("{}")), 401);
+        let put = |c: &str| ureq::put(&format!("{base}/api/upload?name=a.txt")).set("Cookie", c);
+        assert_eq!(status(put(&cookie).send_bytes(b"x")), 401, "an upload needs the page's header");
+        assert_eq!(status(put(&cookie).set(PHONE_HEADER, "1").set("Origin", "http://other.example").send_bytes(b"x")), 401);
+        assert_eq!(status(put(&cookie).set(PHONE_HEADER, "1").set("Origin", &base).send_bytes(b"x")), 200);
+        assert_eq!(status(put("trees_phone=0123456789abcdef0123456789abcdef").set(PHONE_HEADER, "1").send_bytes(b"x")), 401);
+        assert_eq!(status(put("trees_key=TESTKEY234").set(PHONE_HEADER, "1").send_bytes(b"x")), 401, "an older version's cookie");
+        *hub.guard.lock().unwrap() = Default::default();
+
+        // Forgetting one phone leaves the other; a new home key ends all.
+        let other = sign_in(&hub, &base);
+        let first = hub.phones.lock().unwrap().live(links::now_secs()).into_iter().find(|p| p.name != "iPhone").unwrap().id;
+        hub.phones.lock().unwrap().forget(&first);
+        let links = |c: &str| status(ureq::get(&format!("{base}/api/links")).set("Cookie", c).call());
+        assert_eq!((links(&cookie), links(&other)), (401, 200));
+        *hub.key.lock().unwrap() = "NEWKEY5678".into();
+        assert_eq!(links(&other), 401);
+        // A signed-out phone's open page asking again isn't guessing.
+        for _ in 0..crate::share::MAX_FAILS + 2 {
+            assert_eq!(links(&other), 401);
+        }
+        server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_requests_for_this_address_are_answered() {
+        let local: SocketAddr = "192.168.0.5:47640".parse().unwrap();
+        assert!(host_ok(Some("192.168.0.5:47640"), local));
+        for bad in [None, Some(""), Some("192.168.0.5"), Some("192.168.0.5:80"), Some("192.168.0.6:47640"), Some("evil.example:47640"), Some("localhost:47640"), Some("192.168.0.5:47640.evil.example")] {
+            assert!(!host_ok(bad, local), "{bad:?}");
+        }
+        assert!(host_ok(Some("192.168.0.5:47640"), "[::ffff:192.168.0.5]:47640".parse().unwrap()));
+        let (hub, server, addr, dir) = start_test_hub("host");
+        let f = dir.join("a.bin");
+        std::fs::write(&f, b"x").unwrap();
+        let link = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        for route in ["/phone".to_string(), "/api/info".into(), "/api/links".into(), format!("/s/{}", link.token)] {
+            let r = raw(addr, &format!("GET {route} HTTP/1.1\r\nHost: evil.example:{}\r\nX-Trees-Key: TESTKEY234\r\n\r\n", addr.port()), b"", Duration::ZERO);
+            assert!(r.contains("421"), "{route}: {r}");
+        }
         server.unblock();
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -535,18 +680,21 @@ mod tests {
         assert!(!dir.join("photo.jpg").exists());
         let names: Vec<String> = std::fs::read_dir(&hub.downloads).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names.len(), 2, "{names:?}");
-        // Uploading needs the header key (a cookie alone can't write).
-        assert!(matches!(ureq::put(&format!("{base}/api/upload?name=x.txt")).set("Cookie", "trees_key=TESTKEY234").send_bytes(b"x"), Err(ureq::Error::Status(401, _))));
+        // Windows knows it came from another device.
+        #[cfg(windows)]
+        assert!(std::fs::read_to_string(format!("{}:Zone.Identifier", hub.downloads.join("photo (2).jpg").display())).unwrap().contains("ZoneId=3"));
         server.unblock();
         std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Raw HTTP: sends `head` (+ `body`), optionally keeps the connection
-    /// open for `hold`, then reads the reply's status line.
+    /// open for `hold`, then reads the reply's status line. The right `Host`
+    /// is added unless `head` has one.
     fn raw(addr: SocketAddr, head: &str, body: &[u8], hold: Duration) -> String {
         use std::io::Write;
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let head = if head.contains("\r\nHost:") { head.to_string() } else { head.replacen("HTTP/1.1\r\n", &format!("HTTP/1.1\r\nHost: {addr}\r\n"), 1) };
         s.write_all(head.as_bytes()).unwrap();
         let _ = s.write_all(body);
         std::thread::sleep(hold);
@@ -568,7 +716,7 @@ mod tests {
         let link_less = "/s/0123456789abcdef0123456789abcdef";
         for (route, want) in [("GET /api/info", "401"), (&*format!("GET {link_less}"), "404"), ("PUT /api/upload?name=x.bin", "507"), ("POST /api/offer", "401"), ("POST /api/pair/hello", "400")] {
             let key = if want == "507" { "X-Trees-Key: TESTKEY234\r\n" } else { "" };
-            let r = raw(addr, &format!("{route} HTTP/1.1\r\nHost: x\r\n{key}Content-Length: 1000000000000000\r\n\r\n"), b"abc", Duration::ZERO);
+            let r = raw(addr, &format!("{route} HTTP/1.1\r\n{key}Content-Length: 1000000000000000\r\n\r\n"), b"abc", Duration::ZERO);
             assert!(r.contains(want), "{route}: {r}");
         }
         // Locked out by wrong keys: 429, same body claim.

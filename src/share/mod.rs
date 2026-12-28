@@ -18,32 +18,43 @@
 //!   computer and devices on that address's own subnet (not any private
 //!   address: VPN and virtual-switch networks are refused). mDNS runs only on
 //!   that interface too.
-//! - Every endpoint except a valid share link needs the home key; failed
-//!   attempts are slowed down and an address that keeps failing is locked out.
+//! - Only on networks sharing was turned on in (`netid`); elsewhere it pauses.
+//! - Every endpoint except a valid share link needs a signed-in phone (for
+//!   what the phone page does), a paired trees' signature, or the home key;
+//!   failed attempts are slowed down and an address that keeps failing is
+//!   locked out.
+//! - Phones sign in with a one-time code and get a token of their own
+//!   (`phones`); the home key never goes to a phone.
+//! - Requests must name this server's own address (`Host`), and nothing here
+//!   follows a redirect.
 //! - Links are 128-bit random tokens mapped to stored absolute paths: no part
 //!   of a request is ever used as a path.
 //! - Received and uploaded files only ever land in Downloads under a new
-//!   name; nothing is overwritten.
+//!   name; nothing is overwritten. Windows is told they came from elsewhere
+//!   (Mark of the Web), so it warns before running one.
 //! - Plain HTTP on the home network for now (encryption is a follow-up).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub mod discover;
 pub mod http;
 pub mod links;
+pub mod netid;
 pub mod pages;
 pub mod pair;
+pub mod phones;
 pub mod receive;
 pub mod server;
 
 pub use discover::Device;
 pub use links::Link;
 pub use pair::{PairView, Peer};
+pub use phones::Phone;
 pub use receive::{Offer, Transfer, TState};
 
 /// The first port tried (the next free one up to +9 if it's taken).
@@ -67,6 +78,8 @@ pub struct Hub {
     pub on: AtomicBool,
     /// This trees' id and the trees it has paired with.
     pub peers: Mutex<pair::Peers>,
+    /// Phones signed in to the phone page, and the code that signs one in.
+    pub phones: Mutex<phones::Phones>,
     /// A pairing waiting for its codes to be compared (one at a time).
     pub pairing: Mutex<Option<pair::Pairing>>,
     /// Nonces of signed offers already taken (no replays).
@@ -120,6 +133,7 @@ impl Hub {
             repaint: Mutex::new(None),
             on: AtomicBool::new(true),
             peers: Mutex::new(pair::Peers::in_memory()),
+            phones: Mutex::new(phones::Phones::default()),
             pairing: Mutex::new(None),
             seen_nonces: Mutex::new(pair::Seen::new()),
             reserved: Mutex::new(0),
@@ -399,7 +413,33 @@ pub fn new_key() -> String {
     const ABC: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut raw = [0u8; 10];
     getrandom::getrandom(&mut raw).expect("the OS random number generator");
-    raw.iter().map(|b| ABC[*b as usize % ABC.len()] as char).collect()
+    let k: String = raw.iter().map(|b| ABC[*b as usize % ABC.len()] as char).collect();
+    // One in many thousands looks like a pattern (AAAAAB...): draw again.
+    if key_problem(&k).is_some() { new_key() } else { k }
+}
+
+pub const MIN_KEY: usize = 10;
+
+/// Why `key` won't do as a home key (typed in by a person); None = it's fine.
+/// Every key made by `new_key` passes.
+pub fn key_problem(key: &str) -> Option<&'static str> {
+    const WORDS: &[&str] = &["PASSWORD", "PASSWORT", "PASSW0RD", "QWERTY", "QWERTZ", "AZERTY", "ASDFG", "ZXCVB", "1Q2W3E", "LETMEIN", "WELCOME", "ILOVEYOU", "HOMEKEY", "CHANGEME"];
+    let k = key.to_ascii_uppercase();
+    let b = k.as_bytes();
+    if b.len() < MIN_KEY {
+        return Some("a home key needs at least 10 letters and digits");
+    }
+    if b.len() > 64 || !b.iter().all(u8::is_ascii_alphanumeric) {
+        return Some("a home key is only letters and digits, 64 at most");
+    }
+    let kinds = b.iter().collect::<std::collections::HashSet<_>>().len();
+    // Neighbours that repeat or count up or down (AAAA, 1234, FEDC).
+    let steps = b.windows(2).filter(|w| w[0].abs_diff(w[1]) <= 1).count();
+    // Only digits is a phone number or a date.
+    if kinds < 5 || steps * 2 > b.len() - 1 || b.iter().all(u8::is_ascii_digit) || WORDS.iter().any(|w| k.contains(w)) {
+        return Some("that home key is too easy to guess");
+    }
+    None
 }
 
 /// Constant-time string compare (keys).
@@ -529,9 +569,24 @@ pub fn reserve_unique(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("no free name"))
 }
 
+/// Marks a file as coming from another device (Windows' Mark of the Web), so
+/// Windows warns before running it and Office opens it read-only. Drives that
+/// can't hold the mark (exFAT) go without.
+fn mark_from_elsewhere(file: &Path) {
+    #[cfg(windows)]
+    {
+        let mut stream = file.as_os_str().to_os_string();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(windows))]
+    let _ = file;
+}
+
 /// Moves a finished `.part` file to a new name in `dir`, never over an
-/// existing file.
+/// existing file. It's marked as coming from elsewhere before it gets its name.
 pub fn finish_part(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    mark_from_elsewhere(part);
     let target = reserve_unique(dir, name)?;
     // The reserved empty file is ours; the rename replaces only it.
     if let Err(e) = std::fs::rename(part, &target) {
@@ -571,6 +626,96 @@ struct Running {
     checked: Instant,
 }
 
+/// Counts starts and stops, so a watcher of an earlier run knows it's over.
+static RUN: AtomicU64 = AtomicU64::new(0);
+/// The network sharing is paused on (not one it was turned on in).
+static PAUSED: Mutex<Option<String>> = Mutex::new(None);
+/// When the person last turned sharing on: the network then is one to share on.
+static ENABLED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Turning sharing on without a network counts for one that comes up this soon.
+const ENABLE_WINDOW: Duration = Duration::from_secs(120);
+
+struct NetCheck {
+    ip: IpAddr,
+    at: Instant,
+    /// None = still being worked out.
+    result: Option<Result<String, String>>,
+}
+static NET: Mutex<Option<NetCheck>> = Mutex::new(None);
+
+/// The id of the network `ip` is on, worked out in the background: None
+/// until it's known (`tick` is called again then).
+fn network_of(ip: IpAddr, ctx: &eframe::egui::Context) -> Option<Result<String, String>> {
+    let mut net = NET.lock().ok()?;
+    if let Some(c) = net.as_ref().filter(|c| c.ip == ip) {
+        match &c.result {
+            None if c.at.elapsed() < Duration::from_secs(30) => return None,
+            Some(r) if c.at.elapsed() < Duration::from_secs(10) => return Some(r.clone()),
+            _ => {}
+        }
+    }
+    let at = Instant::now();
+    *net = Some(NetCheck { ip, at, result: None });
+    drop(net);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let r = netid::identify(ip);
+        if let Ok(mut net) = NET.lock() {
+            if let Some(c) = net.as_mut().filter(|c| c.ip == ip && c.at == at) {
+                *c = NetCheck { ip, at: Instant::now(), result: Some(r) };
+            }
+        }
+        *TRIED_AT.lock().unwrap() = None;
+        ctx.request_repaint();
+    });
+    None
+}
+
+/// While the server runs: stop answering as soon as this computer is on
+/// another network. Its own thread, because a minimized window doesn't tick.
+fn watch_network(hub: Arc<Hub>, run: u64, ip: IpAddr, id: String) {
+    std::thread::spawn(move || {
+        let mut unsure = 0;
+        while RUN.load(Ordering::SeqCst) == run {
+            std::thread::sleep(Duration::from_secs(4));
+            let moved = lan_ip() != Some(ip)
+                || match netid::identify(ip) {
+                    Ok(now) => {
+                        unsure = 0;
+                        now != id
+                    }
+                    // A router can be slow once; not three times running.
+                    Err(_) => {
+                        unsure += 1;
+                        unsure >= 3
+                    }
+                };
+            if moved {
+                let Ok(_running) = RUNNING.lock() else { return };
+                if RUN.load(Ordering::SeqCst) == run {
+                    // `tick` sees this, stops the server and looks again.
+                    hub.on.store(false, Ordering::SeqCst);
+                    hub.repaint();
+                }
+                return;
+            }
+        }
+    });
+}
+
+/// The person turned sharing on here: this network is one to share on.
+pub fn enabled_here() {
+    *ENABLED_AT.lock().unwrap() = Some(Instant::now());
+    *TRIED_AT.lock().unwrap() = None;
+    *PROBLEM.lock().unwrap() = None;
+}
+
+/// Sharing is on but paused, because this network isn't one it was turned on
+/// in (its id).
+pub fn paused_on() -> Option<String> {
+    PAUSED.lock().ok()?.clone()
+}
+
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 /// Why sharing couldn't start (shown in the Tools menu and windows).
@@ -584,6 +729,9 @@ pub fn hub() -> Arc<Hub> {
         let hub = Arc::new(Hub::new(links::LinkStore::load(cfg.join("share_links.json")), downloads_dir(), "", &computer_name()));
         if let Ok(mut p) = hub.peers.lock() {
             *p = pair::Peers::load(cfg.join("share_peers.json"));
+        }
+        if let Ok(mut p) = hub.phones.lock() {
+            *p = phones::Phones::load(cfg.join("share_phones.json"));
         }
         // Downloads that were stopped (or cut off by closing trees) come back paused.
         if let Ok(mut t) = TRANSFERS.lock() {
@@ -599,8 +747,10 @@ pub fn hub() -> Arc<Hub> {
 }
 
 /// Keeps the server matching the settings: started, renamed, moved to a new
-/// address, or stopped. Cheap; called every frame.
-pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) {
+/// address, or stopped. Cheap; called every frame. Returns a network to
+/// remember as one to share on (`Settings::share_networks`).
+#[must_use]
+pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) -> Option<String> {
     let hub = hub();
     if let Ok(mut r) = hub.repaint.lock() {
         if r.is_none() {
@@ -610,6 +760,12 @@ pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) {
     }
     if let Ok(mut k) = hub.key.lock() {
         if *k != s.share_key {
+            // A new home key signs every phone out.
+            if !k.is_empty() {
+                if let Ok(mut p) = hub.phones.lock() {
+                    p.clear();
+                }
+            }
             *k = s.share_key.clone();
         }
     }
@@ -620,20 +776,52 @@ pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) {
         }
     }
     let want = s.share_on && !s.share_key.is_empty();
-    let Ok(mut run) = RUNNING.lock() else { return };
+    let mut adopt = None;
+    let Ok(mut run) = RUNNING.lock() else { return None };
     match (run.is_some(), want) {
         (false, true) => {
             // Not on a network: try again every few seconds, not every frame.
             let mut tried = TRIED_AT.lock().unwrap();
             if tried.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
-                return;
+                return None;
             }
             *tried = Some(Instant::now());
             drop(tried);
-            let started = lan_ip().ok_or_else(|| "this computer isn't on a home network".to_string()).and_then(|ip| start(hub.clone(), ip).map_err(|e| e.to_string()));
-            match started {
+            ctx.request_repaint_after(Duration::from_secs(15));
+            let set_problem = |e: String, paused: Option<String>| {
+                *PROBLEM.lock().unwrap() = Some(e);
+                std::mem::replace(&mut *PAUSED.lock().unwrap(), paused)
+            };
+            let Some(ip) = lan_ip() else {
+                set_problem("this computer isn't on a home network".into(), None);
+                return None;
+            };
+            let id = match network_of(ip, ctx)? {
+                Ok(id) => id,
+                Err(e) => {
+                    set_problem(e, None);
+                    return None;
+                }
+            };
+            let just_enabled = ENABLED_AT.lock().unwrap().is_some_and(|t| t.elapsed() < ENABLE_WINDOW);
+            match netid::decide(&id, &s.share_networks, s.share_networks_set, just_enabled) {
+                netid::Decision::Known => {}
+                netid::Decision::Adopt => adopt = Some(id.clone()),
+                netid::Decision::Paused => {
+                    let before = set_problem("sharing is paused here: this isn't a network you turned it on in".into(), Some(id.clone()));
+                    if before.as_ref() != Some(&id) {
+                        hub.note("Sharing is paused: this is a different network. Tools → Share on this network too turns it on here".into());
+                    }
+                    return None;
+                }
+            }
+            match start(hub.clone(), ip).map_err(|e| e.to_string()) {
                 Ok((server, addr)) => {
                     hub.on.store(true, Ordering::SeqCst);
+                    *ENABLED_AT.lock().unwrap() = None;
+                    *PAUSED.lock().unwrap() = None;
+                    let n = RUN.fetch_add(1, Ordering::SeqCst) + 1;
+                    watch_network(hub.clone(), n, ip, id);
                     discover::start();
                     discover::announce(&name, addr.port(), &hub.peers.lock().map(|p| p.me()).unwrap_or_default());
                     // Parts of uploads cut off when trees last closed.
@@ -651,22 +839,34 @@ pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) {
                 discover::announce(&name, r.addr.port(), &hub.peers.lock().map(|p| p.me()).unwrap_or_default());
                 r.name = name;
             }
-            // The router may hand out a new address: follow it.
-            if r.checked.elapsed() > Duration::from_secs(5) {
+            // The router may hand out a new address: follow it. Or this is
+            // another network now (`watch_network` turned answering off).
+            let look = r.checked.elapsed() > Duration::from_secs(5);
+            if look {
                 r.checked = Instant::now();
-                if lan_ip() != Some(r.addr.ip()) {
-                    stop_running(&mut run, &hub);
-                    *TRIED_AT.lock().unwrap() = None;
-                }
+            }
+            if !hub.on.load(Ordering::SeqCst) || (look && lan_ip() != Some(r.addr.ip())) {
+                stop_running(&mut run, &hub);
+                *NET.lock().unwrap() = None;
+                *TRIED_AT.lock().unwrap() = None;
+                ctx.request_repaint();
             }
         }
         (true, false) => stop_running(&mut run, &hub),
-        (false, false) => {}
+        (false, false) => {
+            *PAUSED.lock().unwrap() = None;
+            *PROBLEM.lock().unwrap() = None;
+        }
     }
+    adopt
 }
 
 fn stop_running(run: &mut Option<Running>, hub: &Hub) {
     hub.on.store(false, Ordering::SeqCst);
+    RUN.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut p) = hub.phones.lock() {
+        p.drop_codes();
+    }
     if let Some(r) = run.take() {
         r.server.unblock();
     }
@@ -717,8 +917,30 @@ pub fn link_url(base: &str, token: &str) -> String {
     format!("{base}/s/{token}")
 }
 
-pub fn phone_url(key: &str) -> Option<String> {
-    Some(format!("{}/phone?k={key}", base_url()?))
+/// What the QR code holds: the phone page with a code that signs one phone
+/// in, once, within a few minutes. Changes when it's used or runs out.
+pub fn phone_url() -> Option<String> {
+    let base = base_url()?;
+    let code = hub().phones.lock().ok()?.code(Instant::now());
+    Some(format!("{base}/phone?code={code}"))
+}
+
+/// Signed-in phones, last used first.
+pub fn signed_in_phones() -> Vec<Phone> {
+    hub().phones.lock().map(|p| p.live(links::now_secs())).unwrap_or_default()
+}
+
+pub fn forget_phone(id: &str) {
+    if let Ok(mut p) = hub().phones.lock() {
+        p.forget(id);
+    }
+}
+
+/// Signs every phone out; the QR code changes too.
+pub fn forget_all_phones() {
+    if let Ok(mut p) = hub().phones.lock() {
+        p.clear();
+    }
 }
 
 /// A share link for one file (sharing must be on for it to open).
@@ -1043,6 +1265,19 @@ mod tests {
     }
 
     #[test]
+    fn easy_home_keys_are_refused() {
+        for bad in ["", "ABC", "K7RWP3XHT", "AAAAAAAAAA", "ABABABABAB", "1234567890", "ABCDEFGHJK", "0987654321", "PASSWORD123", "myqwerty99", "2125551234", "ABCD-EFGH-9", "K7RWP3XHT\u{00E9}"] {
+            assert!(key_problem(bad).is_some(), "{bad}");
+        }
+        for good in ["K7RWP3XHTM", "k7rwp3xhtm", "TESTKEY234"] {
+            assert!(key_problem(good).is_none(), "{good}");
+        }
+        for _ in 0..2000 {
+            assert!(key_problem(&new_key()).is_none());
+        }
+    }
+
+    #[test]
     fn failed_attempts_lock_an_address_out() {
         let mut g = Guard::default();
         let ip: IpAddr = "192.168.1.9".parse().unwrap();
@@ -1118,6 +1353,13 @@ mod tests {
         assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"theirs");
         assert_eq!(std::fs::read(&out).unwrap(), b"mine");
         assert!(!part.exists());
+        // Marked for Windows as coming from another device; the file next to it isn't.
+        #[cfg(windows)]
+        {
+            let mark = |f: &str| std::fs::read_to_string(format!("{}:Zone.Identifier", d.join(f).display()));
+            assert_eq!(mark("a (2).txt").unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n");
+            assert!(mark("a.txt").is_err());
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 

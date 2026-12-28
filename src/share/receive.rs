@@ -192,12 +192,14 @@ fn run(t: &Transfer, hub: &Hub) -> Result<PathBuf, String> {
     };
     // Hold the space for the rest, next to other receives and uploads.
     let mut held = hub.reserve(total - from).ok_or_else(|| format!("!not enough free space in Downloads for {}", crate::entries::human_size(total - from)))?;
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout_read(Duration::from_secs(30)).build();
+    // No redirects: the file comes from the device that offered it or not at all.
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(6)).timeout_read(Duration::from_secs(30)).build();
     let mut req = agent.get(&t.offer.url);
     if from > 0 {
         req = req.set("Range", &format!("bytes={from}-"));
     }
     let resp = match req.call() {
+        Ok(r) if (300..400).contains(&r.status()) => return Err("!the other computer pointed somewhere else; stopped".into()),
         Ok(r) => r,
         Err(ureq::Error::Status(404, _)) => return Err("!the link ran out or was taken back".into()),
         Err(ureq::Error::Status(416, _)) => {
@@ -352,6 +354,34 @@ mod tests {
         // The resume didn't count as a new download.
         assert_eq!(hub.links.lock().unwrap().links[0].downloads, 0);
         server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_receive_never_follows_a_redirect() {
+        use std::io::BufRead;
+        let dir = test_dir("redirect");
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (addr, target) = (l.local_addr().unwrap(), elsewhere.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten().take(1) {
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let _ = write!(c, "HTTP/1.1 302 Found\r\nLocation: http://{target}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let hub = Hub::new(links::LinkStore::default(), dir.clone(), "TESTKEY234", "Me");
+        let offer = Offer { id: "a".into(), from: "Mac".into(), name: "x.bin".into(), size: 5, url: format!("http://{addr}/s/{}/file", links::new_token()) };
+        let t = Transfer::new(offer, &dir);
+        let e = run(&t, &hub).unwrap_err();
+        assert!(e.starts_with('!'), "not retried: {e}");
+        assert!(elsewhere.accept().is_err(), "nobody went there");
+        assert!(!t.part.exists() && !dir.join("x.bin").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 
