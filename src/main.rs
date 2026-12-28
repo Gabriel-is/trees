@@ -23,6 +23,8 @@ mod icons;
 mod labels;
 mod mcp;
 mod mpv;
+#[cfg(test)]
+mod perfbench;
 mod preview;
 mod query;
 mod search;
@@ -38,6 +40,11 @@ mod theme;
 mod thumbs;
 
 use std::path::PathBuf;
+
+// Tests count heap bytes (src/perfbench.rs); the app uses the system allocator.
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: perfbench::Counting = perfbench::Counting;
 
 fn main() -> eframe::Result<()> {
     // The updater's helper (a temp copy of trees.exe): install, then exit.

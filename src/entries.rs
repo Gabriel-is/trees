@@ -159,6 +159,15 @@ fn attrs(name: &str, meta: &std::fs::Metadata) -> (bool, bool) {
 /// Read a folder. Entries that vanish or can't be read mid-listing are
 /// skipped rather than failing the whole folder.
 pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    #[cfg(windows)]
+    if let Some(v) = win_list::list(dir) {
+        return v;
+    }
+    list_dir_std(dir)
+}
+
+/// `list_dir` through `std::fs::read_dir` (every platform; long paths on Windows).
+pub fn list_dir_std(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for de in std::fs::read_dir(dir)? {
         let Ok(de) = de else { continue };
@@ -177,6 +186,115 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
         }
     }
     Ok(out)
+}
+
+/// Windows: one `FindFirstFileExW` pass with `FindExInfoBasic` (no 8.3
+/// short names) and `FIND_FIRST_EX_LARGE_FETCH` (bigger buffers per call),
+/// building each `Entry` straight from `WIN32_FIND_DATAW`: one allocation
+/// for the name and one for the path, no `DirEntry`/`Metadata` in between.
+/// Same entries as `list_dir_std` (`tests::fast_listing_matches_std`).
+#[cfg(windows)]
+mod win_list {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    };
+
+    const ATTR_READONLY: u32 = 0x1;
+    const ATTR_HIDDEN: u32 = 0x2;
+    const ATTR_SYSTEM: u32 = 0x4;
+    const ATTR_DIRECTORY: u32 = 0x10;
+    const ATTR_REPARSE: u32 = 0x400;
+    /// Set on every reparse tag that stands for another path (symlinks,
+    /// junctions, WSL links); clear on cloud files. The test `std` uses.
+    const TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+    /// 100 ns intervals between 1601-01-01 (FILETIME) and 1970-01-01.
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+
+    pub fn filetime(lo: u32, hi: u32) -> SystemTime {
+        let t = ((hi as u64) << 32) | lo as u64;
+        // Seconds and the rest apart: 100 ns ticks times 100 overflow a u64 past 2554.
+        let span = |ticks: u64| std::time::Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+        if t >= EPOCH_DIFF {
+            SystemTime::UNIX_EPOCH.checked_add(span(t - EPOCH_DIFF)).unwrap_or(SystemTime::UNIX_EPOCH)
+        } else {
+            SystemTime::UNIX_EPOCH.checked_sub(span(EPOCH_DIFF - t)).unwrap_or(SystemTime::UNIX_EPOCH)
+        }
+    }
+
+    /// None: not handled here (a long path), use `list_dir_std`.
+    pub fn list(dir: &Path) -> Option<std::io::Result<Vec<Entry>>> {
+        let pattern = dir.join("*");
+        if pattern.as_os_str().len() >= 240 {
+            return None;
+        }
+        let wide: Vec<u16> = pattern.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut fd = WIN32_FIND_DATAW::default();
+        // SAFETY: `wide` is NUL-terminated and `fd` outlives the call.
+        let h = match unsafe { FindFirstFileExW(PCWSTR(wide.as_ptr()), FindExInfoBasic, &mut fd as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) } {
+            Ok(h) => h,
+            Err(e) => {
+                // An empty folder has no "*" match: that's not an error.
+                const ERROR_FILE_NOT_FOUND: i32 = 2;
+                if e.code().0 as u32 & 0xFFFF == ERROR_FILE_NOT_FOUND as u32 && dir.is_dir() {
+                    return Some(Ok(Vec::new()));
+                }
+                return Some(Err(std::io::Error::from_raw_os_error((e.code().0 as u32 & 0xFFFF) as i32)));
+            }
+        };
+        let mut out = Vec::new();
+        let done = loop {
+            let n = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+            let wname = &fd.cFileName[..n];
+            if wname != [b'.' as u16] && wname != [b'.' as u16, b'.' as u16] {
+                let name = String::from_utf16_lossy(wname);
+                let a = fd.dwFileAttributes;
+                let is_link = a & ATTR_REPARSE != 0 && fd.dwReserved0 & TAG_NAME_SURROGATE != 0;
+                let path = if name.contains('\u{FFFD}') {
+                    // Not valid UTF-16: keep the real name in the path.
+                    let os: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(wname);
+                    dir.join(os)
+                } else {
+                    dir.join(&name)
+                };
+                let entry = if is_link {
+                    Entry::from_path(&path).ok()
+                } else {
+                    let is_dir = a & ATTR_DIRECTORY != 0;
+                    let ext = if is_dir { String::new() } else { ext_of(&name) };
+                    Some(Entry {
+                        kind: kind_of(&ext, is_dir),
+                        size: if is_dir { 0 } else { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 },
+                        modified: Some(filetime(fd.ftLastWriteTime.dwLowDateTime, fd.ftLastWriteTime.dwHighDateTime)),
+                        created: Some(filetime(fd.ftCreationTime.dwLowDateTime, fd.ftCreationTime.dwHighDateTime)),
+                        path,
+                        name,
+                        is_dir,
+                        hidden: a & (ATTR_HIDDEN | ATTR_SYSTEM) != 0,
+                        readonly: a & ATTR_READONLY != 0,
+                        is_link: false,
+                        ext,
+                    })
+                };
+                if let Some(e) = entry {
+                    out.push(e);
+                }
+            }
+            // SAFETY: `h` is a live find handle and `fd` is valid to write.
+            if let Err(e) = unsafe { FindNextFileW(h, &mut fd) } {
+                // Anything but "no more files" (a share that went away) means
+                // the list is cut short: say so instead of showing part of it.
+                const ERROR_NO_MORE_FILES: u32 = 18;
+                let code = e.code().0 as u32 & 0xFFFF;
+                break if code == ERROR_NO_MORE_FILES { Ok(out) } else { Err(std::io::Error::from_raw_os_error(code as i32)) };
+            }
+        };
+        // SAFETY: closes the handle opened above, once.
+        let _ = unsafe { FindClose(h) };
+        Some(done)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -204,52 +322,133 @@ impl Default for Sort {
 
 /// Explorer-style "natural" comparison: case-insensitive, and runs of digits
 /// compare by value, so `ep2` sorts before `ep10`.
+///
+/// Allocation-free: a sort of 100k names makes ~1.7M comparisons, so this
+/// walks bytes in place (ASCII fast path, digit runs compared as slices) and
+/// only decodes chars for non-ASCII text. Same order as the old char-by-char
+/// version (`tests::natural_cmp_matches_reference`).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
     loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let na: String = std::iter::from_fn(|| ai.next_if(|c| c.is_ascii_digit())).collect();
-                let nb: String = std::iter::from_fn(|| bi.next_if(|c| c.is_ascii_digit())).collect();
-                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
-                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if o != Ordering::Equal {
-                    return o;
-                }
+        match (i < ab.len(), j < bb.len()) {
+            (false, false) => return a.cmp(b),
+            (false, true) => return Ordering::Less,
+            (true, false) => return Ordering::Greater,
+            _ => {}
+        }
+        let (x, y) = (ab[i], bb[j]);
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let (si, sj) = (i, j);
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
             }
-            (Some(x), Some(y)) => {
-                let o = x.to_lowercase().cmp(y.to_lowercase());
-                if o != Ordering::Equal {
-                    return o;
-                }
-                ai.next();
-                bi.next();
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
             }
+            let trim = |d: &[u8]| -> usize { d.iter().take_while(|&&c| c == b'0').count() };
+            let (na, nb) = (&ab[si + trim(&ab[si..i])..i], &bb[sj + trim(&bb[sj..j])..j]);
+            let o = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+            if o != Ordering::Equal {
+                return o;
+            }
+        } else if x.is_ascii() && y.is_ascii() {
+            let o = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if o != Ordering::Equal {
+                return o;
+            }
+            i += 1;
+            j += 1;
+        } else {
+            // i and j sit on char boundaries: only whole chars and whole
+            // digit runs are ever consumed.
+            let cx = a[i..].chars().next().unwrap_or_default();
+            let cy = b[j..].chars().next().unwrap_or_default();
+            let o = cx.to_lowercase().cmp(cy.to_lowercase());
+            if o != Ordering::Equal {
+                return o;
+            }
+            i += cx.len_utf8();
+            j += cy.len_utf8();
         }
     }
 }
 
+fn kind_word(e: &Entry) -> &'static str {
+    if e.is_dir {
+        return "Folder";
+    }
+    match e.kind {
+        Kind::Video => "Video",
+        Kind::Image => "Image",
+        Kind::Audio => "Audio",
+        Kind::Document => "Document",
+        Kind::Code => "Source",
+        Kind::Archive => "Archive",
+        Kind::App => "Application",
+        _ => "File",
+    }
+}
+
+/// Compares what `type_label` would say for two entries, without building
+/// either string (sorting by Type used to format two labels per comparison).
+pub fn type_cmp(a: &Entry, b: &Entry) -> Ordering {
+    fn bytes(e: &Entry) -> impl Iterator<Item = u8> + '_ {
+        let w = kind_word(e);
+        let plain = e.is_dir || e.ext.is_empty();
+        let ext = if plain { "" } else { e.ext.as_str() };
+        let sep: &[u8] = if plain { b"" } else { b" " };
+        ext.bytes()
+            .map(|c| c.to_ascii_uppercase())
+            .chain(sep.iter().copied())
+            .chain(w.bytes().map(move |c| if plain { c } else { c.to_ascii_lowercase() }))
+    }
+    bytes(a).cmp(bytes(b))
+}
+
+/// The order `sort_entries` puts two entries in.
+pub fn entry_cmp(a: &Entry, b: &Entry, sort: Sort) -> Ordering {
+    if sort.folders_first && a.is_dir != b.is_dir {
+        return b.is_dir.cmp(&a.is_dir);
+    }
+    let o = match sort.key {
+        SortKey::Name => natural_cmp(&a.name, &b.name),
+        SortKey::Modified => a.modified.cmp(&b.modified),
+        SortKey::Type => type_cmp(a, b),
+        SortKey::Size => a.size.cmp(&b.size),
+    }
+    .then_with(|| natural_cmp(&a.name, &b.name));
+    if sort.descending {
+        o.reverse()
+    } else {
+        o
+    }
+}
+
 pub fn sort_entries(v: &mut [Entry], sort: Sort) {
-    v.sort_by(|a, b| {
-        if sort.folders_first && a.is_dir != b.is_dir {
-            return b.is_dir.cmp(&a.is_dir);
-        }
-        let o = match sort.key {
-            SortKey::Name => natural_cmp(&a.name, &b.name),
-            SortKey::Modified => a.modified.cmp(&b.modified),
-            SortKey::Type => type_label(a).cmp(&type_label(b)),
-            SortKey::Size => a.size.cmp(&b.size),
-        }
-        .then_with(|| natural_cmp(&a.name, &b.name));
-        if sort.descending {
-            o.reverse()
-        } else {
-            o
-        }
-    });
+    v.sort_by(|a, b| entry_cmp(a, b, sort));
+}
+
+/// Merge `new` into the already sorted `old`, as a stable sort of `old`
+/// followed by `new` would order them, without re-sorting `old`: sort the
+/// (small) new batch, binary-search where each lands, then move runs.
+/// `cmp` must be the order `old` is in.
+pub fn merge_sorted(old: Vec<Entry>, mut new: Vec<Entry>, cmp: impl Fn(&Entry, &Entry) -> Ordering) -> Vec<Entry> {
+    new.sort_by(&cmp);
+    if old.is_empty() {
+        return new;
+    }
+    let at: Vec<usize> = new.iter().map(|y| old.partition_point(|x| cmp(x, y) != Ordering::Greater)).collect();
+    let mut out = Vec::with_capacity(old.len() + new.len());
+    let mut rest = old.into_iter();
+    let mut taken = 0;
+    for (y, p) in new.into_iter().zip(at) {
+        out.extend(rest.by_ref().take(p - taken));
+        taken = p;
+        out.push(y);
+    }
+    out.extend(rest);
+    out
 }
 
 /// Does `name` match a search typed by the user? Space-separated words must
@@ -482,6 +681,126 @@ pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Windows fast listing reads exactly what `read_dir` reads.
+    #[cfg(windows)]
+    #[test]
+    fn fast_listing_matches_std() {
+        let dir = std::env::temp_dir().join(format!("trees-fastlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub folder")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("Ünïcode ✓.mkv"), vec![0u8; 70_000]).unwrap();
+        std::fs::write(dir.join("ro.md"), b"x").unwrap();
+        let mut p = std::fs::metadata(dir.join("ro.md")).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(dir.join("ro.md"), p.clone()).unwrap();
+        std::fs::write(dir.join(".hidden"), b"").unwrap();
+        let key = |v: &mut Vec<Entry>| {
+            v.sort_by(|a, b| a.name.cmp(&b.name));
+            v.iter().map(|e| (e.path.clone(), e.name.clone(), e.is_dir, e.size, e.modified, e.created, e.hidden, e.readonly, e.is_link, e.ext.clone(), e.kind)).collect::<Vec<_>>()
+        };
+        let mut fast = list_dir(&dir).unwrap();
+        let mut slow = list_dir_std(&dir).unwrap();
+        assert_eq!(fast.len(), 5);
+        assert_eq!(key(&mut fast), key(&mut slow));
+        let empty = dir.join("sub folder");
+        assert!(list_dir(&empty).unwrap().is_empty(), "an empty folder lists as empty");
+        assert!(list_dir(&dir.join("missing")).is_err());
+        p.set_readonly(false);
+        std::fs::set_permissions(dir.join("ro.md"), p).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A junction (no admin rights needed) is a link in both listings, and
+    /// dates past 2554 don't overflow.
+    #[cfg(windows)]
+    #[test]
+    fn fast_listing_links_and_far_dates() {
+        let dir = std::env::temp_dir().join(format!("trees-fastlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir(dir.join("junction"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(dir.join("junction")).arg(dir.join("target")).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let links = |v: Vec<Entry>| {
+            let mut l: Vec<_> = v.into_iter().map(|e| (e.name, e.is_link, e.is_dir)).collect();
+            l.sort();
+            l
+        };
+        let fast = links(list_dir(&dir).unwrap());
+        assert_eq!(fast, links(list_dir_std(&dir).unwrap()));
+        assert_eq!(fast[0], ("junction".to_string(), true, true));
+        std::fs::remove_dir(dir.join("junction")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(win_list::filetime(u32::MAX, 0x7FFF_FFFF) > std::time::SystemTime::now());
+    }
+
+    /// The comparator `natural_cmp` replaced, kept to pin the order.
+    fn natural_cmp_reference(a: &str, b: &str) -> Ordering {
+        let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
+        loop {
+            match (ai.peek().copied(), bi.peek().copied()) {
+                (None, None) => return a.cmp(b),
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                    let na: String = std::iter::from_fn(|| ai.next_if(|c| c.is_ascii_digit())).collect();
+                    let nb: String = std::iter::from_fn(|| bi.next_if(|c| c.is_ascii_digit())).collect();
+                    let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                    let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                (Some(x), Some(y)) => {
+                    let o = x.to_lowercase().cmp(y.to_lowercase());
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                    ai.next();
+                    bi.next();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn natural_cmp_matches_reference() {
+        let mut names: Vec<String> = (0..3000).map(|i| crate::perfbench::fixture_name(i).0).collect();
+        for s in [
+            "", "a", "A", "a1", "a01", "a001", "a1b", "a01b", "a10", "a2", "ep2", "Ep10", "ÄBC", "äbc", "abc", "Zebra", "ß", "ss", "İ", "i",
+            "日本語 2", "日本語 10", "über 3", "Über 03", "x٣", "x3", "file.TXT", "file.txt", "0", "00", "000x", "9", "a-b", "a_b", "a b", "😀1",
+            "😀01", "Ωmega", "ωmega",
+        ] {
+            names.push(s.to_string());
+        }
+        for a in &names[2900..] {
+            for b in &names {
+                assert_eq!(natural_cmp(a, b), natural_cmp_reference(a, b), "{a:?} vs {b:?}");
+            }
+        }
+        let mut x = names.clone();
+        let mut y = names.clone();
+        x.sort_by(|a, b| natural_cmp(a, b));
+        y.sort_by(|a, b| natural_cmp_reference(a, b));
+        assert_eq!(x, y);
+    }
+
+    #[test]
+    fn type_cmp_matches_type_label_order() {
+        let mut v: Vec<Entry> = ["a.MKV", "b.mkv", "c.jpg", "README", "d.zip", "e.rs", "f.exe", "g.weird", "h.ünï", ".env", "x.7z", "y.m4a"]
+            .iter()
+            .map(|n| e(n, false, 1))
+            .chain([e("Folder A", true, 0), e("zdir", true, 0)])
+            .collect();
+        v.extend(crate::perfbench::fake_entries(500));
+        for a in &v {
+            for b in &v {
+                assert_eq!(type_cmp(a, b), type_label(a).cmp(&type_label(b)), "{} vs {}", a.name, b.name);
+            }
+        }
+    }
 
     fn e(name: &str, is_dir: bool, size: u64) -> Entry {
         let ext = if is_dir { String::new() } else { ext_of(name) };

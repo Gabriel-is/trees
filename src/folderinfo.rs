@@ -573,7 +573,12 @@ impl FolderInfo {
     /// not asked for in a frame is cancelled at `end_frame`.
     pub fn get(&mut self, dir: &Path, mtime: Option<SystemTime>) -> Option<Arc<Summary>> {
         let frame = self.frame;
-        let slot = self.slots.entry(dir.to_path_buf()).or_insert(Slot { mtime, want: mtime, summary: None, pending: None, last_wanted: frame });
+        // Called for every folder row every frame: only allocate the key
+        // the first time a folder is seen.
+        if !self.slots.contains_key(dir) {
+            self.slots.insert(dir.to_path_buf(), Slot { mtime, want: mtime, summary: None, pending: None, last_wanted: frame });
+        }
+        let slot = self.slots.get_mut(dir).expect("just inserted");
         slot.last_wanted = frame;
         let fresh = slot.summary.is_some() && slot.mtime == mtime;
         let out = slot.summary.clone();
