@@ -170,8 +170,8 @@ fn attrs(name: &str, meta: &std::fs::Metadata) -> (bool, bool) {
     (name.starts_with('.'), meta.permissions().readonly())
 }
 
-/// Read a folder. Entries that vanish or can't be read mid-listing are
-/// skipped rather than failing the whole folder.
+/// Read a folder. An entry that vanishes meanwhile is skipped; a listing cut
+/// short (a share that went away) is an error, not a partial folder.
 pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
     #[cfg(windows)]
     if let Some(v) = win_list::list(dir) {
@@ -184,7 +184,7 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
 pub fn list_dir_std(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for de in std::fs::read_dir(dir)? {
-        let Ok(de) = de else { continue };
+        let de = de?;
         let name = de.file_name().to_string_lossy().into_owned();
         let Ok(ft) = de.file_type() else { continue };
         let path = de.path();

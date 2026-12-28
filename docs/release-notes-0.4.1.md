@@ -19,6 +19,7 @@
 - **Computers pair first.** "Send to" asks both computers to confirm a pairing before the first transfer. **Both computers need this version**; an older one is told to update.
 - **Sharing stays on your network.** On a network trees doesn't know, sharing pauses until you click "Share on this network too".
 - **Weak home keys no longer work.** If yours is too simple, trees tells you to make a new one.
+- **Not encrypted yet.** Files and phone sign-ins cross your network unencrypted, so only share on networks you trust.
 - **Updates need a checksum,** which is checked again right before installing.
 - **Previews only open the local file,** never anything it points to on the internet.
 - **Ask Claude** no longer puts file names on a command line.
@@ -29,6 +30,9 @@
 - File operations that failed partway could leave half a copy behind.
 - Copying a folder no longer stops at one file that can't be read: trees copies the rest and tells you what it skipped.
 - Replacing a file on a drive with no Recycle Bin (network drives, some USB sticks) asks first, because it can't be undone.
+- Closing trees in the middle of a copy asks first, and doesn't leave half a file behind.
+- Pressing Enter or Delete on a question, such as "Delete permanently?", no longer also acts on the files behind it.
+- Paste in the right-click menu works for files copied in other programs.
 - Online-only files (OneDrive and others) are no longer downloaded just by looking at them.
 - TypeScript files no longer count as videos.
 - A slow folder that finished loading late could replace your search results.
@@ -39,7 +43,6 @@
 ## Changed
 
 - In searches, `modified:<5m` now means **5 minutes**. For months, use `mo`, as in `modified:<5mo`.
-
 - The peek that popped up when you rested on a folder is now off unless you turn it on.
 - Letting go of a drag over search results no longer moves the files into the folder you searched.
 

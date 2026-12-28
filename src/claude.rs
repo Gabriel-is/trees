@@ -44,6 +44,9 @@ pub fn claude_cli() -> Option<PathBuf> {
         dirs.push(h.join(".local").join("bin"));
         dirs.push(h.join(".claude").join("local"));
     }
+    // Only full paths: an empty or relative PATH entry means "whatever folder
+    // trees was started from", which may be a download.
+    dirs.retain(|d| d.is_absolute());
     dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 

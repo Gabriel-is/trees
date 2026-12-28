@@ -65,7 +65,7 @@ impl App {
         let has_sel = !self.tab_ref().selected.is_empty();
         let (can_back, can_fwd) = (self.tab_ref().can_go_back(), !self.tab_ref().forward.is_empty());
         let can_up = self.tab_ref().loc != Location::Computer;
-        let has_clip = self.clip.is_some();
+        let has_clip = self.clip.is_some() || crate::shell::clipboard_has_files();
         egui::menu::bar(ui, |ui| {
             ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.style_mut().spacing.menu_width = 280.0;

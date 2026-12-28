@@ -789,16 +789,18 @@ mod tests {
         assert_eq!(names_in(w.clone(), &d, Matcher::new("hunt")), ["deep-hunt.txt", "fresh-hunt.txt", "old-hunt.txt"]);
         // A folder listing the app read goes straight in, too.
         std::fs::write(d.join("listed-hunt.txt"), "x").unwrap();
-        {
-            CACHE.lock().unwrap().folder = Some(w.clone());
-        }
         let listing = entries::list_dir(&d).unwrap();
-        assert!(covered(&d));
-        refresh_dir(&d, &listing);
-        let chunks = w.chunks.lock().unwrap();
-        let top = chunks.iter().find(|c| c.dir == d).unwrap();
-        assert!(top.items.iter().any(|it| &*it.name == "listed-hunt.txt"));
-        drop(chunks);
+        // Tests running beside this one start searches too, and those put
+        // their own walk in the one cache: try again if that happened.
+        let landed = (0..200).any(|_| {
+            CACHE.lock().unwrap().folder = Some(w.clone());
+            let seen = covered(&d);
+            refresh_dir(&d, &listing);
+            let chunks = w.chunks.lock().unwrap();
+            let top = chunks.iter().find(|c| c.dir == d).unwrap();
+            seen && top.items.iter().any(|it| &*it.name == "listed-hunt.txt")
+        });
+        assert!(landed);
         let _ = std::fs::remove_dir_all(&d);
     }
 

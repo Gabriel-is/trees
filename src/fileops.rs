@@ -511,6 +511,12 @@ fn unstage(stage: &Path, src: &Path, renamed: bool) -> String {
     String::new()
 }
 
+fn is_link_to(src: &Path, target: &Path) -> bool {
+    // (Two links to the same place may replace each other.)
+    let link = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+    link(src) && !link(target) && matches!((fs::canonicalize(src), fs::canonicalize(target)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// "Replace" on a clash: put the new item next to the old one under a
 /// staging name first, then send the old one to the Recycle Bin, then rename
 /// the new one into place. If a step fails, everything goes back the way it
@@ -519,6 +525,11 @@ fn unstage(stage: &Path, src: &Path, renamed: bool) -> String {
 /// `permanent` (no Recycle Bin there, and the user chose it): the old item
 /// is renamed aside instead, and deleted only once the new one is in place.
 fn replace(p: &Progress, kind: OpKind, src: &Path, dest_dir: &Path, target: &Path, mut permanent: bool) -> Result<()> {
+    // A link to the very item it would replace: the file would be gone and
+    // the link left pointing at itself.
+    if is_link_to(src, target) {
+        bail!("{} is a link to the item it would replace", display_name(src));
+    }
     let name = target.file_name().context("no file name")?.to_string_lossy().into_owned();
     let stage = free_name(dest_dir, &format!(".{name}.trees-replace"));
     *p.current.lock().unwrap() = display_name(src);
@@ -844,6 +855,7 @@ fn copy_file(p: &Progress, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resul
     let mut from = fs::File::open(src)?;
     let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst).with_context(|| format!("can't create {}", dst.display()))?;
     let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
     let copied = (|| -> Result<bool> {
         loop {
             if p.cancelled() {
@@ -851,9 +863,19 @@ fn copy_file(p: &Progress, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resul
             }
             let n = from.read(&mut buf)?;
             if n == 0 {
+                // A move deletes the original next: have the copy on the disk
+                // first, not only in memory (a drive pulled right after
+                // "Moved"). Tiny files skip the wait, there can be thousands.
+                if p.kind == OpKind::Move && total >= SYNC_FROM {
+                    to.sync_all()?;
+                }
+                if to.metadata()?.len() != total {
+                    bail!("the copy came out incomplete");
+                }
                 return Ok(true);
             }
             to.write_all(&buf[..n])?;
+            total += n as u64;
             p.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
     })();
@@ -867,8 +889,30 @@ fn copy_file(p: &Progress, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resul
         let _ = to.set_modified(m);
     }
     drop(to);
-    let _ = fs::set_permissions(dst, meta.permissions());
+    keep_attributes(dst, meta);
     Ok(true)
+}
+
+/// From this size a moved file is flushed to disk before its original goes.
+const SYNC_FROM: u64 = 64 * 1024;
+
+/// Read-only, hidden and system carry over. Not the marks that belong to
+/// where the original lives: a full copy of an online-only file isn't
+/// "offline".
+#[cfg(windows)]
+fn keep_attributes(dst: &Path, meta: &fs::Metadata) {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES};
+    const ARCHIVE: u32 = 0x20;
+    const NORMAL: u32 = 0x80;
+    let keep = meta.file_attributes() & (0x1 | 0x2 | 0x4 | ARCHIVE);
+    // SAFETY: the HSTRING outlives the call.
+    let _ = unsafe { SetFileAttributesW(&windows::core::HSTRING::from(dst), FILE_FLAGS_AND_ATTRIBUTES(if keep == 0 { NORMAL } else { keep })) };
+}
+
+#[cfg(not(windows))]
+fn keep_attributes(dst: &Path, meta: &fs::Metadata) {
+    let _ = fs::set_permissions(dst, meta.permissions());
 }
 
 /// Whether deleting something in `dir` can go to a Recycle Bin: not on
@@ -2115,6 +2159,57 @@ mod tests {
         assert!(e.contains("isn't in the Recycle Bin"), "{e}");
         assert_eq!((read(a), read(d.join("src/c.txt"))), ("new".into(), "c".into()));
         assert!(names(&dst).is_empty());
+        done(&d);
+    }
+
+    /// A full copy of an online-only file isn't "offline"; hidden and
+    /// read-only do carry over.
+    #[cfg(windows)]
+    #[test]
+    fn copies_keep_only_the_attributes_that_travel() {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_FLAGS_AND_ATTRIBUTES};
+        let d = tmp("attrs");
+        let (src, dst) = (d.join("a.txt"), d.join("out"));
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(&src, "x").unwrap();
+        // read-only + hidden + offline
+        unsafe { SetFileAttributesW(&windows::core::HSTRING::from(src.as_path()), FILE_FLAGS_AND_ATTRIBUTES(0x1 | 0x2 | 0x1000)) }.unwrap();
+        let p = start(OpKind::Copy, vec![src.clone()], Some(dst.clone()));
+        finish(&p);
+        let copy = dst.join("a.txt");
+        let got = fs::metadata(&copy).unwrap().file_attributes();
+        assert_eq!(got & (0x1 | 0x2 | 0x1000), 0x1 | 0x2, "{got:#x}");
+        for f in [&src, &copy] {
+            unsafe { SetFileAttributesW(&windows::core::HSTRING::from(f.as_path()), FILE_FLAGS_AND_ATTRIBUTES(0x80)) }.unwrap();
+        }
+        done(&d);
+    }
+
+    #[test]
+    fn a_link_never_replaces_the_file_it_points_to() {
+        let d = tmp("selflink");
+        let (src_dir, dst) = (d.join("src"), d.join("dst"));
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        let target = dst.join("a.txt");
+        fs::write(&target, "keep me").unwrap();
+        let link = src_dir.join("a.txt");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(&target, &link);
+        if made.is_ok() {
+            assert!(is_link_to(&link, &target) && !is_link_to(&target, &target));
+            let p = start(OpKind::Copy, vec![link], Some(dst.clone()));
+            while p.pending_conflict().is_none() {
+                std::thread::yield_now();
+            }
+            p.answer(Conflict::Replace, false);
+            finish(&p);
+            assert_eq!(read(target), "keep me");
+            assert_eq!(p.errors.lock().unwrap().len(), 1);
+        }
         done(&d);
     }
 

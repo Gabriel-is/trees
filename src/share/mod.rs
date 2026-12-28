@@ -1140,7 +1140,13 @@ pub fn send_flow(hub: &Hub, base: &str, dev: &Device, path: &Path) -> Result<(),
             Ok(x) => break x,
             Err(pair::ProveError::Pending) if started.elapsed() < pair::PAIR_TTL + Duration::from_secs(15) => std::thread::sleep(PROVE_EVERY),
             Err(pair::ProveError::Pending) => return Err("it's busy pairing; try again in a couple of minutes".into()),
-            Err(pair::ProveError::NotPaired) if fresh => return Err("they didn't press Pair".into()),
+            Err(pair::ProveError::NotPaired) if fresh => {
+                // Drop our half too, so the next try starts a new pairing.
+                if let Ok(mut p) = hub.peers.lock() {
+                    p.remove(&dev.peer_id);
+                }
+                return Err("they didn't press Pair".into());
+            }
             Err(pair::ProveError::NotPaired) => {
                 return Err("it doesn't know this computer. If trees was reset there, forget it under Tools → Shared links and send again; if not, another device may be posing as it".into())
             }
@@ -1648,6 +1654,7 @@ mod tests {
         pair::answer(&b, &pair::view(&b).unwrap(), false);
         pair::answer(&a, &pair::view(&a).unwrap(), true);
         assert!(t.join().unwrap().unwrap_err().contains("didn't press Pair"));
+        assert!(a.peers.lock().unwrap().list().is_empty(), "no half pairing left: the next send pairs again");
         assert!(!b.guard.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
         sa.unblock();
         sb.unblock();

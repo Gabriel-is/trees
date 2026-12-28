@@ -1261,7 +1261,7 @@ impl App {
         let rows = if paths.is_empty() { Vec::new() } else { self.settings.menu.layout(&c) };
         let (share_on, devices) = if rows.contains(&Row::Item(Item::SendTo)) { (self.settings.share_on, crate::share::devices()) } else { (false, Vec::new()) };
         let pinned_here = first.as_ref().is_some_and(|p| self.settings.pinned.contains(p));
-        let has_clip = self.clip.is_some();
+        let has_clip = self.clip.is_some() || crate::shell::clipboard_has_files();
         let verbs = self.settings.menu.verbs.clone();
         // The open "Send to" submenu (clicks there aren't "outside").
         let mut sub_rect: Option<egui::Rect> = None;

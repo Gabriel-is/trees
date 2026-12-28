@@ -367,6 +367,20 @@ pub fn clipboard_set(hwnd: isize, paths: &[PathBuf], cut: bool) -> bool {
     }
 }
 
+/// Whether files copied in any program are waiting on the clipboard. Cheap
+/// enough to ask every frame (the clipboard isn't opened).
+pub fn clipboard_has_files() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: takes a format number, no pointers.
+        unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(windows::Win32::System::Ole::CF_HDROP.0 as u32) }.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Files on the system clipboard and whether they were cut.
 pub fn clipboard_get(hwnd: isize) -> Option<(Vec<PathBuf>, bool)> {
     #[cfg(windows)]

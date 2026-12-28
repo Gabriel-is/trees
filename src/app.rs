@@ -173,6 +173,8 @@ pub struct App {
     /// A native context menu waiting to open, and how many more frames to
     /// paint first (see [`menu_step`]).
     pub menu_pending: Option<(Action, u8)>,
+    /// Closing the window while files are being copied.
+    quit: Quit,
     pub clip: Option<(Vec<PathBuf>, bool)>,
     pub jobs: Vec<Arc<Progress>>,
     pub undo: Vec<Undo>,
@@ -349,6 +351,7 @@ impl App {
             pane_tex: None,
             actions: Vec::new(),
             menu_pending: None,
+            quit: Quit::No,
             clip: None,
             jobs: Vec::new(),
             undo: Vec::new(),
@@ -2074,8 +2077,45 @@ impl App {
         }
     }
 
+    /// Closing while files are being copied: ask first, and let the jobs
+    /// clean up after themselves (a half-copied file mustn't stay behind
+    /// looking finished).
+    fn closing(&mut self, ctx: &egui::Context) {
+        let wants = ctx.input(|i| i.viewport().close_requested());
+        let (next, act) = close_step(self.quit, wants, !self.jobs.is_empty());
+        self.quit = next;
+        match act {
+            CloseAct::Nothing => {}
+            CloseAct::Hold => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
+            CloseAct::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+        if self.quit == Quit::Stopping {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         let th = self.theme;
+        if self.quit == Quit::Asking {
+            modal(ctx, &th, "quit", |ui| {
+                ui.heading("Stop and close?");
+                ui.add_space(6.0);
+                ui.label("trees is still working on your files. If you close now, it stops and removes the file it's in the middle of. Files already finished stay where they are.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Stop and close").color(Color32::WHITE)).fill(th.danger)).clicked() {
+                        for j in &self.jobs {
+                            j.request_cancel();
+                        }
+                        self.quit = Quit::Stopping;
+                    }
+                    if ui.button("Keep working").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.quit = Quit::No;
+                    }
+                });
+            });
+            return;
+        }
         // A copy/move hit an existing name: ask, as Explorer does.
         if let Some(j) = self.jobs.iter().find(|j| j.pending_conflict().is_some()).cloned() {
             let (src, dst) = j.pending_conflict().unwrap();
@@ -2322,6 +2362,10 @@ impl eframe::App for App {
         }
         self.feedback.load();
         self.poll(ctx);
+        self.closing(ctx);
+        // A question or a menu that's up when the frame starts has the keys:
+        // Enter mustn't also open the files behind it, nor Esc drop a search.
+        let asking = self.confirm.is_some() || self.fallback.is_some() || self.quit == Quit::Asking || self.jobs.iter().any(|j| j.pending_conflict().is_some());
         self.share_tick(ctx);
         self.players(frame);
         let th = self.theme;
@@ -2411,7 +2455,9 @@ impl eframe::App for App {
             None => {}
         }
         self.feedback.tick(self.now);
-        self.keyboard(ctx);
+        if !asking {
+            self.keyboard(ctx);
+        }
         self.settle_hover(ctx);
         // Files dropped onto the window from other apps: copy them here.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
@@ -2465,6 +2511,56 @@ impl eframe::App for App {
         if let Some(p) = &mut self.pane_player {
             p.stop();
         }
+    }
+}
+
+/// Where closing the window stands while file jobs run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Quit {
+    #[default]
+    No,
+    /// The question is up.
+    Asking,
+    /// "Stop and close": the jobs are winding down.
+    Stopping,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAct {
+    Nothing,
+    /// Don't close yet.
+    Hold,
+    Close,
+}
+
+fn close_step(q: Quit, wants: bool, working: bool) -> (Quit, CloseAct) {
+    match (q, wants, working) {
+        // Nothing (left) to wait for.
+        (_, true, false) => (Quit::No, CloseAct::Nothing),
+        (Quit::Stopping, false, false) => (Quit::No, CloseAct::Close),
+        (Quit::Asking, false, false) => (Quit::No, CloseAct::Nothing),
+        // Closed again while a stuck job (a dead share) winds down: let go.
+        (Quit::Stopping, true, true) => (Quit::No, CloseAct::Nothing),
+        (_, true, true) => (Quit::Asking, CloseAct::Hold),
+        (q, false, _) => (q, CloseAct::Nothing),
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn closing_waits_for_file_jobs() {
+        use CloseAct::*;
+        assert_eq!(close_step(Quit::No, true, false), (Quit::No, Nothing), "idle: just closes");
+        assert_eq!(close_step(Quit::No, true, true), (Quit::Asking, Hold));
+        assert_eq!(close_step(Quit::Asking, false, true), (Quit::Asking, Nothing));
+        assert_eq!(close_step(Quit::Asking, false, false), (Quit::No, Nothing), "finished while asking: stays open");
+        assert_eq!(close_step(Quit::Stopping, false, true), (Quit::Stopping, Nothing));
+        assert_eq!(close_step(Quit::Stopping, true, true), (Quit::No, Nothing), "closing again insists");
+        assert_eq!(close_step(Quit::Stopping, false, false), (Quit::No, Close));
+        assert_eq!(close_step(Quit::No, false, true), (Quit::No, Nothing));
     }
 }
 
