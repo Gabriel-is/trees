@@ -232,7 +232,8 @@ fn what_goes(paths: &[PathBuf]) -> String {
 }
 
 /// Changes when another file is at one of these paths, or something in the
-/// folders does (the first few thousand items, outer ones first).
+/// folders does (the first few thousand items, outer ones first; a folder
+/// swapped for one with the same things in it counts as the same).
 fn fingerprint(paths: &[PathBuf]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -254,9 +255,13 @@ fn fingerprint(paths: &[PathBuf]) -> u64 {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten().take(left) {
             left -= 1;
             if e.file_type().is_ok_and(|t| t.is_dir()) {
+                // Not its date: Windows brings that up to date in the listing
+                // some time later. What's in it is looked at instead.
+                add(&e.path(), Err(std::io::ErrorKind::Other.into()));
                 folders.push_back(e.path());
+            } else {
+                add(&e.path(), e.metadata());
             }
-            add(&e.path(), e.metadata());
         }
         if left == 0 {
             break;
@@ -1178,7 +1183,10 @@ mod tests {
         let mut seen = Seen::new();
         let mut ask = |p: &[PathBuf], id| note_changes(&mut seen, id, fingerprint(p), "1 item.".into());
         let first = (ask(&file, 1), ask(&folder, 2));
-        assert_eq!(first, (ask(&file, 1), ask(&folder, 2)), "nothing changed");
+        for _ in 0..20 {
+            assert_eq!(first, (ask(&file, 1), ask(&folder, 2)), "nothing changed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         std::fs::rename(&junk, d.join("in/x/old.txt")).unwrap();
         std::fs::rename(&thesis, &junk).unwrap();
         let then = (ask(&file, 1), ask(&folder, 2));
