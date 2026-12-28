@@ -81,7 +81,7 @@ impl App {
         want
     }
 
-    fn start_typed_search(&mut self, ctx: &egui::Context) {
+    pub(super) fn start_typed_search(&mut self, ctx: &egui::Context) {
         let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
         let q = self.tab_ref().filter.trim().to_string();
         if q.is_empty() {

@@ -65,6 +65,11 @@ fn main() -> eframe::Result<()> {
         mcp::serve();
         return Ok(());
     }
+    // `trees --agent <client>` and `--do <client> <command>`: app/agent.rs.
+    let words: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some(code) = app::agent::from_command_line(&words) {
+        std::process::exit(code);
+    }
     // crash.log in the config folder: panics and UI stalls (BUGS-wed #8).
     crashlog::install(&settings::config_dir());
     // `trees <folder>` opens that folder; a file opens its folder with it selected.

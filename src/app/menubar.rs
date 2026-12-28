@@ -178,6 +178,7 @@ impl App {
                     self.settings.preview_pane = pane;
                     self.save_soon();
                 }
+                self.panels_menu(ui);
                 let mut ins = self.settings.insights;
                 if ui.checkbox(&mut ins, "Folder insights (Ctrl+I)").on_hover_text("With nothing selected, the right pane shows what's in the folder you're in").changed() {
                     self.toggle_insights();
@@ -324,6 +325,9 @@ impl App {
                 ui.separator();
                 self.share_menu_items(ui);
                 ui.separator();
+                if item(ui, true, "Agent access…", "") {
+                    self.agent.open = true;
+                }
                 if item(ui, has_sel, "Ask Claude about the selection", "") {
                     let p = self.tab_ref().selected_paths();
                     self.actions.push(Action::AskClaude(p));

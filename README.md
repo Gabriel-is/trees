@@ -32,6 +32,11 @@ Open with, search, drag and drop with Explorer) and adds:
   tags and favourites. `claude mcp add trees -- "C:\path\to\trees.exe" --mcp`
   (Tools → Connect trees to Claude copies that line; Tools → Copy MCP config
   for other clients copies the `mcpServers` JSON).
+- **Agents** (off until you turn it on): Tools → Agent access lets an agent use
+  trees while you watch. Deleting always asks you first.
+  See [docs/agents.md](docs/agents.md).
+- **Movable panels**: drag a side panel by its top edge, use View → Panels, or
+  edit `layout.toml` while trees runs.
 - **Copy for agents**: every analysis (insights cards, tree map, space
   summary, cleanup ideas, search results, compression estimates) has Copy
   (readable text) and Copy for agents (JSON: `kind`, `path`, `generated`,
@@ -101,6 +106,7 @@ thumbnails there yet); Windows is the target.
 | `src/space/` | disk scan, categories, history, cleanup tips, their screens |
 | `src/search.rs` | parallel walk + in-memory name index behind search and libraries |
 | `src/mcp.rs` | `trees --mcp`: read-only MCP server (search, folders, analyses, labels) |
+| `src/app/agent.rs` | Agent access: the commands, what asks first, the panel layout |
 | `src/agentcopy.rs` | Copy / Copy for agents formats for every analysis |
 | `src/eggs.rs` | Easter egg themes (type `theme:` secrets in search) |
 | `src/claude.rs` | Ask Claude about this |

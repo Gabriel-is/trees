@@ -11,6 +11,7 @@ eframe = "0.31"          # egui + glow (OpenGL); mpv renders hover previews into
 libloading = "0.8"       # libmpv is loaded at runtime (src/mpv.rs), so trees runs without it
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+agent-surface = { git = "https://github.com/Gabriel-is/agent-surface", rev = "ffbfd9064b99635a47772341048169f0378a7ed3" }  # agents use trees through one list of commands
 bincode = "1"            # saved disk scans (space view opens instantly)
 ureq = "2"               # update checks (HTTPS via rustls)
 sha2 = "0.10"            # checks downloaded updates

@@ -70,6 +70,8 @@ pub struct Settings {
     /// ones found so far (they show in View → Theme once found).
     pub egg: String,
     pub eggs_found: Vec<String>,
+    /// Tools → Agent access (app/agent.rs; off until turned on).
+    pub agent_on: bool,
     /// Tools → Share on home network (share/; off until turned on).
     pub share_on: bool,
     /// The home key: opens the sharing server to the person's own scripts,
@@ -229,6 +231,7 @@ impl Default for Settings {
             treemap_lines: Lines::Rounded,
             egg: String::new(),
             eggs_found: Vec::new(),
+            agent_on: false,
             share_on: false,
             share_key: String::new(),
             share_name: String::new(),

@@ -1519,7 +1519,8 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf> {
     }
     // A case-only rename ("photo" → "Photo") is fine on Windows even though
     // the target "exists" (it's the same file).
-    let case_only = target.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase();
+    // On a disk where case counts it can be another file.
+    let case_only = target.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase() && fs::canonicalize(path).ok() == fs::canonicalize(&target).ok();
     if target.exists() && !case_only {
         bail!("There's already an item named {new_name} here.");
     }
