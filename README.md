@@ -46,11 +46,12 @@ Open with, search, drag and drop with Explorer) and adds:
   Phone shows a QR code for a page where a phone uploads into Downloads and
   downloads what's shared: each code signs one phone in, once, and Shared
   links lists the signed-in phones with Forget. Computers pair the first time
-  one sends to the other. Links are 128-bit random and map to one stored
+  one sends to the other: both show a code to compare (both need trees 0.4.1
+  or newer). Links are 128-bit random and map to one stored
   file; wrong tries lock an address out; received files carry Windows' "from
   another device" mark. Sharing only runs on networks you turned it on in and
-  pauses on any other. Plain HTTP on the home network for now: encryption is
-  a planned follow-up.
+  pauses on any other. What one computer offers another is encrypted; the
+  files themselves go over plain HTTP on the home network for now.
 - **Install and updates**: `trees-X.Y.Z-windows-x64-setup.exe` installs per
   user (no admin), adds Start menu, "Open in trees" on folders, and an
   optional desktop icon. Installed copies check GitHub releases, download

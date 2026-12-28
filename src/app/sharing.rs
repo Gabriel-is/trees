@@ -285,7 +285,7 @@ impl App {
             });
         });
         if let Some(a) = answer {
-            share::answer_pairing(&p.peer_id, a);
+            share::answer_pairing(&p, a);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
@@ -403,7 +403,7 @@ impl App {
                     if let Some(p) = share::key_problem(&self.settings.share_key).filter(|_| !self.settings.share_key.is_empty()) {
                         ui.label(RichText::new(format!("{p}, so it doesn't open anything. Press New key.")).color(th.warn));
                     }
-                    ui.label(RichText::new("Phones sign in with the QR code (Tools → Phone). Computers pair the first time one sends to the other (a code shows on both). The home key is for older versions of trees.").color(th.text_weak));
+                    ui.label(RichText::new("Phones sign in with the QR code (Tools → Phone). Computers pair the first time one sends to the other (a code shows on both). The home key is for scripts of your own; a new one signs every phone out.").color(th.text_weak));
                     let phones = share::signed_in_phones();
                     if !phones.is_empty() {
                         ui.add_space(4.0);

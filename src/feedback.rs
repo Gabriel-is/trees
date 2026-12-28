@@ -149,7 +149,7 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("sharebig", "Share a big file (several GB): the download runs at network speed, trees' memory stays flat, and a browser can pause and resume it"),
         ("sharelist", "Tools → Shared links lists each link with its file, download count and time left; Revoke stops it at once (the page says the link has ended)"),
         ("sharefolder", "Right-click a folder: no Copy share link (only single files are shared)"),
-        ("sendto", "With trees sharing on two computers and the same home key, right-click a file → Send to trees lists the other one; sending shows Accept / Decline there with the sender, name and size"),
+        ("sendto", "With trees 0.4.1 or newer sharing on two computers, right-click a file → Send to trees lists the other one; the first time both show the same code and wait for Pair (take a minute before pressing it on the second one), then Accept / Decline shows there with the sender, name and size"),
         ("sendrecv", "Accept: progress shows in the status bar, the file lands in Downloads (a new name if one exists), and Show in folder selects it"),
         ("sendresume", "Stop a big receive halfway (or turn Wi-Fi off), then Resume: it carries on from where it stopped instead of starting over; closing trees mid-way leaves it paused in Shared links"),
         ("passon", "A received file's Pass it on (status bar or Shared links) sends it to another trees"),

@@ -61,6 +61,8 @@ pub struct Transfer {
     /// Bytes in the part file so far.
     pub got: AtomicU64,
     pub cancel: AtomicBool,
+    /// Why it was stopped, if it wasn't the person.
+    why: Mutex<Option<String>>,
     running: AtomicBool,
     state: Mutex<TState>,
 }
@@ -76,7 +78,7 @@ impl Transfer {
     pub fn new(offer: Offer, dir: &Path) -> Arc<Transfer> {
         let part = part_path(dir, &offer);
         let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        Arc::new(Transfer { offer, part, dir: dir.to_path_buf(), got: AtomicU64::new(got), cancel: AtomicBool::new(false), running: AtomicBool::new(false), state: Mutex::new(TState::Running) })
+        Arc::new(Transfer { offer, part, dir: dir.to_path_buf(), got: AtomicU64::new(got), cancel: AtomicBool::new(false), why: Mutex::new(None), running: AtomicBool::new(false), state: Mutex::new(TState::Running) })
     }
 
     pub fn paused(offer: Offer, dir: &Path, why: &str) -> Arc<Transfer> {
@@ -97,6 +99,14 @@ impl Transfer {
 
     pub fn fraction(&self) -> f32 {
         if self.offer.size == 0 { 1.0 } else { (self.got.load(Ordering::Relaxed) as f64 / self.offer.size as f64).min(1.0) as f32 }
+    }
+
+    /// Stops it because of `why`; it can be resumed.
+    pub fn stop(&self, why: &str) {
+        if let Ok(mut w) = self.why.lock() {
+            *w = Some(why.to_string());
+        }
+        self.cancel.store(true, Ordering::SeqCst);
     }
 
     pub fn is_running(&self) -> bool {
@@ -152,12 +162,19 @@ pub fn start(t: Arc<Transfer>, hub: Arc<Hub>, on_end: impl FnOnce() + Send + 'st
         return;
     }
     t.cancel.store(false, Ordering::SeqCst);
+    if let Ok(mut w) = t.why.lock() {
+        *w = None;
+    }
     t.set(TState::Running);
     std::thread::Builder::new()
         .name("share-receive".into())
         .spawn(move || {
             let mut out = Err(String::new());
             for attempt in 0..3 {
+                // Stopped while waiting to try again.
+                if attempt > 0 && t.cancel.load(Ordering::SeqCst) {
+                    break;
+                }
                 out = run(&t, &hub);
                 match &out {
                     Ok(_) => break,
@@ -172,7 +189,10 @@ pub fn start(t: Arc<Transfer>, hub: Arc<Hub>, on_end: impl FnOnce() + Send + 'st
                     t.set(TState::Done(path));
                     hub.note(format!("Received {name} from {}", t.offer.from));
                 }
-                Err(e) => t.set(TState::Paused(if t.cancel.load(Ordering::SeqCst) { "Stopped".into() } else { e.trim_start_matches('!').to_string() })),
+                Err(e) => {
+                    let stopped = || t.why.lock().ok().and_then(|w| w.clone()).unwrap_or_else(|| "Stopped".into());
+                    t.set(TState::Paused(if t.cancel.load(Ordering::SeqCst) { stopped() } else { e.trim_start_matches('!').to_string() }))
+                }
             }
             t.running.store(false, Ordering::SeqCst);
             hub.repaint();
@@ -233,6 +253,11 @@ fn run(t: &Transfer, hub: &Hub) -> Result<PathBuf, String> {
                 return Err(format!("the connection dropped: {e}"));
             }
         };
+        // Stopped while this was on its way: not even that is written.
+        if t.cancel.load(Ordering::SeqCst) {
+            let _ = f.flush();
+            return Err("!Stopped".into());
+        }
         f.write_all(&buf[..n]).map_err(|e| format!("!can't write in Downloads: {e}"))?;
         held.wrote(n as u64);
         at += n as u64;
@@ -354,6 +379,43 @@ mod tests {
         // The resume didn't count as a new download.
         assert_eq!(hub.links.lock().unwrap().links[0].downloads, 0);
         server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The network changed: a running receive pauses, says why, keeps what it
+    /// has and can be resumed.
+    #[test]
+    fn a_network_change_pauses_a_running_receive() {
+        let dir = test_dir("moved");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        // A sender that never stops sending.
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = c.read(&mut buf);
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n");
+            while c.write_all(&buf).is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let hub = Arc::new(Hub::new(links::LinkStore::default(), dir.clone(), "TESTKEY234", "Me"));
+        *hub.fake_free.lock().unwrap() = Some(u64::MAX / 2);
+        let offer = Offer { id: "a".into(), from: "Mac".into(), name: "x.bin".into(), size: 1_000_000_000, url: format!("http://{addr}/s/{}/file", links::new_token()) };
+        let t = Transfer::new(offer.clone(), &dir);
+        let idle = Transfer::paused(Offer { name: "y.bin".into(), ..offer }, &dir, "Paused when trees closed");
+        let (tx, rx) = std::sync::mpsc::channel();
+        start(t.clone(), hub.clone(), move || tx.send(()).unwrap());
+        let until = Instant::now() + Duration::from_secs(10);
+        while t.got.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        crate::share::stop_transfers(&[t.clone(), idle.clone()], crate::share::MOVED);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(t.state(), TState::Paused(crate::share::MOVED.into()));
+        assert_eq!(idle.state(), TState::Paused("Paused when trees closed".into()));
+        assert!(!t.is_running() && t.part.exists() && !dir.join("x.bin").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -72,9 +72,9 @@ pub struct Settings {
     pub eggs_found: Vec<String>,
     /// Tools → Share on home network (share/; off until turned on).
     pub share_on: bool,
-    /// The home key every other trees and the phone need (made when sharing
-    /// is first turned on; the same key on each computer lets them send to
-    /// each other).
+    /// The home key: opens the sharing server to the person's own scripts,
+    /// and a new one signs every phone out (made when sharing is first turned
+    /// on). Other trees pair instead.
     pub share_key: String,
     /// This computer's name on the network; empty = the computer's name.
     pub share_name: String,

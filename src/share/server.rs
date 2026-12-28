@@ -8,15 +8,16 @@
 //!   the phone in (a cookie with a token of its own, see `phones`)
 //! - `GET /api/links`, `PUT /api/upload?name=` for a signed-in phone (uploads
 //!   also need the `X-Trees-Phone` header, which other sites can't send)
-//! - those, `GET /api/info` and `POST /api/offer` with the home key
-//!   (`X-Trees-Key` header)
+//! - those and `GET /api/info` with the home key (`X-Trees-Key` header)
+//! - `POST /api/pair/hello`, `/api/pair/reveal`, `/api/peer/prove` and
+//!   `/api/offer` for other trees (see `pair`)
 //!
 //! Every request must name this server's own address in `Host`: a web page
 //! elsewhere can point its own name at this address, but not change that.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,9 +39,15 @@ const OLD_COOKIE: &str = "trees_key";
 
 /// Starts serving on `addr` (a fixed pool of workers, see `http`).
 pub fn serve(hub: Arc<Hub>, addr: SocketAddr) -> anyhow::Result<(Arc<Server>, SocketAddr)> {
-    let server = super::http::serve(addr, Arc::new(move |req: &mut Request<'_>| handle(&hub, req)))?;
+    let server = super::http::serve(addr, Arc::new(admit), Arc::new(move |req: &mut Request<'_>| handle(&hub, req)))?;
     let bound = server.server_addr();
     Ok((server, bound))
+}
+
+/// Only this computer and devices on the subnet the server listens on (not
+/// every private address: a VPN's or a WSL switch's network isn't home).
+fn admit(peer: IpAddr, local: IpAddr) -> bool {
+    super::peer_ok_on(peer, local, &super::local_subnets())
 }
 
 fn json_reply(status: u16, v: Value) -> Response {
@@ -143,19 +150,18 @@ fn from_phone_page(req: &Request<'_>) -> bool {
     own && req.header(PHONE_HEADER).is_some()
 }
 
-/// A small JSON body (pairing, offers): at most 64 KB is read.
+/// A small JSON body (pairing, offers): at most 64 KB is read, and not for long.
 fn small_json(req: &mut Request<'_>) -> Value {
     let mut body = String::new();
+    req.body_within(super::http::SMALL_BODY_DEADLINE);
     let _ = req.body().take(1 << 16).read_to_string(&mut body);
     serde_json::from_str(&body).unwrap_or_else(|_| json!({}))
 }
 
 fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
     let ip = req.remote_addr().ip();
-    // Only this computer and devices on the subnet the server listens on
-    // (not every private address: a VPN's or a WSL switch's network isn't
-    // home), and only while sharing is on.
-    if !super::peer_ok_on(ip, req.local_addr().ip(), &super::local_subnets()) {
+    // Checked when it connected; a kept-open connection is checked again.
+    if !admit(ip, req.local_addr().ip()) {
         return json_reply(403, json!({"error": "home network only"}));
     }
     if !hub.on.load(Ordering::SeqCst) {
@@ -199,37 +205,54 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
         let size = std::fs::metadata(&link.path).map(|m| m.len()).unwrap_or(link.size);
         return html_reply(200, pages::download_page(&link.name, size, &format!("/s/{}/file", link.token), &hub.name(), link.expires));
     }
-    // Pairing with another trees and proving a pairing: no home key (that's
-    // the point), each answer checked against what this trees holds.
+    // Other trees: pairing, proving a pairing and sealed offers. No home key
+    // (that's the point), each checked against what this trees holds.
     let method = req.method().clone();
+    let for_trees = matches!(route.as_str(), "/api/pair/hello" | "/api/pair/reveal" | "/api/peer/prove" | "/api/offer");
+    if for_trees && req.header("Origin").is_some() {
+        // A web page in someone's browser, not a trees: no prompt here, and no
+        // strike against whoever has the page open.
+        return json_reply(403, json!({"error": "only for trees"}));
+    }
     match (&method, route.as_str()) {
         (Method::Post, "/api/pair/hello") => {
             let args = small_json(req);
             return match pair::on_hello(hub, &args, ip) {
                 Ok(v) => json_reply(200, v),
-                Err((code, e)) => {
-                    fail(hub, ip);
-                    json_reply(code, json!({"error": e}))
-                }
+                Err(e) => refused(hub, ip, e),
             };
         }
         (Method::Post, "/api/pair/reveal") => {
             let args = small_json(req);
             return match pair::on_reveal(hub, &args, ip) {
                 Ok(v) => json_reply(200, v),
-                Err((code, e)) => {
-                    fail(hub, ip);
-                    json_reply(code, json!({"error": e}))
-                }
+                Err(e) => refused(hub, ip, e),
             };
         }
-        (Method::Get, "/api/peer/prove") => {
-            return match pair::prove(hub, &query(&url, "from").unwrap_or_default(), &query(&url, "nonce").unwrap_or_default()) {
-                Some(v) => json_reply(200, v),
-                None => {
-                    fail(hub, ip);
-                    json_reply(401, json!({"error": "not paired"}))
+        (Method::Post, "/api/peer/prove") => {
+            let args = small_json(req);
+            return match pair::prove(hub, &args, ip, req.local_addr()) {
+                Ok(v) => json_reply(200, v),
+                // The person here is still comparing codes: not a wrong try.
+                Err(pair::NoProof::Pending) => json_reply(409, json!({"error": "waiting for Pair to be pressed"})),
+                Err(pair::NoProof::Bad) => refused(hub, ip, (400, "bad request".into())),
+                Err(pair::NoProof::No) => refused(hub, ip, (401, "not paired".into())),
+            };
+        }
+        (Method::Post, "/api/offer") => {
+            let args = small_json(req);
+            if args["v"].as_u64() != Some(pair::VERSION) {
+                // Trees before 0.4.1 sent the home key along: not taken any more.
+                hub.note_old_sender(Instant::now());
+                return json_reply(426, json!({"error": "update trees on the computer that sends"}));
+            }
+            return match pair::open_offer(hub, &args) {
+                Ok((peer, mut offer)) => {
+                    // The name the user saw when pairing, not whatever is claimed now.
+                    offer["from"] = json!(peer.name);
+                    take_offer(hub, &offer, ip)
                 }
+                Err(e) => refused(hub, ip, e),
             };
         }
         _ => {}
@@ -261,23 +284,6 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
         return page()
             .with_header("Set-Cookie", &format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}", super::phones::SESSION_SECS))
             .with_header("Set-Cookie", &format!("{OLD_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"));
-    }
-    // An offer signed by a paired trees (it never sends the home key).
-    if method == Method::Post && route == "/api/offer" && req.header(pair::PEER_HEADER).is_some() {
-        let mut body = String::new();
-        let _ = req.body().take(1 << 16).read_to_string(&mut body);
-        let h = |n: &str| req.header(n).unwrap_or("").to_string();
-        let peer = match pair::check_signed(hub, &h(pair::PEER_HEADER), &h(pair::TIME_HEADER), &h(pair::NONCE_HEADER), &h(pair::SIG_HEADER), &body) {
-            Ok(p) => p,
-            Err(e) => {
-                fail(hub, ip);
-                return json_reply(401, json!({"error": e}));
-            }
-        };
-        let mut args: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
-        // The name the user saw when pairing, not whatever is claimed now.
-        args["from"] = json!(peer.name);
-        return take_offer(hub, &args, ip);
     }
     // What the phone page itself does, and nothing more.
     let by_phone = match (&method, route.as_str()) {
@@ -312,11 +318,6 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
                 .map(|l| json!({"name": l.name, "size": l.size, "url": format!("/s/{}", l.token), "expires": l.expires}))
                 .collect();
             json_reply(200, json!({"links": items}))
-        }
-        // Older trees still send the home key with an offer.
-        (Method::Post, "/api/offer") => {
-            let args = small_json(req);
-            take_offer(hub, &args, ip)
         }
         (Method::Put, "/api/upload") => {
             let name = super::safe_name(&query(&url, "name").unwrap_or_default());
@@ -366,7 +367,33 @@ fn fail(hub: &Hub, ip: IpAddr) {
     }
 }
 
+/// Turns a trees' request down. Only what a trees that means well never
+/// sends counts as a wrong try: not being busy, full or another version.
+fn refused(hub: &Hub, ip: IpAddr, (code, error): (u16, String)) -> Response {
+    if matches!(code, 400 | 401) {
+        fail(hub, ip);
+    }
+    json_reply(code, json!({"error": error}))
+}
+
+/// Reads a shared file only as long as sharing isn't stopped.
+struct WhileSharing<R> {
+    inner: R,
+    stops: Arc<AtomicU64>,
+    at_start: u64,
+}
+
+impl<R: Read> Read for WhileSharing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stops.load(Ordering::SeqCst) != self.at_start {
+            return Err(std::io::Error::other("sharing stopped"));
+        }
+        self.inner.read(buf)
+    }
+}
+
 fn serve_file(hub: &Hub, req: &Request<'_>, link: &links::Link) -> Response {
+    let stops = hub.stops.load(Ordering::SeqCst);
     let Ok(mut f) = std::fs::File::open(&link.path) else {
         return html_reply(404, pages::gone_page());
     };
@@ -393,7 +420,8 @@ fn serve_file(hub: &Hub, req: &Request<'_>, link: &links::Link) -> Response {
         hub.repaint();
     }
     let n = if len == 0 { 0 } else { end - start + 1 };
-    let mut resp = Response::stream(status, Box::new(f.take(n)), n)
+    let body = WhileSharing { inner: f.take(n), stops: hub.stops.clone(), at_start: stops };
+    let mut resp = Response::stream(status, Box::new(body), n)
         .with_header("Content-Type", "application/octet-stream")
         .with_header("Accept-Ranges", "bytes")
         .with_header("Content-Disposition", &format!("attachment; filename*=UTF-8''{}", percent_encode(&link.name)))
@@ -412,6 +440,7 @@ fn upload(hub: &Hub, req: &mut Request<'_>, name: &str) -> Result<std::path::Pat
     let Some(len) = req.body_length() else {
         return Err((411, "the upload needs a length".into()));
     };
+    let stops = hub.stops.load(Ordering::SeqCst);
     let dir = &hub.downloads;
     std::fs::create_dir_all(dir).map_err(|e| (500, format!("can't open Downloads: {e}")))?;
     let mut reserved = hub.reserve(len).ok_or_else(|| (507, format!("not enough free space for {}", crate::entries::human_size(len))))?;
@@ -424,6 +453,9 @@ fn upload(hub: &Hub, req: &mut Request<'_>, name: &str) -> Result<std::path::Pat
             let got = req.read_body(&mut buf)?;
             if got == 0 {
                 break;
+            }
+            if hub.stops.load(Ordering::SeqCst) != stops {
+                return Err(std::io::Error::other("sharing stopped"));
             }
             out.write_all(&buf[..got])?;
             n += got as u64;
@@ -589,7 +621,7 @@ mod tests {
         // It can do what the page does, and nothing else.
         assert_eq!(status(ureq::get(&format!("{base}/api/links")).set("Cookie", &cookie).call()), 200);
         assert_eq!(status(ureq::get(&format!("{base}/api/info")).set("Cookie", &cookie).set(PHONE_HEADER, "1").call()), 401);
-        assert_eq!(status(ureq::post(&format!("{base}/api/offer")).set("Cookie", &cookie).set(PHONE_HEADER, "1").send_string("{}")), 401);
+        assert_eq!(status(ureq::post(&format!("{base}/api/offer")).set("Cookie", &cookie).set(PHONE_HEADER, "1").send_string("{}")), 426);
         let put = |c: &str| ureq::put(&format!("{base}/api/upload?name=a.txt")).set("Cookie", c);
         assert_eq!(status(put(&cookie).send_bytes(b"x")), 401, "an upload needs the page's header");
         assert_eq!(status(put(&cookie).set(PHONE_HEADER, "1").set("Origin", "http://other.example").send_bytes(b"x")), 401);
@@ -714,7 +746,7 @@ mod tests {
     fn a_huge_content_length_never_takes_trees_down() {
         let (hub, server, addr, dir) = start_test_hub("huge");
         let link_less = "/s/0123456789abcdef0123456789abcdef";
-        for (route, want) in [("GET /api/info", "401"), (&*format!("GET {link_less}"), "404"), ("PUT /api/upload?name=x.bin", "507"), ("POST /api/offer", "401"), ("POST /api/pair/hello", "400")] {
+        for (route, want) in [("GET /api/info", "401"), (&*format!("GET {link_less}"), "404"), ("PUT /api/upload?name=x.bin", "507"), ("POST /api/offer", "426"), ("POST /api/pair/hello", "400")] {
             let key = if want == "507" { "X-Trees-Key: TESTKEY234\r\n" } else { "" };
             let r = raw(addr, &format!("{route} HTTP/1.1\r\n{key}Content-Length: 1000000000000000\r\n\r\n"), b"abc", Duration::ZERO);
             assert!(r.contains(want), "{route}: {r}");
@@ -802,18 +834,86 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn web_pages_cant_ask_for_a_pairing() {
+        let (hub, server, addr, dir) = start_test_hub("origin");
+        for route in ["pair/hello", "pair/reveal", "peer/prove", "offer"] {
+            for _ in 0..crate::share::MAX_FAILS {
+                assert_eq!(status(ureq::post(&format!("http://{addr}/api/{route}")).set("Origin", "http://other.example").send_string("{}")), 403);
+            }
+        }
+        assert!(!hub.guard.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
+        server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Trees 0.4.0 posted offers with the home key. It's told to update (it
+    /// shows the 426), and so is the person here, once in a while.
+    #[test]
+    fn an_older_sender_is_told_to_update() {
+        let (hub, server, addr, dir) = start_test_hub("old-sender");
+        for _ in 0..crate::share::MAX_FAILS + 2 {
+            let body = json!({"from": "Old", "name": "a.bin", "size": 1, "url": format!("http://127.0.0.1:47640/s/{:032x}/file", 1)});
+            assert_eq!(status(ureq::post(&format!("http://{addr}/api/offer")).set(KEY_HEADER, "TESTKEY234").send_string(&body.to_string())), 426);
+        }
+        assert!(hub.offers.lock().unwrap().is_empty());
+        let notes = hub.notes.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Update trees on that computer") && !notes[0].contains("Old"), "{notes:?}");
+        server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Stopping (another network) cuts what is being served or uploaded.
+    #[test]
+    fn stopping_ends_downloads_and_uploads_already_running() {
+        let (hub, server, addr, dir) = start_test_hub("stop-running");
+        let f = dir.join("big.bin");
+        let len = 200u64 << 20;
+        std::fs::File::create(&f).unwrap().set_len(len).unwrap();
+        let link = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        let mut down = ureq::get(&format!("http://{addr}/s/{}/file", link.token)).call().unwrap().into_reader();
+        let mut buf = vec![0u8; 100_000];
+        down.read_exact(&mut buf).unwrap();
+        let up = std::thread::spawn({
+            let head = "PUT /api/upload?name=a.bin HTTP/1.1\r\nX-Trees-Key: TESTKEY234\r\nContent-Length: 2000\r\n\r\n";
+            move || {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.write_all(head.replacen("\r\n", &format!("\r\nHost: {addr}\r\n"), 1).as_bytes()).unwrap();
+                s.write_all(&[1u8; 1000]).unwrap();
+                std::thread::sleep(Duration::from_millis(1200));
+                let _ = s.write_all(&[1u8; 1000]);
+                let mut out = String::new();
+                let _ = s.read_to_string(&mut out);
+                out
+            }
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        hub.halt();
+        // Even if sharing is on again at once.
+        hub.on.store(true, Ordering::SeqCst);
+        let mut got = buf.len() as u64;
+        while let Ok(n) = down.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            got += n as u64;
+        }
+        assert!(got < len, "{got}");
+        assert!(up.join().unwrap().starts_with("HTTP/1.1 400"));
+        assert!(leftovers(&hub).is_empty());
+        server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Hunt B S9: offers past the cap are refused, not answered "ok" and dropped.
     #[test]
     fn offers_past_the_cap_are_refused() {
-        let (hub, server, addr, dir) = start_test_hub("offers");
+        let (hub, server, _, dir) = start_test_hub("offers");
         let post = |i: usize| {
             let t = format!("{:032x}", i + 1);
             let body = json!({"from": "Laptop", "name": format!("f{i}.bin"), "size": 1, "url": format!("http://127.0.0.1:47640/s/{t}/file")});
-            match ureq::post(&format!("http://{addr}/api/offer")).set(KEY_HEADER, "TESTKEY234").send_string(&body.to_string()) {
-                Ok(r) => r.status(),
-                Err(ureq::Error::Status(c, _)) => c,
-                Err(e) => panic!("{e}"),
-            }
+            take_offer(&hub, &body, "127.0.0.1".parse().unwrap()).status
         };
         for i in 0..MAX_OFFERS {
             assert_eq!(post(i), 200, "offer {i}");

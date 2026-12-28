@@ -8,21 +8,28 @@
 //! can send bounded:
 //! - a fixed number of worker threads and a short queue; past that, new
 //!   connections get 503 and are closed;
-//! - request line + headers capped in size and count, with read timeouts;
+//! - who may connect at all is decided before a byte is read, and one address
+//!   only gets part of the workers;
+//! - request line + headers capped in size and count, and read within a total
+//!   time however slowly they drip in; so are small bodies;
 //! - a body is only ever read by the route that wants it, in fixed-size
 //!   chunks; whatever is left unread is drained only if it's small, otherwise
 //!   the connection is closed after the reply;
 //! - every reply has a `Content-Length` (downloads show size and progress).
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Connections handled at the same time (downloads hold one each).
-pub const WORKERS: usize = 16;
+pub const WORKERS: usize = 24;
+/// Of the connections being handled or waiting, at most this many from one
+/// address, so one device can't take every worker.
+pub const PER_ADDR: usize = 16;
 /// Accepted connections waiting for a worker.
 pub const QUEUE: usize = 16;
 /// Request line + headers, in bytes.
@@ -31,8 +38,12 @@ pub const MAX_HEADERS: usize = 64;
 /// Unread body left after a reply that is still read and thrown away so the
 /// connection can be reused; anything bigger closes the connection.
 pub const DRAIN_MAX: u64 = 64 * 1024;
-const HEAD_TIMEOUT: Duration = Duration::from_secs(15);
-const HEAD_DEADLINE: Duration = Duration::from_secs(20);
+/// The whole request head, from when the connection is ready for one.
+const HEAD_DEADLINE: Duration = Duration::from_secs(15);
+/// A whole small JSON body.
+pub const SMALL_BODY_DEADLINE: Duration = Duration::from_secs(10);
+/// An unread rest of a body thrown away.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -43,6 +54,43 @@ pub enum Method {
     Post,
     Put,
     Other(String),
+}
+
+/// The reading half of a connection. Every read ends within `idle`, and all
+/// of them together by `until`: a client sending a byte now and then can't
+/// hold a worker.
+struct Timed {
+    conn: TcpStream,
+    idle: Duration,
+    until: Option<Instant>,
+}
+
+impl Timed {
+    fn within(&mut self, total: Duration) {
+        self.idle = total;
+        self.until = Some(Instant::now() + total);
+    }
+
+    fn idle(&mut self, idle: Duration) {
+        self.idle = idle;
+        self.until = None;
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut wait = self.idle;
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "too slow"));
+            }
+            wait = wait.min(left);
+        }
+        // Zero would mean "wait forever" (and is refused).
+        self.conn.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        self.conn.read(buf)
+    }
 }
 
 pub struct Request<'a> {
@@ -56,7 +104,7 @@ pub struct Request<'a> {
     /// Body bytes not read yet.
     left: u64,
     expects_continue: bool,
-    reader: &'a mut BufReader<TcpStream>,
+    reader: &'a mut BufReader<Timed>,
     writer: &'a TcpStream,
 }
 
@@ -107,6 +155,11 @@ impl<'a> Request<'a> {
         Ok(n)
     }
 
+    /// The rest of the body must arrive within `total`.
+    pub fn body_within(&mut self, total: Duration) {
+        self.reader.get_mut().within(total);
+    }
+
     /// The body as a reader (at most `Content-Length` bytes).
     pub fn body(&mut self) -> BodyReader<'_, 'a> {
         BodyReader(self)
@@ -148,6 +201,44 @@ impl Response {
 }
 
 pub type Handler = dyn Fn(&mut Request<'_>) -> Response + Send + Sync;
+/// Whether a device may connect: (its address, ours).
+pub type Admit = dyn Fn(IpAddr, IpAddr) -> bool + Send + Sync;
+
+type PerAddr = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+/// An accepted connection, counted for its address until it's closed.
+struct Conn {
+    stream: TcpStream,
+    key: IpAddr,
+    open: PerAddr,
+}
+
+impl Conn {
+    /// Counts `stream`; given back if its address has `PER_ADDR` already.
+    fn count(stream: TcpStream, ip: IpAddr, open: &PerAddr) -> Result<Conn, TcpStream> {
+        let key = super::strike_key(ip);
+        let Ok(mut map) = open.lock() else { return Err(stream) };
+        let n = map.entry(key).or_insert(0);
+        if *n >= PER_ADDR {
+            return Err(stream);
+        }
+        *n += 1;
+        Ok(Conn { stream, key, open: open.clone() })
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.open.lock() {
+            if let Some(n) = map.get_mut(&self.key) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&self.key);
+                }
+            }
+        }
+    }
+}
 
 /// A running server; `unblock` stops it taking new connections.
 pub struct Server {
@@ -174,15 +265,15 @@ impl Drop for Server {
     }
 }
 
-pub fn serve(addr: SocketAddr, handler: Arc<Handler>) -> std::io::Result<Arc<Server>> {
-    serve_with(addr, handler, WORKERS, QUEUE)
+pub fn serve(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>) -> std::io::Result<Arc<Server>> {
+    serve_with(addr, admit, handler, WORKERS, QUEUE)
 }
 
-pub fn serve_with(addr: SocketAddr, handler: Arc<Handler>, workers: usize, queue: usize) -> std::io::Result<Arc<Server>> {
+pub fn serve_with(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>, workers: usize, queue: usize) -> std::io::Result<Arc<Server>> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = sync_channel::<TcpStream>(queue);
+    let (tx, rx) = sync_channel::<Conn>(queue);
     let rx = Arc::new(Mutex::new(rx));
     for i in 0..workers.max(1) {
         let rx = rx.clone();
@@ -198,6 +289,7 @@ pub fn serve_with(addr: SocketAddr, handler: Arc<Handler>, workers: usize, queue
         }
     })?;
     let s = stop.clone();
+    let open = PerAddr::default();
     std::thread::Builder::new().name("share-server".into()).spawn(move || {
         for conn in listener.incoming() {
             if s.load(Ordering::SeqCst) {
@@ -208,10 +300,22 @@ pub fn serve_with(addr: SocketAddr, handler: Arc<Handler>, workers: usize, queue
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             };
+            let (Ok(peer), Ok(local)) = (conn.peer_addr(), conn.local_addr()) else { continue };
+            // Not from here: closed without reading anything.
+            if !admit(peer.ip(), local.ip()) {
+                continue;
+            }
+            let conn = match Conn::count(conn, peer.ip(), &open) {
+                Ok(c) => c,
+                Err(conn) => {
+                    drop(busy_tx.try_send(conn));
+                    continue;
+                }
+            };
             match tx.try_send(conn) {
                 Ok(()) => {}
                 // Past even that: just close.
-                Err(TrySendError::Full(conn)) => drop(busy_tx.try_send(conn)),
+                Err(TrySendError::Full(conn)) => drop(conn.stream.try_clone().map(|c| busy_tx.try_send(c))),
                 Err(TrySendError::Disconnected(_)) => break,
             }
         }
@@ -245,7 +349,7 @@ fn busy(mut conn: TcpStream) {
     }
 }
 
-fn worker(rx: &Mutex<Receiver<TcpStream>>, handler: &Handler) {
+fn worker(rx: &Mutex<Receiver<Conn>>, handler: &Handler) {
     loop {
         let conn = {
             let Ok(rx) = rx.lock() else { return };
@@ -255,7 +359,7 @@ fn worker(rx: &Mutex<Receiver<TcpStream>>, handler: &Handler) {
             }
         };
         // A panic in one request must not take a worker away for good.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection(conn, handler)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection(&conn.stream, handler)));
     }
 }
 
@@ -266,8 +370,7 @@ enum Head {
     Bad(u16, &'static str),
 }
 
-fn read_head(reader: &mut BufReader<TcpStream>) -> Head {
-    let started = Instant::now();
+fn read_head(reader: &mut BufReader<Timed>) -> Head {
     let mut budget = MAX_HEAD;
     let mut lines: Vec<String> = Vec::new();
     loop {
@@ -285,9 +388,6 @@ fn read_head(reader: &mut BufReader<TcpStream>) -> Head {
             return Head::Bad(431, "Request Header Fields Too Large");
         }
         budget -= n;
-        if started.elapsed() > HEAD_DEADLINE {
-            return Head::Bad(408, "Request Timeout");
-        }
         let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string();
         if text.is_empty() {
             if lines.is_empty() {
@@ -412,29 +512,30 @@ fn drain(reader: &mut impl Read, mut left: u64, max: u64) -> bool {
     true
 }
 
-fn connection(conn: TcpStream, handler: &Handler) {
+fn connection(conn: &TcpStream, handler: &Handler) {
     let Ok(remote) = conn.peer_addr() else { return };
     let Ok(local) = conn.local_addr() else { return };
     let _ = conn.set_nodelay(true);
     let _ = conn.set_write_timeout(Some(WRITE_TIMEOUT));
     let Ok(read_half) = conn.try_clone() else { return };
-    let mut reader = BufReader::with_capacity(16 * 1024, read_half);
+    let mut reader = BufReader::with_capacity(16 * 1024, Timed { conn: read_half, idle: HEAD_DEADLINE, until: None });
+    let mut conn = conn;
     loop {
-        let _ = conn.set_read_timeout(Some(HEAD_TIMEOUT));
+        reader.get_mut().within(HEAD_DEADLINE);
         let (method, url, headers, mut close) = match read_head(&mut reader) {
             Head::Ok { method, url, headers, close } => (method, url, headers, close),
             Head::Gone => return,
             Head::Bad(code, why) => {
-                let _ = write_response(&mut &conn, Response::new(code, why.as_bytes().to_vec()), false, true);
-                linger_close(&conn, &mut reader);
+                let _ = write_response(&mut conn, Response::new(code, why.as_bytes().to_vec()), false, true);
+                linger_close(conn, &mut reader);
                 return;
             }
         };
         // Only Content-Length bodies; a chunked body would need a decoder and
         // nothing here sends one.
         if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding")) {
-            let _ = write_response(&mut &conn, Response::new(411, b"send a Content-Length".to_vec()), false, true);
-            linger_close(&conn, &mut reader);
+            let _ = write_response(&mut conn, Response::new(411, b"send a Content-Length".to_vec()), false, true);
+            linger_close(conn, &mut reader);
             return;
         }
         let mut lens = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length")).map(|(_, v)| v.parse::<u64>());
@@ -442,15 +543,15 @@ fn connection(conn: TcpStream, handler: &Handler) {
             (None, _) => None,
             (Some(Ok(n)), None) => Some(n),
             _ => {
-                let _ = write_response(&mut &conn, Response::new(400, b"bad Content-Length".to_vec()), false, true);
-                linger_close(&conn, &mut reader);
+                let _ = write_response(&mut conn, Response::new(400, b"bad Content-Length".to_vec()), false, true);
+                linger_close(conn, &mut reader);
                 return;
             }
         };
         let expects_continue = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Expect") && v.eq_ignore_ascii_case("100-continue"));
-        let _ = conn.set_read_timeout(Some(BODY_TIMEOUT));
+        reader.get_mut().idle(BODY_TIMEOUT);
         let head_only = method == Method::Head;
-        let mut req = Request { method, url, headers, remote, local, body_len, left: body_len.unwrap_or(0), expects_continue, reader: &mut reader, writer: &conn };
+        let mut req = Request { method, url, headers, remote, local, body_len, left: body_len.unwrap_or(0), expects_continue, reader: &mut reader, writer: conn };
         let resp = handler(&mut req);
         let left = req.left;
         // A body the client is still waiting to send (100-continue never
@@ -464,13 +565,14 @@ fn connection(conn: TcpStream, handler: &Handler) {
         if left > 0 && skip_drain {
             close = true;
         }
-        if write_response(&mut &conn, resp, head_only, close).is_err() {
+        if write_response(&mut conn, resp, head_only, close).is_err() {
             return;
         }
         if close {
-            linger_close(&conn, &mut reader);
+            linger_close(conn, &mut reader);
             return;
         }
+        reader.get_mut().within(DRAIN_DEADLINE);
         if left > 0 && !drain(&mut reader, left, DRAIN_MAX) {
             return;
         }
@@ -480,9 +582,9 @@ fn connection(conn: TcpStream, handler: &Handler) {
 /// Closes after a reply without resetting the connection: a client still
 /// sending a body would otherwise get a reset and might never see the reply.
 /// Reads (and throws away) for at most a couple of seconds or a few MB.
-fn linger_close(conn: &TcpStream, reader: &mut BufReader<TcpStream>) {
+fn linger_close(conn: &TcpStream, reader: &mut BufReader<Timed>) {
     let _ = conn.shutdown(Shutdown::Write);
-    let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+    reader.get_mut().idle(Duration::from_millis(500));
     let until = Instant::now() + Duration::from_secs(2);
     let mut buf = [0u8; 8192];
     let mut total = 0usize;
@@ -510,7 +612,95 @@ mod tests {
             }
             Response::new(401, b"no".to_vec())
         });
-        serve_with("127.0.0.1:0".parse().unwrap(), h, workers, queue).unwrap()
+        serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| true), h, workers, queue).unwrap()
+    }
+
+    /// Sends a byte every 20 ms until the other side closes or `limit`; how
+    /// long that took.
+    fn drip(addr: SocketAddr, start: &[u8], limit: Duration) -> Duration {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(start).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let t0 = Instant::now();
+        let mut buf = [0u8; 256];
+        while t0.elapsed() < limit {
+            if s.write_all(b"a").is_err() {
+                break;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Err(e) if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                _ => {}
+            }
+        }
+        t0.elapsed()
+    }
+
+    #[test]
+    fn a_dripping_client_runs_out_of_time() {
+        // The reader itself: bytes keep coming, but never a whole line.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = std::thread::spawn(move || drip(addr, b"GET /x HTTP/1.1\r\nX-Slow: ", Duration::from_secs(20)));
+        let (conn, _) = l.accept().unwrap();
+        let mut r = BufReader::new(Timed { conn, idle: Duration::from_secs(5), until: None });
+        r.get_mut().within(Duration::from_millis(600));
+        let t0 = Instant::now();
+        assert!(matches!(read_head(&mut r), Head::Bad(408, _)));
+        assert!(t0.elapsed() >= Duration::from_millis(500) && t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        drop(r);
+        assert!(client.join().unwrap() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn slow_heads_and_bodies_give_their_worker_back() {
+        let h: Arc<Handler> = Arc::new(|req: &mut Request<'_>| {
+            req.body_within(Duration::from_millis(500));
+            let mut got = Vec::new();
+            let ok = req.body().read_to_end(&mut got).is_ok();
+            Response::new(if ok { 200 } else { 408 }, Vec::new())
+        });
+        let server = serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| true), h, 1, 4).unwrap();
+        let addr = server.server_addr();
+        // One worker: a slow body, then a slow head, then a normal request.
+        let body = std::thread::spawn(move || drip(addr, b"POST /x HTTP/1.1\r\nContent-Length: 60000\r\n\r\n", Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(200));
+        let head = std::thread::spawn(move || drip(addr, b"GET /", Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(200));
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+        s.write_all(b"GET /x HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert!(body.join().unwrap() < Duration::from_secs(15));
+        assert!(head.join().unwrap() < HEAD_DEADLINE + Duration::from_secs(15));
+        server.unblock();
+    }
+
+    #[test]
+    fn devices_from_elsewhere_are_closed_unread() {
+        let h: Arc<Handler> = Arc::new(|_: &mut Request<'_>| panic!("never asked"));
+        let server = serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| false), h, 1, 1).unwrap();
+        assert_eq!(send(server.server_addr(), b"GET /x HTTP/1.1\r\n\r\n"), "");
+        server.unblock();
+    }
+
+    #[test]
+    fn one_address_gets_only_its_share() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let open = PerAddr::default();
+        let conn = || TcpStream::connect(addr).unwrap();
+        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        let mut held: Vec<Conn> = (0..PER_ADDR).map(|_| Conn::count(conn(), ip, &open).ok().unwrap()).collect();
+        assert!(Conn::count(conn(), ip, &open).is_err());
+        assert!(Conn::count(conn(), "192.168.1.6".parse().unwrap(), &open).is_ok());
+        held.pop();
+        held.push(Conn::count(conn(), ip, &open).ok().unwrap());
+        drop(held);
+        assert!(open.lock().unwrap().is_empty());
+        const { assert!(PER_ADDR < WORKERS) };
     }
 
     fn send(addr: SocketAddr, raw: &[u8]) -> String {

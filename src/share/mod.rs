@@ -20,7 +20,7 @@
 //!   that interface too.
 //! - Only on networks sharing was turned on in (`netid`); elsewhere it pauses.
 //! - Every endpoint except a valid share link needs a signed-in phone (for
-//!   what the phone page does), a paired trees' signature, or the home key;
+//!   what the phone page does), a paired trees (`pair`), or the home key;
 //!   failed attempts are slowed down and an address that keeps failing is
 //!   locked out.
 //! - Phones sign in with a one-time code and get a token of their own
@@ -32,7 +32,8 @@
 //! - Received and uploaded files only ever land in Downloads under a new
 //!   name; nothing is overwritten. Windows is told they came from elsewhere
 //!   (Mark of the Web), so it warns before running one.
-//! - Plain HTTP on the home network for now (encryption is a follow-up).
+//! - Offers between paired trees are encrypted; the files themselves go over
+//!   plain HTTP on the home network for now (a follow-up).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -76,14 +77,21 @@ pub struct Hub {
     pub repaint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Requests are only answered while this is on.
     pub on: AtomicBool,
+    /// Goes up every time sharing stops; downloads and uploads that started
+    /// before then end.
+    pub stops: Arc<AtomicU64>,
     /// This trees' id and the trees it has paired with.
     pub peers: Mutex<pair::Peers>,
     /// Phones signed in to the phone page, and the code that signs one in.
     pub phones: Mutex<phones::Phones>,
     /// A pairing waiting for its codes to be compared (one at a time).
     pub pairing: Mutex<Option<pair::Pairing>>,
-    /// Nonces of signed offers already taken (no replays).
-    pub seen_nonces: Mutex<pair::Seen>,
+    /// Other devices' pairing requests: waiting ones and how many lately.
+    pub hellos: Mutex<pair::Hellos>,
+    /// Proofs given to paired trees, each good for one offer.
+    pub given: Mutex<Vec<pair::Given>>,
+    /// When the person was last told that an older trees tried to send.
+    old_sender: Mutex<Option<Instant>>,
     /// Bytes promised to uploads and receives still being written, so
     /// several at once can't together fill the Downloads drive.
     pub reserved: Mutex<u64>,
@@ -132,10 +140,13 @@ impl Hub {
             notes: Mutex::new(Vec::new()),
             repaint: Mutex::new(None),
             on: AtomicBool::new(true),
+            stops: Arc::default(),
             peers: Mutex::new(pair::Peers::in_memory()),
             phones: Mutex::new(phones::Phones::default()),
             pairing: Mutex::new(None),
-            seen_nonces: Mutex::new(pair::Seen::new()),
+            hellos: Mutex::default(),
+            given: Mutex::default(),
+            old_sender: Mutex::new(None),
             reserved: Mutex::new(0),
             #[cfg(test)]
             fake_free: Mutex::new(None),
@@ -169,6 +180,23 @@ impl Hub {
 
     pub fn name(&self) -> String {
         self.name.lock().map(|k| k.clone()).unwrap_or_default()
+    }
+
+    /// Sharing stops: nothing is answered, and what is running ends.
+    pub fn halt(&self) {
+        self.on.store(false, Ordering::SeqCst);
+        self.stops.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// An older trees tried to send here. Anyone could have asked, so the
+    /// note says nothing they chose and comes at most once per `WINDOW`.
+    pub fn note_old_sender(&self, now: Instant) {
+        let Ok(mut last) = self.old_sender.lock() else { return };
+        if last.is_none_or(|t| now.duration_since(t) >= WINDOW) {
+            *last = Some(now);
+            drop(last);
+            self.note("A computer with an older trees tried to send a file here. Update trees on that computer, then send again".into());
+        }
     }
 
     pub fn note(&self, text: String) {
@@ -259,11 +287,11 @@ fn locked(map: &HashMap<IpAddr, Strikes>, ip: IpAddr, now: Instant) -> bool {
 impl Guard {
     pub fn pair_declined(&mut self, ip: IpAddr, now: Instant) {
         self.pair_quiet.retain(|_, t| now < *t);
-        self.pair_quiet.insert(ip, now + PAIR_QUIET);
+        self.pair_quiet.insert(strike_key(ip), now + PAIR_QUIET);
     }
 
     pub fn pair_quiet(&self, ip: IpAddr, now: Instant) -> bool {
-        self.pair_quiet.get(&ip).is_some_and(|t| now < *t)
+        self.pair_quiet.get(&strike_key(ip)).is_some_and(|t| now < *t)
     }
 
     /// Locked out of everything (too many wrong keys).
@@ -694,7 +722,8 @@ fn watch_network(hub: Arc<Hub>, run: u64, ip: IpAddr, id: String) {
                 let Ok(_running) = RUNNING.lock() else { return };
                 if RUN.load(Ordering::SeqCst) == run {
                     // `tick` sees this, stops the server and looks again.
-                    hub.on.store(false, Ordering::SeqCst);
+                    hub.halt();
+                    stop_transfers(&transfers(), MOVED);
                     hub.repaint();
                 }
                 return;
@@ -846,6 +875,7 @@ pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) -> Optio
                 r.checked = Instant::now();
             }
             if !hub.on.load(Ordering::SeqCst) || (look && lan_ip() != Some(r.addr.ip())) {
+                stop_transfers(&transfers(), MOVED);
                 stop_running(&mut run, &hub);
                 *NET.lock().unwrap() = None;
                 *TRIED_AT.lock().unwrap() = None;
@@ -861,8 +891,18 @@ pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) -> Optio
     adopt
 }
 
+/// Why transfers paused when the network changed under them.
+const MOVED: &str = "the network changed";
+
+/// Pauses what is being received; Resume carries on from the part file.
+fn stop_transfers(list: &[Arc<Transfer>], why: &str) {
+    for t in list.iter().filter(|t| t.is_running()) {
+        t.stop(why);
+    }
+}
+
 fn stop_running(run: &mut Option<Running>, hub: &Hub) {
-    hub.on.store(false, Ordering::SeqCst);
+    hub.halt();
     RUN.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut p) = hub.phones.lock() {
         p.drop_codes();
@@ -873,6 +913,13 @@ fn stop_running(run: &mut Option<Running>, hub: &Hub) {
     discover::stop();
     if let Ok(mut o) = hub.offers.lock() {
         o.clear();
+    }
+    // A code from this network isn't one to say Pair to on the next.
+    if let Ok(mut p) = hub.pairing.lock() {
+        *p = None;
+    }
+    if let Ok(mut g) = hub.given.lock() {
+        g.clear();
     }
 }
 
@@ -1014,6 +1061,11 @@ pub fn transfers() -> Vec<Arc<Transfer>> {
 }
 
 pub fn resume(t: &Arc<Transfer>) {
+    // Its address means another device on another network.
+    if paused_on().is_some() {
+        hub().note("Sharing is paused on this network, so this download is too".into());
+        return;
+    }
     receive::start(t.clone(), hub(), save_unfinished);
 }
 
@@ -1059,12 +1111,16 @@ pub fn send_to(path: &Path, device_id: &str) {
     });
 }
 
+/// How often a sender asks whether the other person has pressed Pair.
+const PROVE_EVERY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
+
 /// Pair if needed, make sure it's really the paired device, then make the
-/// link and post the signed offer. Blocking.
+/// link and post the sealed offer. Blocking.
 pub fn send_flow(hub: &Hub, base: &str, dev: &Device, path: &Path) -> Result<(), String> {
     if !pair::id_ok(&dev.peer_id) {
-        return Err("it runs an older trees that can't pair; update it".into());
+        return Err(pair::UPDATE.into());
     }
+    let started = Instant::now();
     let known = hub.peers.lock().ok().and_then(|p| p.get(&dev.peer_id));
     let fresh = known.is_none();
     let peer = match known {
@@ -1077,19 +1133,24 @@ pub fn send_flow(hub: &Hub, base: &str, dev: &Device, path: &Path) -> Result<(),
             hub.peers.lock().ok().and_then(|p| p.get(&dev.peer_id)).ok_or("pairing was cancelled")?
         }
     };
-    // Right after pairing, the other person may still be comparing codes.
-    let until = Instant::now() + if fresh { pair::PAIR_TTL } else { Duration::ZERO };
-    let nonce = loop {
+    // Right after pairing, the other person may still be comparing codes: it
+    // says so for as long as its prompt is open.
+    let exchange = loop {
         match pair::challenge(hub, dev.addr, &peer) {
-            Ok(n) => break n,
-            Err(pair::ProveError::NotPaired) if Instant::now() < until => std::thread::sleep(Duration::from_secs(2)),
+            Ok(x) => break x,
+            Err(pair::ProveError::Pending) if started.elapsed() < pair::PAIR_TTL + Duration::from_secs(15) => std::thread::sleep(PROVE_EVERY),
+            Err(pair::ProveError::Pending) => return Err("it's busy pairing; try again in a couple of minutes".into()),
             Err(pair::ProveError::NotPaired) if fresh => return Err("they didn't press Pair".into()),
             Err(pair::ProveError::NotPaired) => {
-                return Err("it doesn't know this computer any more; it was paired again or reset. Forget it under Tools → Shared links and send again".into())
+                return Err("it doesn't know this computer. If trees was reset there, forget it under Tools → Shared links and send again; if not, another device may be posing as it".into())
             }
             Err(pair::ProveError::Failed(e)) => return Err(e),
         }
     };
+    // Sharing stopped, or the network changed, while waiting.
+    if !hub.on.load(Ordering::SeqCst) {
+        return Err("sharing was turned off or paused".into());
+    }
     let link = {
         let mut l = hub.links.lock().map_err(|_| "busy".to_string())?;
         l.create(path, links::DEFAULT_TTL_SECS, links::now_secs(), Some(dev.name.clone()))?
@@ -1100,7 +1161,8 @@ pub fn send_flow(hub: &Hub, base: &str, dev: &Device, path: &Path) -> Result<(),
         "size": link.size,
         "url": format!("{}/file", link_url(base, &link.token)),
     });
-    pair::post_offer(hub, dev.addr, &peer, &nonce, &body).inspect_err(|_| {
+    let sealed = pair::seal_offer(&peer, &exchange, &body).ok_or("bad pair key".to_string());
+    sealed.and_then(|s| pair::post_offer(dev.addr, &s)).inspect_err(|_| {
         if let Ok(mut l) = hub.links.lock() {
             l.revoke(&link.token);
         }
@@ -1112,8 +1174,8 @@ pub fn pairing() -> Option<PairView> {
     pair::view(&hub())
 }
 
-pub fn answer_pairing(peer_id: &str, accept: bool) {
-    pair::answer(&hub(), peer_id, accept);
+pub fn answer_pairing(seen: &PairView, accept: bool) {
+    pair::answer(&hub(), seen, accept);
 }
 
 pub fn paired() -> Vec<Peer> {
@@ -1379,8 +1441,8 @@ mod tests {
         loop {
             if let (Some(va), Some(vb)) = (pair::view(a), pair::view(b)) {
                 assert!(!va.incoming && vb.incoming);
-                pair::answer(a, &va.peer_id, accept);
-                pair::answer(b, &vb.peer_id, accept);
+                pair::answer(a, &va, accept);
+                pair::answer(b, &vb, accept);
                 return (va.code, vb.code);
             }
             assert!(Instant::now() < until, "no pairing prompt");
@@ -1389,7 +1451,7 @@ mod tests {
     }
 
     /// Review S1: Send to pairs once (same code on both screens), then
-    /// proves the device and signs the offer. The home key never goes out.
+    /// proves the device and seals the offer. The home key never goes out.
     #[test]
     fn send_to_pairs_once_and_never_sends_the_home_key() {
         let d = test_dir("pairing");
@@ -1423,12 +1485,13 @@ mod tests {
         assert_eq!(b.offers.lock().unwrap().len(), 1);
         assert!(pair::view(&a).is_none() && pair::view(&b).is_none());
 
-        // A replayed signed offer is refused.
+        // A replayed offer is refused.
         let peer = a.peers.lock().unwrap().get(&dev_b.peer_id).unwrap();
-        let nonce = pair::challenge(&a, addr_b, &peer).unwrap();
+        let exchange = pair::challenge(&a, addr_b, &peer).unwrap();
         let body = serde_json::json!({"name": "x", "size": 1, "url": format!("{base}/s/{}/file", links::new_token())});
-        pair::post_offer(&a, addr_b, &peer, &nonce, &body).unwrap();
-        assert!(pair::post_offer(&a, addr_b, &peer, &nonce, &body).is_err(), "replay");
+        let sealed = pair::seal_offer(&peer, &exchange, &body).unwrap();
+        pair::post_offer(addr_b, &sealed).unwrap();
+        assert!(pair::post_offer(addr_b, &sealed).is_err(), "replay");
 
         // Someone else announcing as the Mac mini (same id, their own server)
         // can't prove it, and gets no link.
@@ -1443,6 +1506,171 @@ mod tests {
         sa.unblock();
         sb.unblock();
         sc.unblock();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Pairs two hubs without the prompts.
+    fn pair_up(a: &Hub, b: &Hub) {
+        let key = links::new_token() + &links::new_token();
+        let id = |h: &Hub| h.peers.lock().unwrap().me();
+        a.peers.lock().unwrap().add(Peer { id: id(b), name: b.name(), key: key.clone() });
+        b.peers.lock().unwrap().add(Peer { id: id(a), name: a.name(), key });
+    }
+
+    /// A device that passes every request on to `to` and every answer back,
+    /// writing down all of it.
+    fn relay(to: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<(String, u16, String)>>>) {
+        use std::io::Read;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        let handler = move |req: &mut http::Request<'_>| {
+            let (url, mut body) = (req.url().to_string(), String::new());
+            req.body().read_to_string(&mut body).unwrap();
+            let r = match ureq::request("POST", &format!("http://{to}{url}")).send_string(&body) {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                Err(e) => panic!("{e}"),
+            };
+            let (status, answer) = (r.status(), r.into_string().unwrap());
+            l.lock().unwrap().push((url, status, format!("{body}\n{answer}")));
+            http::Response::new(status, answer.into_bytes())
+        };
+        let server = http::serve("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| true), Arc::new(handler)).unwrap();
+        let addr = server.server_addr();
+        // It lives as long as the tests.
+        std::mem::forget(server);
+        (addr, log)
+    }
+
+    /// Someone announcing the paired computer's id at their own address, and
+    /// passing everything on to the real one, gets no proof and no link.
+    #[test]
+    fn a_relaying_impostor_gets_neither_a_proof_nor_a_link() {
+        let d = test_dir("relay");
+        let (a, sa, addr_a) = test_hub(&d, "AAAAKEY234", "Desk");
+        let (b, sb, addr_b) = test_hub(&d, "BBBBKEY234", "Mac mini");
+        pair_up(&a, &b);
+        let file = d.join("clip.mp4");
+        std::fs::write(&file, b"frames").unwrap();
+        let base = format!("http://{addr_a}");
+        let (addr_m, log) = relay(addr_b);
+        assert!(send_flow(&a, &base, &device_for(&b, addr_m, "Mac mini"), &file).is_err());
+        let seen = log.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!((seen[0].0.as_str(), seen[0].1), ("/api/peer/prove", 401));
+        assert!(!seen[0].2.contains("\"proof\""), "{seen:?}");
+        assert!(a.links.lock().unwrap().live(links::now_secs()).is_empty(), "no link was made");
+        assert!(b.offers.lock().unwrap().is_empty());
+        // Straight to the real one it works.
+        send_flow(&a, &base, &device_for(&b, addr_b, "Mac mini"), &file).unwrap();
+        assert_eq!(b.offers.lock().unwrap().len(), 1);
+        sa.unblock();
+        sb.unblock();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A device in the middle that pairs with each side itself can't make the
+    /// codes match.
+    #[test]
+    fn a_device_in_the_middle_with_its_own_keys_shows_different_codes() {
+        let d = test_dir("middle");
+        let (a, sa, _) = test_hub(&d, "AAAAKEY234", "Desk");
+        let (b, sb, addr_b) = test_hub(&d, "BBBBKEY234", "Mac mini");
+        // M answers A as "Mac mini" (with its id) and pairs with B as "Desk".
+        let (m1, s1, addr_m) = test_hub(&d, "CCCCKEY234", "Mac mini");
+        let (m2, s2, _) = test_hub(&d, "DDDDKEY234", "Desk");
+        *m1.peers.lock().unwrap() = pair::Peers::with_id(&b.peers.lock().unwrap().me());
+        *m2.peers.lock().unwrap() = pair::Peers::with_id(&a.peers.lock().unwrap().me());
+        let b_id = b.peers.lock().unwrap().me();
+        pair::start_outgoing(&a, addr_m, &b_id, "Mac mini").unwrap();
+        pair::start_outgoing(&m2, addr_b, &b_id, "Mac mini").unwrap();
+        let (va, vb) = (pair::view(&a).unwrap(), pair::view(&b).unwrap());
+        assert_eq!((va.peer_id.as_str(), vb.name.as_str()), (b_id.as_str(), "Desk"));
+        assert_ne!(va.code, vb.code);
+        for s in [sa, sb, s1, s2] {
+            s.unblock();
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The second person takes their time: asking again and again meanwhile
+    /// isn't guessing.
+    #[test]
+    fn a_slow_second_person_can_still_press_pair() {
+        let d = test_dir("slow-pair");
+        let (a, sa, addr_a) = test_hub(&d, "AAAAKEY234", "Desk");
+        let (b, sb, addr_b) = test_hub(&d, "BBBBKEY234", "Mac mini");
+        let file = d.join("clip.mp4");
+        std::fs::write(&file, b"frames").unwrap();
+        let dev_b = device_for(&b, addr_b, "Mac mini");
+        let t = std::thread::spawn({
+            let a = a.clone();
+            move || send_flow(&a, &format!("http://{addr_a}"), &dev_b, &file)
+        });
+        let until = Instant::now() + Duration::from_secs(20);
+        let (va, vb) = loop {
+            if let (Some(va), Some(vb)) = (pair::view(&a), pair::view(&b)) {
+                break (va, vb);
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        pair::answer(&a, &va, true);
+        // Asking every 50 ms (in tests): far more often than MAX_FAILS.
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!t.is_finished());
+        assert!(!b.guard.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
+        pair::answer(&b, &vb, true);
+        t.join().unwrap().unwrap();
+        assert_eq!(b.offers.lock().unwrap().len(), 1);
+        sa.unblock();
+        sb.unblock();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Cancel there ends the wait here at once.
+    #[test]
+    fn a_declined_pairing_ends_the_send() {
+        let d = test_dir("declined");
+        let (a, sa, addr_a) = test_hub(&d, "AAAAKEY234", "Desk");
+        let (b, sb, addr_b) = test_hub(&d, "BBBBKEY234", "Mac mini");
+        let file = d.join("clip.mp4");
+        std::fs::write(&file, b"frames").unwrap();
+        let dev_b = device_for(&b, addr_b, "Mac mini");
+        let t = std::thread::spawn({
+            let a = a.clone();
+            move || send_flow(&a, &format!("http://{addr_a}"), &dev_b, &file)
+        });
+        let until = Instant::now() + Duration::from_secs(20);
+        while pair::view(&a).is_none() || pair::view(&b).is_none() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        pair::answer(&b, &pair::view(&b).unwrap(), false);
+        pair::answer(&a, &pair::view(&a).unwrap(), true);
+        assert!(t.join().unwrap().unwrap_err().contains("didn't press Pair"));
+        assert!(!b.guard.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
+        sa.unblock();
+        sb.unblock();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A trees that knows nothing of pairing: the message says what to do.
+    #[test]
+    fn an_older_receiver_gets_a_clear_message() {
+        let d = test_dir("old-receiver");
+        let (a, sa, addr_a) = test_hub(&d, "AAAAKEY234", "Desk");
+        let file = d.join("x.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let base = format!("http://{addr_a}");
+        for status in [401, 404, 426] {
+            let old = http::serve("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| true), Arc::new(move |_: &mut http::Request<'_>| http::Response::new(status, Vec::new()))).unwrap();
+            let mut dev = Device { id: "f".into(), name: "Old".into(), addr: old.server_addr(), fullname: "x".into(), peer_id: links::new_token() };
+            assert!(send_flow(&a, &base, &dev, &file).unwrap_err().contains("update trees on the other computer"));
+            // 0.4.0 announces no id at all.
+            dev.peer_id = String::new();
+            assert!(send_flow(&a, &base, &dev, &file).unwrap_err().contains("update trees on the other computer"));
+        }
+        sa.unblock();
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -1498,7 +1726,7 @@ mod tests {
         assert!(!t.join().unwrap());
         assert!(a.peers.lock().unwrap().list().is_empty() && b.peers.lock().unwrap().list().is_empty());
         // And that address can't pop the prompt up again right away.
-        let again = serde_json::json!({"id": a.peers.lock().unwrap().me(), "commit": pair::hex(&[1u8; 32])});
+        let again = serde_json::json!({"v": pair::VERSION, "id": a.peers.lock().unwrap().me(), "commit": pair::hex(&[1u8; 32])});
         assert_eq!(pair::on_hello(&b, &again, "127.0.0.1".parse().unwrap()).unwrap_err().0, 409);
         sa.unblock();
         sb.unblock();
@@ -1512,10 +1740,8 @@ mod tests {
         let (b, sb, _) = test_hub(&d, "BBBBKEY234", "Laptop");
         let ip: IpAddr = "192.168.1.5".parse().unwrap();
         let id = links::new_token();
-        let hello = serde_json::json!({"id": id, "name": "Evil", "commit": pair::hex(&[7u8; 32])});
+        let hello = serde_json::json!({"v": pair::VERSION, "id": id, "name": "Evil", "commit": pair::hex(&[7u8; 32])});
         pair::on_hello(&b, &hello, ip).unwrap();
-        // Someone else can't start another meanwhile.
-        assert_eq!(pair::on_hello(&b, &serde_json::json!({"id": links::new_token(), "commit": pair::hex(&[1u8; 32])}), ip).unwrap_err().0, 409);
         assert!(pair::on_reveal(&b, &serde_json::json!({"id": id, "pub": pair::hex(&[9u8; 32])}), ip).is_err());
         assert!(pair::view(&b).is_none());
         sb.unblock();

@@ -16,7 +16,7 @@
 ## Safer
 
 - **Phones get their own sign-in.** The QR code works once and expires after 5 minutes. Shared links lists the phones that are signed in, and you can remove any of them. **Phones signed in before this version need to scan again.**
-- **Computers pair first.** "Send to" asks both computers to confirm a pairing before the first transfer.
+- **Computers pair first.** "Send to" asks both computers to confirm a pairing before the first transfer. **Both computers need this version**; an older one is told to update.
 - **Sharing stays on your network.** On a network trees doesn't know, sharing pauses until you click "Share on this network too".
 - **Weak home keys no longer work.** If yours is too simple, trees tells you to make a new one.
 - **Updates need a checksum,** which is checked again right before installing.
