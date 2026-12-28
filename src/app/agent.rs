@@ -33,7 +33,9 @@ pub struct AgentUi {
     shown: Option<(u64, f64)>,
     /// Copies, moves and deletes an agent is waiting for.
     jobs: Vec<AgentJob>,
+    /// Questions about files, and the other ones (only that they were asked).
     seen: Seen,
+    asked: Seen,
     /// The person said no to this client: no new questions until then.
     no_until: std::collections::HashMap<String, f64>,
     /// Where the active tab was last frame, to tell when it moved.
@@ -54,7 +56,7 @@ struct AgentJob {
     client: String,
     job: Arc<Progress>,
     /// Which "Replace or skip?" is up, and since when.
-    asking: Option<(PathBuf, f64)>,
+    asking: Option<((PathBuf, PathBuf), f64)>,
 }
 
 pub fn folder() -> PathBuf {
@@ -127,7 +129,7 @@ impl AgentUi {
             .log_file(folder().join("changes.jsonl"))
             .wake(move || c.request_repaint())
             .build();
-        AgentUi { surface, server: None, clients: None, open: false, name: String::new(), problem: None, shown: None, jobs: Vec::new(), seen: Seen::new(), no_until: Default::default(), was_at: None, panels, layout, before: Vec::new(), save_at: None, resized: false, found: Some(found) }
+        AgentUi { surface, server: None, clients: None, open: false, name: String::new(), problem: None, shown: None, jobs: Vec::new(), seen: Seen::new(), asked: Seen::new(), no_until: Default::default(), was_at: None, panels, layout, before: Vec::new(), save_at: None, resized: false, found: Some(found) }
     }
 
     pub fn asking(&self) -> bool {
@@ -336,8 +338,9 @@ fn judge(c: &Call) -> Verdict {
 
 /// The person said yes to the files as they were. So agents change nothing
 /// while a question about files is up, nor until their last copy, move or
-/// delete has ended; and none deletes while trees is still moving files.
-fn must_wait(c: &Call, asks: &[Call], agent_jobs: bool, any_jobs: bool) -> Option<Refusal> {
+/// delete, or the person's last delete, has ended; and none deletes while
+/// trees is still moving files.
+fn must_wait(c: &Call, asks: &[Call], hold: bool, any_jobs: bool) -> Option<Refusal> {
     if !on_files(c) || c.dry_run {
         return None;
     }
@@ -345,7 +348,7 @@ fn must_wait(c: &Call, asks: &[Call], agent_jobs: bool, any_jobs: bool) -> Optio
         return Some(Refusal::new("question_open", "The user is answering a question about files. Try again after that."));
     }
     let deletes = matches!(c.command.as_str(), "recycle" | "delete_forever");
-    (agent_jobs || (deletes && any_jobs)).then_some(Refusal::new("busy", "trees is still copying, moving or deleting. Try again when running_jobs in state is 0."))
+    (hold || (deletes && any_jobs)).then_some(Refusal::new("busy", "trees is still copying, moving or deleting. Try again when running_jobs in state is 0."))
 }
 
 /// What a question was about when it was last checked: (fingerprint, how
@@ -360,7 +363,9 @@ fn note_changes(seen: &mut Seen, call: u64, now: u64, text: String) -> String {
         *s = (now, s.1 + 1);
     }
     let n = s.1;
-    while seen.len() > 200 {
+    // Far more than can come in before a question is answered and looked at
+    // again: only one about files is open at a time.
+    while seen.len() > 5000 {
         seen.pop_first();
     }
     match n {
@@ -400,18 +405,29 @@ impl Host for Hands<'_> {
 
     fn check(&mut self, c: &Call) -> Verdict {
         let asks: Vec<Call> = self.0.agent.surface.asks().into_iter().map(|a| a.call).collect();
-        let running = self.0.jobs.iter().any(|j| !j.finished.load(std::sync::atomic::Ordering::Acquire));
-        if let Some(r) = must_wait(c, &asks, !self.0.agent.jobs.is_empty(), running) {
+        let running = |deletes: bool| self.0.jobs.iter().any(|j| !j.finished.load(std::sync::atomic::Ordering::Acquire) && (!deletes || matches!(j.kind, OpKind::Recycle | OpKind::Delete)));
+        // The person's own deletes count like an agent's, from the question on.
+        let hold = !self.0.agent.jobs.is_empty() || self.0.confirm.is_some() || running(true);
+        if let Some(r) = must_wait(c, &asks, hold, running(false)) {
             return Verdict::Refuse(r);
         }
         let v = self.look(c);
         let (now, ui) = (self.0.now, &self.0.agent);
-        if matches!(v, Verdict::Ask(_)) && !c.dry_run && !ui.seen.contains_key(&c.id) && ui.no_until.get(&c.client).is_some_and(|t| now < *t) {
+        if matches!(v, Verdict::Ask(_)) && !c.dry_run && !ui.seen.contains_key(&c.id) && !ui.asked.contains_key(&c.id) && ui.no_until.get(&c.client).is_some_and(|t| now < *t) {
             return Verdict::Refuse(Refusal::new("said_no", "The user just said no to something. Wait half a minute before asking for anything else."));
         }
         match v {
             Verdict::Ask(Some(text)) if !c.dry_run => {
-                let from = if on_files(c) { call_paths(c).map(|p| p.0).unwrap_or_default() } else { Vec::new() };
+                if !on_files(c) {
+                    // Kept apart: any number of these can't push out a question about files.
+                    return Verdict::Ask(Some(note_changes(&mut self.0.agent.asked, c.id, 0, text)));
+                }
+                if c.command == "undo" {
+                    // Another change to undo on top: that's another question.
+                    let n = self.0.undo.len() as u64;
+                    return Verdict::Ask(Some(note_changes(&mut self.0.agent.seen, c.id, n, text)));
+                }
+                let from = call_paths(c).map(|p| p.0).unwrap_or_default();
                 // Not on other computers: nothing looks there before the yes.
                 let now = if from.iter().any(|p| elsewhere(p)) { 0 } else { fingerprint(&from) };
                 Verdict::Ask(Some(note_changes(&mut self.0.agent.seen, c.id, now, text)))
@@ -823,11 +839,11 @@ impl App {
 
     /// Who started a job that asks "Replace or skip?", if an agent did, and
     /// whether the question has been up long enough to be answered.
-    pub(super) fn agent_conflict(&mut self, job: &Arc<Progress>, about: &Path, focused: bool) -> Option<(String, bool)> {
+    pub(super) fn agent_conflict(&mut self, job: &Arc<Progress>, about: &(PathBuf, PathBuf), focused: bool) -> Option<(String, bool)> {
         let now = self.now;
         let j = self.agent.jobs.iter_mut().find(|j| Arc::ptr_eq(&j.job, job))?;
-        if !focused || j.asking.as_ref().is_none_or(|a| a.0 != about) {
-            j.asking = Some((about.to_path_buf(), now));
+        if !focused || j.asking.as_ref().is_none_or(|a| a.0 != *about) {
+            j.asking = Some((about.clone(), now));
         }
         Some((j.client.clone(), j.asking.as_ref().is_some_and(|a| now - a.1 >= READ_FIRST)))
     }
@@ -1168,6 +1184,9 @@ mod tests {
         let then = (ask(&file, 1), ask(&folder, 2));
         assert!(then.0 != first.0 && then.1 != first.1, "{then:?}");
         assert_eq!(then.0, ask(&file, 1), "asked once more, not forever");
+        // However much else is asked in between, the change isn't forgotten.
+        (10..1000).for_each(|id| drop(ask(&[], id)));
+        assert_eq!(then.0, ask(&file, 1));
         let v = judge(&call("copy_to", json!({"paths": [d.join("in/x").display().to_string()], "folder": d.join("out").display().to_string()}), false));
         assert!(matches!(&v, Verdict::Ask(Some(t)) if t.contains("combined")), "{v:?}");
         let _ = std::fs::remove_dir_all(&d);

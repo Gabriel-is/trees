@@ -2141,7 +2141,7 @@ impl App {
             let for_good = j.replace_is_permanent();
             // An agent's comes up unexpected: a click meant for something
             // else mustn't land on it.
-            let agent = self.agent_conflict(&j, &dst, ctx.input(|i| i.focused));
+            let agent = self.agent_conflict(&j, &(src.clone(), dst.clone()), ctx.input(|i| i.focused));
             let ready = agent.as_ref().is_none_or(|a| a.1);
             if !ready {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));

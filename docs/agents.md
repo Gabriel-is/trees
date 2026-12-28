@@ -31,7 +31,7 @@ trees has to be running. In a plain terminal, add `| more` to see the output.
 - Anything on another computer (`\\server\...`).
 - Undoing the last file change, since it may be yours.
 
-The question shows every file it's about (for undo, what is undone). While it's up, and until an agent's last copy, move or delete has ended, agents can't change any other files. If the files change anyway before you answer, you're asked again; trees can't check that on another computer, or past the first 5,000 items. No answer in 5 minutes means no. After a no, that agent can't ask for anything else for half a minute.
+The question shows every file it's about (for undo, what is undone). While it's up, and until an agent's last copy, move or delete has ended, agents can't change any other files. If the files change anyway before you answer, you're asked again; trees can't check that on another computer, or past the first 5,000 items. Each trees window keeps to this on its own, so use one window with agents for now. No answer in 5 minutes means no. After a no, that agent can't ask for anything else for half a minute.
 
 Other copies and moves run without asking. If a file's name is taken, trees asks you, as always, and says an agent started it.
 
