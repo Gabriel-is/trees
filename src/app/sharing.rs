@@ -256,9 +256,11 @@ impl App {
         share::send_to(path, device);
     }
 
-    /// Whether the question `what` has been in front long enough to be answered.
+    /// Whether the question `what` has been in front long enough to be
+    /// answered. trees' own questions go first: one Escape mustn't answer two.
     fn up_long_enough(&mut self, what: &str, ctx: &egui::Context) -> bool {
-        if !ctx.input(|i| i.focused) || self.share.up.as_ref().is_none_or(|u| u.0 != what) {
+        let behind = self.confirm.is_some() || self.quit == super::Quit::Asking;
+        if behind || !ctx.input(|i| i.focused) || self.share.up.as_ref().is_none_or(|u| u.0 != what) {
             self.share.up = Some((what.to_string(), self.now));
         }
         let ready = self.share.up.as_ref().is_some_and(|u| self.now - u.1 >= READ_FIRST);

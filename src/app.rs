@@ -184,6 +184,12 @@ impl Undos {
         self.list.iter().any(|u| u.0 == id)
     }
 
+    /// Whether a later change was to the same items as this one.
+    pub fn covered(&self, id: u64) -> bool {
+        let Some(i) = self.list.iter().position(|u| u.0 == id) else { return false };
+        self.list[i + 1..].iter().any(|later| self.list[i].1.meets(&later.1))
+    }
+
     /// Takes the change with this number, or the latest.
     pub fn take(&mut self, id: Option<u64>) -> Option<Undo> {
         let i = match id {
@@ -1040,6 +1046,10 @@ impl App {
             }
             Action::UndoToast(b) => {
                 let u = match b {
+                    ToastButton::Undo(id) if self.undo.covered(id) => {
+                        self.toast("Those files were changed again since. Undo the later change first (Ctrl+Z).");
+                        return;
+                    }
                     ToastButton::Undo(id) => self.undo.take(Some(id)),
                     ToastButton::TryAgain(u) => Some(u),
                 };
@@ -2748,7 +2758,12 @@ mod close_tests {
         assert!(u.take(Some(a)).is_none(), "only once");
         assert_eq!(u.take(None).unwrap().label(), "Undo new b");
         assert!(u.take(None).is_none() && u.last().is_none());
-        assert!(u.push(Undo::Created("c".into())) > b, "numbers aren't used twice");
+        let c = u.push(Undo::Created("c".into()));
+        assert!(c > b, "numbers aren't used twice");
+        let again = u.push(Undo::Recycled(vec!["c".into()]));
+        assert!(u.covered(c) && !u.covered(again));
+        u.take(None);
+        assert!(!u.covered(c), "its turn once the later one is undone");
     }
 
     #[test]

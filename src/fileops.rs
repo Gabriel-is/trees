@@ -1120,6 +1120,26 @@ impl Undo {
         }
     }
 
+    fn paths(&self) -> Vec<&Path> {
+        match self {
+            Undo::Renamed { from, to } => vec![from, to],
+            Undo::Transferred { steps, .. } => steps.iter().flat_map(|s| [s.from.as_path(), s.to.as_path()]).collect(),
+            Undo::Created(p) => vec![p],
+            Undo::Recycled(v) => v.iter().map(PathBuf::as_path).collect(),
+        }
+    }
+
+    /// Whether the other change was to some of the same items, or to
+    /// something inside or around them. The earlier of the two then can't be
+    /// undone first: its paths may name something else by now.
+    pub fn meets(&self, other: &Undo) -> bool {
+        let inside = |a: &Undo, b: &Undo| {
+            let around: HashSet<String> = b.paths().into_iter().map(path_key).collect();
+            a.paths().into_iter().any(|p| p.ancestors().any(|x| around.contains(&path_key(x))))
+        };
+        inside(self, other) || inside(other, self)
+    }
+
     /// The undo entry for a finished job, if it can be undone.
     pub fn for_job(p: &Progress) -> Option<Undo> {
         match p.kind {
@@ -1940,6 +1960,21 @@ mod tests {
         // Nothing left to undo: no second try.
         assert!(Undo::Created(d.join("gone")).left().is_none());
         done(&d);
+    }
+
+    #[test]
+    fn changes_to_the_same_files_are_told_apart() {
+        let gone = |p: &str| Undo::Recycled(vec![p.into()]);
+        let moved = |from: &str, to: &str| {
+            let step = Step { from: from.into(), to: to.into(), arrived: true, replaced: false, pick: None };
+            Undo::Transferred { moved: true, steps: vec![step], kept: Vec::new() }
+        };
+        assert!(gone("/x/a.txt").meets(&gone("/x/a.txt")));
+        assert!(!gone("/x/a.txt").meets(&gone("/x/b.txt")));
+        assert!(!gone("/x/a").meets(&gone("/x/ab")), "only a longer name");
+        assert!(moved("/x/f", "/y/f").meets(&Undo::Renamed { from: "/y/f".into(), to: "/y/g".into() }));
+        assert!(moved("/x/f", "/y/f").meets(&gone("/y")), "the folder around it");
+        assert!(gone("/y").meets(&moved("/x/f", "/y/f")));
     }
 
     #[test]

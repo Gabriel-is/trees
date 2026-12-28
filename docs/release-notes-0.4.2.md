@@ -2,13 +2,13 @@
 
 ## New
 
-- **Agent access.** You can let Claude Code and other agents use trees on this computer: look around, search, copy, move and rename. It's off until you turn it on, and you choose what each agent may do. Deleting, opening files and anything in system folders asks you first. See [docs/agents.md](https://github.com/Gabriel-is/trees/blob/v0.4.2/docs/agents.md).
+- **Agent access.** You can let Claude Code and other agents use trees on this computer: look around, search, copy, move and rename. It's off until you turn it on, and you choose what each agent may do. Deleting, opening files and changing anything in system folders asks you first. See [docs/agents.md](https://github.com/Gabriel-is/trees/blob/v0.4.2/docs/agents.md).
 - **Movable panels.** Drag a side panel by its top edge to the other side of the window, or move the toolbar and status bar to the top or bottom. "Put everything back" restores the usual layout.
 
 ## Undo
 
 - Undoing a big copy or move no longer freezes the window.
-- **Undo** on a message now undoes the change that message is about, even if you've done something else since.
+- **Undo** on a message now undoes the change that message is about, even if you've changed other files since. If the same files were changed again, trees asks you to undo that first.
 - When a simple undo fails, for example because the file is in use, you can press **Try again**.
 - If moving files to the Recycle Bin stops partway, you can undo the part that worked.
 - Undoing a rename that only changed capital letters works.

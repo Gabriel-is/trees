@@ -926,7 +926,7 @@ impl App {
                 self.agent.problem = None;
                 self.save_soon();
             }
-            ui.label(RichText::new("Agents you allow can look around, search, copy, move and rename. Deleting, opening files and anything in system folders asks you first. Sharing and this window are always yours alone.").color(th.text_weak));
+            ui.label(RichText::new("Agents you allow can look around, search, copy, move and rename. Deleting, opening files and changing anything in system folders asks you first. Sharing and this window are always yours alone.").color(th.text_weak));
             if let Some(p) = &self.agent.problem {
                 ui.label(RichText::new(p).color(th.warn));
             }
