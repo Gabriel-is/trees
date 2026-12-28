@@ -22,7 +22,13 @@ pub struct ShareUi {
     hidden: Vec<String>,
     /// Free space in Downloads, worked out once per offer shown.
     free_for: Option<(String, Option<u64>)>,
+    /// The question on screen and since when (it came up unasked).
+    up: Option<(String, f64)>,
 }
+
+/// A question from another device takes no yes before it has been up this
+/// long: a click or key meant for something else mustn't land on it.
+const READ_FIRST: f64 = 0.8;
 
 /// `bytes` / `total` as "1.2 GB of 4.0 GB".
 fn progress_text(got: u64, total: u64) -> String {
@@ -250,7 +256,22 @@ impl App {
         share::send_to(path, device);
     }
 
+    /// Whether the question `what` has been in front long enough to be answered.
+    fn up_long_enough(&mut self, what: &str, ctx: &egui::Context) -> bool {
+        if !ctx.input(|i| i.focused) || self.share.up.as_ref().is_none_or(|u| u.0 != what) {
+            self.share.up = Some((what.to_string(), self.now));
+        }
+        let ready = self.share.up.as_ref().is_some_and(|u| self.now - u.1 >= READ_FIRST);
+        if !ready {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        ready
+    }
+
     pub(super) fn share_windows(&mut self, ctx: &egui::Context) {
+        if share::pairing().is_none() && share::first_offer().is_none() {
+            self.share.up = None;
+        }
         self.pair_prompt(ctx);
         self.offer_prompt(ctx);
         if self.share.links_open {
@@ -266,6 +287,7 @@ impl App {
     fn pair_prompt(&mut self, ctx: &egui::Context) {
         let Some(p) = share::pairing() else { return };
         let th = self.theme;
+        let ready = self.up_long_enough(&p.code, ctx);
         let mut answer = None;
         modal(ctx, &th, "share-pair", |ui| {
             ui.heading(if p.incoming { format!("Pair with {}?", p.name) } else { format!("Pairing with {}", p.name) });
@@ -274,12 +296,16 @@ impl App {
             ui.label(RichText::new(&p.code).monospace().size(28.0).strong().color(th.text));
             ui.add_space(6.0);
             ui.label(RichText::new("If the codes differ, press Cancel: another device is pretending to be it.").color(th.text_weak));
+            if p.again && p.incoming {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("You're already paired with {}. Pairing again replaces that, which is only needed if trees was reset there.", p.name)).color(th.warn));
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("Pair").color(Color32::WHITE)).fill(th.accent)).clicked() {
+                if ui.add_enabled(ready, egui::Button::new(RichText::new("Pair").color(Color32::WHITE)).fill(th.accent)).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button("Cancel").clicked() || (ready && ui.input(|i| i.key_pressed(Key::Escape))) {
                     answer = Some(false);
                 }
             });
@@ -299,6 +325,8 @@ impl App {
         }
         let free = self.share.free_for.as_ref().and_then(|f| f.1);
         let fits = free.is_none_or(|f| f > o.size);
+        // One question at a time: the pairing one is on top.
+        let ready = share::pairing().is_none() && self.up_long_enough(&o.id, ctx);
         let mut answer = None;
         modal(ctx, &th, "share-offer", |ui| {
             ui.heading(format!("{} wants to send you a file", o.from));
@@ -312,10 +340,10 @@ impl App {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(fits, egui::Button::new(RichText::new("Accept").color(Color32::WHITE)).fill(th.accent)).clicked() {
+                if ui.add_enabled(fits && ready, egui::Button::new(RichText::new("Accept").color(Color32::WHITE)).fill(th.accent)).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Decline").clicked() {
+                if ui.button("Decline").clicked() || (ready && ui.input(|i| i.key_pressed(Key::Escape))) {
                     answer = Some(false);
                 }
             });

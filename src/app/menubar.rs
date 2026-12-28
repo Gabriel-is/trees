@@ -117,8 +117,8 @@ impl App {
                 }
             });
             ui.menu_button("Edit", |ui| {
-                let undo = self.undo.last().map(|u| u.label()).unwrap_or_else(|| "Undo".into());
-                if item(ui, !self.undo.is_empty(), &undo, "Ctrl+Z") {
+                let undo = self.undo.last().map(|u| u.1.label()).unwrap_or_else(|| "Undo".into());
+                if item(ui, self.undo.last().is_some(), &undo, "Ctrl+Z") {
                     self.actions.push(Action::Undo);
                 }
                 ui.separator();

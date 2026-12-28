@@ -285,7 +285,10 @@ impl App {
         let mut chosen: Option<String> = None;
         let mut flip_scope = false;
         let pick = self.sui.pick;
-        let area = egui::Area::new(id.with("hints")).order(egui::Order::Foreground).fixed_pos(egui::pos2(x, resp.rect.bottom() + 4.0)).show(ctx, |ui| {
+        // Above the box when the toolbar is at the bottom of the window.
+        let above = resp.rect.center().y > screen.center().y;
+        let (at, corner) = if above { (resp.rect.top() - 4.0, egui::Align2::LEFT_BOTTOM) } else { (resp.rect.bottom() + 4.0, egui::Align2::LEFT_TOP) };
+        let area = egui::Area::new(id.with("hints")).order(egui::Order::Foreground).pivot(corner).fixed_pos(egui::pos2(x, at)).show(ctx, |ui| {
             egui::Frame::popup(&ctx.style()).fill(th.card).corner_radius(10).inner_margin(8).show(ui, |ui| {
                 ui.set_width(w - 16.0);
                 if in_folder {

@@ -153,21 +153,23 @@ impl Hub {
         }
     }
 
-    /// Free space on the Downloads drive.
-    pub fn free(&self) -> u64 {
+    /// Free space on the Downloads drive, if it can be told (not for a
+    /// folder on another computer).
+    pub fn free(&self) -> Option<u64> {
         #[cfg(test)]
         if let Some(f) = self.fake_free.lock().ok().and_then(|f| *f) {
-            return f;
+            return Some(f);
         }
-        free_space(&self.downloads).unwrap_or(0)
+        free_space(&self.downloads)
     }
 
     /// Holds `len` bytes on the Downloads drive if they fit next to what's
     /// already held (leaving `UPLOAD_RESERVE` free).
     pub fn reserve(&self, len: u64) -> Option<Reservation<'_>> {
         let mut r = self.reserved.lock().ok()?;
-        let free = self.free();
-        if !upload_fits(len.checked_add(*r)?, free) {
+        let all = len.checked_add(*r)?;
+        // Unknown: try it. A full drive then fails the write.
+        if self.free().is_some_and(|free| !upload_fits(all, free)) {
             return None;
         }
         *r += len;
@@ -514,24 +516,37 @@ pub fn safe_name(raw: &str) -> String {
     if s.is_empty() { "file".into() } else { s }
 }
 
-/// Longest name kept from another device, in characters.
+/// Longest name kept from another device, as Windows counts (UTF-16 units: an
+/// emoji is two). It takes 255, and trees adds an ending while receiving.
 pub const MAX_NAME_CHARS: usize = 180;
 
-/// `name` cut to `max` characters, keeping a short extension (`.mp4`) so
+fn units(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// The start of `s`, at most `max` UTF-16 units, no character cut in two.
+fn first_units(s: &str, max: usize) -> &str {
+    let mut n = 0;
+    let end = s.char_indices().find(|(_, c)| {
+        n += c.len_utf16();
+        n > max
+    });
+    &s[..end.map_or(s.len(), |(i, _)| i)]
+}
+
+/// `name` cut to `max` UTF-16 units, keeping a short extension (`.mp4`) so
 /// Windows still knows what the file is.
 pub fn shorten_keeping_ext(name: &str, max: usize) -> String {
-    if name.chars().count() <= max {
+    if units(name) <= max {
         return name.to_string();
     }
     let ext = name.rsplit_once('.').filter(|(stem, ext)| !stem.is_empty() && (1..=16).contains(&ext.chars().count()) && !ext.contains(' '));
     match ext {
-        Some((stem, ext)) if ext.chars().count() + 2 <= max => {
-            let keep = max - ext.chars().count() - 1;
-            let stem: String = stem.chars().take(keep).collect();
-            let stem = stem.trim_end_matches(['.', ' ']);
+        Some((stem, ext)) if units(ext) + 2 <= max => {
+            let stem = first_units(stem, max - units(ext) - 1).trim_end_matches(['.', ' ']);
             if stem.is_empty() { ext.to_string() } else { format!("{stem}.{ext}") }
         }
-        _ => name.chars().take(max).collect::<String>().trim_end_matches(['.', ' ']).to_string(),
+        _ => first_units(name, max).trim_end_matches(['.', ' ']).to_string(),
     }
 }
 
@@ -1267,6 +1282,9 @@ mod tests {
         let s = shorten_keeping_ext(&format!("{}  .   .pdf", "a".repeat(10)), 16);
         assert_eq!(s, "aaaaaaaaaa.pdf");
         assert_eq!(shorten_keeping_ext("short.txt", 180), "short.txt");
+        // Windows counts an emoji as two, and none is cut in half.
+        let s = safe_name(&format!("{}.mp4", "\u{1F600}".repeat(200)));
+        assert_eq!(s, format!("{}.mp4", "\u{1F600}".repeat(88)));
     }
 
     #[test]
@@ -1447,8 +1465,9 @@ mod tests {
         loop {
             if let (Some(va), Some(vb)) = (pair::view(a), pair::view(b)) {
                 assert!(!va.incoming && vb.incoming);
-                pair::answer(a, &va, accept);
+                // B first: a cancel by A takes B's prompt away.
                 pair::answer(b, &vb, accept);
+                pair::answer(a, &va, accept);
                 return (va.code, vb.code);
             }
             assert!(Instant::now() < until, "no pairing prompt");
@@ -1512,6 +1531,34 @@ mod tests {
         sa.unblock();
         sb.unblock();
         sc.unblock();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn cancelling_a_pairing_takes_the_prompt_off_the_other_screen() {
+        let d = test_dir("cancel");
+        let (a, sa, _) = test_hub(&d, "AAAAKEY234", "Desk");
+        let (b, sb, addr_b) = test_hub(&d, "BBBBKEY234", "Mac mini");
+        let b_id = b.peers.lock().unwrap().me();
+        pair::start_outgoing(&a, addr_b, &b_id, "Mac mini").unwrap();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let id = a.peers.lock().unwrap().me();
+        // Nobody without the pairing's key can.
+        let forged = serde_json::json!({"id": id, "sig": "00".repeat(32)});
+        assert_eq!(pair::on_cancel(&b, &forged, ip).unwrap_err().0, 400);
+        assert!(!pair::view(&b).unwrap().again);
+        pair::answer(&a, &pair::view(&a).unwrap(), false);
+        let until = Instant::now() + Duration::from_secs(20);
+        while pair::view(&b).is_some() {
+            assert!(Instant::now() < until, "B still asks");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A can try again at once, and B says if it knows A already.
+        b.peers.lock().unwrap().add(Peer { id, name: "Desk".into(), key: "00".repeat(32) });
+        pair::start_outgoing(&a, addr_b, &b_id, "Mac mini").unwrap();
+        assert!(pair::view(&b).unwrap().again);
+        sa.unblock();
+        sb.unblock();
         std::fs::remove_dir_all(&d).ok();
     }
 

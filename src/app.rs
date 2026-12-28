@@ -95,6 +95,8 @@ pub enum Action {
     Cut,
     Paste,
     Undo,
+    /// A toast's button.
+    UndoToast(ToastButton),
     NewFolder,
     NewTextFile,
     Properties(Vec<PathBuf>),
@@ -147,7 +149,49 @@ pub struct InfoCard {
 pub struct Toast {
     pub text: String,
     pub until: f64,
-    pub undo: bool,
+    pub button: Option<ToastButton>,
+}
+
+/// What a toast's button does.
+#[derive(Clone)]
+pub enum ToastButton {
+    /// Undo the change the toast is about, whatever came after it.
+    Undo(u64),
+    /// An undo that didn't work.
+    TryAgain(Undo),
+}
+
+/// Changes that can be undone, the latest last. Each has a number, so a
+/// toast undoes its own.
+#[derive(Default)]
+pub struct Undos {
+    list: Vec<(u64, Undo)>,
+    count: u64,
+}
+
+impl Undos {
+    pub fn push(&mut self, u: Undo) -> u64 {
+        self.count += 1;
+        self.list.push((self.count, u));
+        self.count
+    }
+
+    pub fn last(&self) -> Option<&(u64, Undo)> {
+        self.list.last()
+    }
+
+    pub fn has(&self, id: u64) -> bool {
+        self.list.iter().any(|u| u.0 == id)
+    }
+
+    /// Takes the change with this number, or the latest.
+    pub fn take(&mut self, id: Option<u64>) -> Option<Undo> {
+        let i = match id {
+            Some(id) => self.list.iter().position(|u| u.0 == id)?,
+            None => self.list.len().checked_sub(1)?,
+        };
+        Some(self.list.remove(i).1)
+    }
 }
 
 pub struct App {
@@ -178,7 +222,7 @@ pub struct App {
     quit: Quit,
     pub clip: Option<(Vec<PathBuf>, bool)>,
     pub jobs: Vec<Arc<Progress>>,
-    pub undo: Vec<Undo>,
+    pub undo: Undos,
     pub toasts: Vec<Toast>,
     pub confirm: Option<Confirm>,
     pub info: Option<InfoCard>,
@@ -359,7 +403,7 @@ impl App {
             quit: Quit::No,
             clip: None,
             jobs: Vec::new(),
-            undo: Vec::new(),
+            undo: Undos::default(),
             toasts: Vec::new(),
             confirm: None,
             info: None,
@@ -452,7 +496,7 @@ impl App {
         // settings.json had values this build couldn't read: say so once
         // (longer than a normal toast: it names the backup copy).
         if let Some(p) = crate::settings::LOAD_PROBLEM.lock().ok().and_then(|mut g| g.take()) {
-            app.toasts.push(Toast { text: p, until: 12.0, undo: false });
+            app.toasts.push(Toast { text: p, until: 12.0, button: None });
         }
         app
     }
@@ -473,11 +517,22 @@ impl App {
         // Long messages stay up long enough to read.
         let text = text.into();
         let secs = (text.chars().count() as f64 * 0.06).clamp(4.0, 15.0);
-        self.toasts.push(Toast { text, until: self.now + secs, undo: false });
+        self.toasts.push(Toast { text, until: self.now + secs, button: None });
     }
 
-    fn toast_undo(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast { text: text.into(), until: self.now + 6.0, undo: true });
+    fn toast_undo(&mut self, text: impl Into<String>, id: u64) {
+        self.toasts.push(Toast { text: text.into(), until: self.now + 6.0, button: Some(ToastButton::Undo(id)) });
+    }
+
+    /// Undo on a worker: a big folder or a slow drive mustn't freeze the window.
+    fn start_undo(&mut self, u: Undo) -> Arc<Progress> {
+        let running = self.jobs.iter().filter(|j| j.kind == OpKind::Undo).cloned().collect();
+        let j = fileops::start_undo(u, running);
+        self.jobs.push(j.clone());
+        // No button for a change that's being undone already.
+        let undo = &self.undo;
+        self.toasts.retain(|t| !matches!(t.button, Some(ToastButton::Undo(id)) if !undo.has(id)));
+        j
     }
 
     /// Media details for the pane and info card, probed once per file.
@@ -623,10 +678,10 @@ impl App {
                     OpKind::Copy => format!("Copied {n} item{}", if n == 1 { "" } else { "s" }),
                     OpKind::Move => format!("Moved {n} item{}", if n == 1 { "" } else { "s" }),
                     OpKind::Recycle => format!("Moved {n} item{} to the Recycle Bin", if n == 1 { "" } else { "s" }),
-                    OpKind::Delete => String::new(),
+                    OpKind::Delete | OpKind::Undo => String::new(),
                 };
-                self.undo.push(u);
-                self.toast_undo(msg);
+                let id = self.undo.push(u);
+                self.toast_undo(msg, id);
             } else if j.replaced_for_good.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                 // Everything was replaced for good: done, but nothing to undo.
                 self.toast(if j.kind == OpKind::Move { "Moved; the old items were replaced permanently" } else { "Copied; the old items were replaced permanently" });
@@ -642,7 +697,21 @@ impl App {
             if j.kind == OpKind::Move && self.clip.as_ref().is_some_and(|c| c.1) {
                 self.clip = None;
             }
-            if let Some(e) = errors.first() {
+            if j.kind == OpKind::Undo {
+                let what = j.current.lock().unwrap().clone();
+                match errors.first() {
+                    Some(e) => {
+                        let again = j.again.lock().unwrap().take();
+                        self.toast(format!("Couldn't undo: {e}"));
+                        if let (Some(u), Some(t)) = (again, self.toasts.last_mut()) {
+                            t.button = Some(ToastButton::TryAgain(u));
+                            t.until += 6.0;
+                        }
+                    }
+                    None if j.cancel.load(std::sync::atomic::Ordering::Relaxed) && j.done.lock().unwrap().is_empty() => {}
+                    None => self.toast(format!("{what}: done")),
+                }
+            } else if let Some(e) = errors.first() {
                 let more = if errors.len() > 1 { format!(" (and {} more)", errors.len() - 1) } else { String::new() };
                 self.toast(format!("{e}{more}"));
             }
@@ -965,16 +1034,17 @@ impl App {
                 self.jobs.push(fileops::start(if cut { OpKind::Move } else { OpKind::Copy }, paths, Some(dir)));
             }
             Action::Undo => {
-                if let Some(u) = self.undo.pop() {
-                    let label = u.label();
-                    match u.apply() {
-                        Ok(()) => self.toast(format!("{label}: done")),
-                        Err(e) => self.toast(format!("Couldn't undo: {e:#}")),
-                    }
-                    let now = self.now;
-                    for t in &mut self.tabs {
-                        t.dirty_since.get_or_insert(now);
-                    }
+                if let Some(u) = self.undo.take(None) {
+                    self.start_undo(u);
+                }
+            }
+            Action::UndoToast(b) => {
+                let u = match b {
+                    ToastButton::Undo(id) => self.undo.take(Some(id)),
+                    ToastButton::TryAgain(u) => Some(u),
+                };
+                if let Some(u) = u {
+                    self.start_undo(u);
                 }
             }
             Action::NewFolder | Action::NewTextFile => {
@@ -2069,6 +2139,12 @@ impl App {
                 for j in self.jobs.clone() {
                     let f = j.fraction();
                     let cur = j.current.lock().unwrap().clone();
+                    if j.kind == OpKind::Undo {
+                        // Halfway undone would be worse than done: no Cancel.
+                        ui.label(RichText::new(format!("{}…", truncate(&cur, 48))).color(th.text_weak).small());
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        continue;
+                    }
                     if ui.small_button("Cancel").clicked() {
                         j.request_cancel();
                     }
@@ -2089,6 +2165,11 @@ impl App {
     fn closing(&mut self, ctx: &egui::Context) {
         let wants = ctx.input(|i| i.viewport().close_requested());
         let (next, act) = close_step(self.quit, wants, !self.jobs.is_empty());
+        if self.quit == Quit::Asking && next == Quit::No && !wants {
+            // The work ended while the question was up, so trees stays open:
+            // a later close mustn't start it again for the update.
+            crate::update::dont_restart();
+        }
         self.quit = next;
         match act {
             CloseAct::Nothing => {}
@@ -2258,23 +2339,25 @@ impl App {
         }
         // Toasts, bottom center.
         if !self.toasts.is_empty() {
-            let mut undo_clicked = false;
+            let mut clicked = None;
             egui::Area::new(egui::Id::new("toasts")).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -44.0)).order(egui::Order::Foreground).show(ctx, |ui| {
-                for t in &self.toasts {
+                for (i, t) in self.toasts.iter().enumerate() {
                     egui::Frame::new().fill(if th.dark { Color32::from_rgb(58, 58, 62) } else { Color32::from_rgb(40, 40, 44) }).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 9)).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&t.text).color(Color32::WHITE));
-                            if t.undo && ui.add(egui::Button::new(RichText::new("Undo").color(th.accent)).frame(false)).clicked() {
-                                undo_clicked = true;
+                            if let Some(b) = &t.button {
+                                let label = if matches!(b, ToastButton::Undo(_)) { "Undo" } else { "Try again" };
+                                if ui.add(egui::Button::new(RichText::new(label).color(th.accent)).frame(false)).clicked() {
+                                    clicked = Some(i);
+                                }
                             }
                         });
                     });
                     ui.add_space(4.0);
                 }
             });
-            if undo_clicked {
-                self.toasts.retain(|t| !t.undo);
-                self.actions.push(Action::Undo);
+            if let Some(b) = clicked.and_then(|i| self.toasts.remove(i).button) {
+                self.actions.push(Action::UndoToast(b));
             }
         }
     }
@@ -2654,6 +2737,19 @@ fn close_step(q: Quit, wants: bool, working: bool) -> (Quit, CloseAct) {
 #[cfg(test)]
 mod close_tests {
     use super::*;
+
+    #[test]
+    fn a_toast_undoes_its_own_change() {
+        let mut u = Undos::default();
+        let a = u.push(Undo::Created("a".into()));
+        let b = u.push(Undo::Created("b".into()));
+        assert_eq!(u.take(Some(a)).unwrap().label(), "Undo new a");
+        assert!(!u.has(a) && u.has(b));
+        assert!(u.take(Some(a)).is_none(), "only once");
+        assert_eq!(u.take(None).unwrap().label(), "Undo new b");
+        assert!(u.take(None).is_none() && u.last().is_none());
+        assert!(u.push(Undo::Created("c".into())) > b, "numbers aren't used twice");
+    }
 
     #[test]
     fn closing_waits_for_file_jobs() {

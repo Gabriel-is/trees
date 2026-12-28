@@ -208,7 +208,7 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
     // Other trees: pairing, proving a pairing and sealed offers. No home key
     // (that's the point), each checked against what this trees holds.
     let method = req.method().clone();
-    let for_trees = matches!(route.as_str(), "/api/pair/hello" | "/api/pair/reveal" | "/api/peer/prove" | "/api/offer");
+    let for_trees = matches!(route.as_str(), "/api/pair/hello" | "/api/pair/reveal" | "/api/pair/cancel" | "/api/peer/prove" | "/api/offer");
     if for_trees && req.header("Origin").is_some() {
         // A web page in someone's browser, not a trees: no prompt here, and no
         // strike against whoever has the page open.
@@ -226,6 +226,13 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
             let args = small_json(req);
             return match pair::on_reveal(hub, &args, ip) {
                 Ok(v) => json_reply(200, v),
+                Err(e) => refused(hub, ip, e),
+            };
+        }
+        (Method::Post, "/api/pair/cancel") => {
+            let args = small_json(req);
+            return match pair::on_cancel(hub, &args, ip) {
+                Ok(()) => json_reply(200, json!({"ok": true})),
                 Err(e) => refused(hub, ip, e),
             };
         }
@@ -298,6 +305,11 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
             // A phone that was signed out while its page was open: not a
             // guess (its token is 128 random bits).
             return json_reply(401, json!({"error": "signed out: scan the code again"}));
+        }
+        if req.header(KEY_HEADER).is_none() && cookie(req, OLD_COOKIE).is_none() {
+            // No key at all isn't a wrong one: an address typed in a browser,
+            // or a web page somewhere trying its visitors' network.
+            return json_reply(401, json!({"error": "home key needed"}));
         }
         fail(hub, ip);
         // Slow down guessing.
@@ -687,6 +699,11 @@ mod tests {
         dead(crate::share::MAX_LINK_MISSES);
         assert!(matches!(ureq::get(&format!("{base}/s/{}/file", good.token)).call(), Err(ureq::Error::Status(429, _))));
         assert_eq!(ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "TESTKEY234").call().unwrap().status(), 200);
+        // No key at all isn't a guess.
+        for _ in 0..crate::share::MAX_FAILS * 2 {
+            assert_eq!(status(ureq::get(&format!("{base}/api/info")).call()), 401);
+        }
+        assert_eq!(ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "TESTKEY234").call().unwrap().status(), 200);
         // Wrong keys lock everything, even the right key, for a while.
         for _ in 0..crate::share::MAX_FAILS {
             let _ = ureq::get(&format!("{base}/api/info")).set(KEY_HEADER, "WRONGKEY99").call();
@@ -753,7 +770,7 @@ mod tests {
         }
         // Locked out by wrong keys: 429, same body claim.
         for _ in 0..crate::share::MAX_FAILS {
-            let _ = raw(addr, "GET /api/info HTTP/1.1\r\n\r\n", b"", Duration::ZERO);
+            let _ = raw(addr, "GET /api/info HTTP/1.1\r\nX-Trees-Key: WRONGKEY99\r\n\r\n", b"", Duration::ZERO);
         }
         let r = raw(addr, "GET /api/info HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n", b"", Duration::ZERO);
         assert!(r.contains("429"), "{r}");
