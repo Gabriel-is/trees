@@ -3,7 +3,7 @@
 ## New
 
 - **Drag files out.** Drag files from trees into other programs, such as a video player's playlist, a chat or a browser's upload box.
-- **A new right-click menu.** It opens quickly and matches your theme. "Show more options" still opens Windows' own menu, and a setting makes that one the default.
+- **A new right-click menu.** It opens quickly and matches your theme. "More options" still opens Windows' own menu, and a setting makes that one the default.
 - **Tabs.** Right-click a tab for its menu, pin the ones you keep, and drag to reorder. When there are too many to fit, they scroll.
 - **Columns.** Drag the columns in the details view to rearrange them.
 
@@ -37,6 +37,9 @@
 ## Changed
 
 - In searches, `modified:<5m` now means **5 minutes**. For months, use `mo`, as in `modified:<5mo`.
+
+- The peek that popped up when you rested on a folder is now off unless you turn it on.
+- Letting go of a drag over search results no longer moves the files into the folder you searched.
 
 ## Please test
 

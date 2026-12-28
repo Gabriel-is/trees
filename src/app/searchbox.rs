@@ -87,8 +87,9 @@ impl App {
         if q.is_empty() {
             return;
         }
-        if roots.is_empty() && self.drives_rx.is_some() {
-            // Just started: the drives aren't listed yet.
+        let every_drive = self.sui.everywhere || self.tab_ref().loc.folder().is_none();
+        if every_drive && roots.is_empty() && self.drives_rx.is_some() {
+            // Just started: the drives aren't listed yet (one folder needs none).
             self.search_due = Some(self.now + 0.1);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
