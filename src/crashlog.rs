@@ -27,8 +27,13 @@ static FRAME_START: AtomicU64 = AtomicU64::new(0);
 /// What the app is showing: view, tab, item counts (set by the UI thread).
 static STATE: Mutex<String> = Mutex::new(String::new());
 static MENU: AtomicU8 = AtomicU8::new(0);
+/// How long this frame has waited for the person (a menu open, a drag under
+/// way), in ms, and since when it does now (unix ms, 0 = it doesn't).
+static WAITED: AtomicU64 = AtomicU64::new(0);
+static WAITING_SINCE: AtomicU64 = AtomicU64::new(0);
 
-/// What the shell's right-click menu is doing (the prime hang suspect).
+/// What the shell's right-click menu or drag and drop is doing (the prime
+/// hang suspects).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MenuPhase {
@@ -39,10 +44,34 @@ pub enum MenuPhase {
     Open = 2,
     /// InvokeCommand: an extension runs the chosen verb.
     Invoking = 3,
+    /// Windows' drag and drop loop: the user is dragging files out.
+    Dragging = 4,
+}
+
+impl MenuPhase {
+    /// The frame lasts as long as the person takes: no stall.
+    fn waits_for_person(self) -> bool {
+        matches!(self, MenuPhase::Open | MenuPhase::Dragging)
+    }
 }
 
 pub fn set_menu_phase(p: MenuPhase) {
     MENU.store(p as u8, Ordering::Relaxed);
+    let since = WAITING_SINCE.swap(if p.waits_for_person() { now_ms() } else { 0 }, Ordering::AcqRel);
+    if since != 0 {
+        WAITED.fetch_add(now_ms().saturating_sub(since), Ordering::AcqRel);
+    }
+}
+
+/// How long a frame that started at `start` has kept the app from answering,
+/// at `now`: all of it but the time spent waiting for the person.
+fn stalled(start: u64, now: u64, waited: u64, waiting_since: u64) -> u64 {
+    let waiting = if waiting_since == 0 { 0 } else { now.saturating_sub(waiting_since.max(start)) };
+    now.saturating_sub(start).saturating_sub(waited).saturating_sub(waiting)
+}
+
+fn stalled_now(start: u64) -> u64 {
+    stalled(start, now_ms(), WAITED.load(Ordering::Acquire), WAITING_SINCE.load(Ordering::Acquire))
 }
 
 fn menu_phase() -> MenuPhase {
@@ -50,6 +79,7 @@ fn menu_phase() -> MenuPhase {
         1 => MenuPhase::Building,
         2 => MenuPhase::Open,
         3 => MenuPhase::Invoking,
+        4 => MenuPhase::Dragging,
         _ => MenuPhase::None,
     }
 }
@@ -87,7 +117,7 @@ fn append(path: &Path, text: &str) {
 fn header(what: &str) -> String {
     let state = STATE.lock().map(|s| s.clone()).unwrap_or_default();
     format!(
-        "\n=== {what} at {} ===\ntrees {} ({} {})\nshowing: {}\nnative menu: {:?}\n",
+        "\n=== {what} at {} ===\ntrees {} ({} {})\nshowing: {}\nnative menu or drag: {:?}\n",
         stamp(),
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
@@ -125,10 +155,10 @@ fn watchdog(log: &Path, after: Duration, tick: Duration) {
         if start == 0 || start == noted {
             continue;
         }
-        let ran = now_ms().saturating_sub(start);
-        // In the shell menu's modal loop the window keeps pumping messages
-        // (not a hang); the user is just reading the menu.
-        if ran >= after.as_millis() as u64 && menu_phase() != MenuPhase::Open {
+        // In the shell menu's and the drag's modal loops the window keeps
+        // pumping messages (not a hang); that time doesn't count.
+        let ran = stalled_now(start);
+        if ran >= after.as_millis() as u64 && !menu_phase().waits_for_person() {
             noted = start;
             append(log, &format!("{}UI frame has been running for {:.1} s (no stack: the UI thread is busy elsewhere)\n", header("UI stall"), ran as f64 / 1000.0));
         }
@@ -141,6 +171,7 @@ pub struct Frame(u64);
 impl Frame {
     pub fn begin() -> Frame {
         let t = now_ms();
+        WAITED.store(0, Ordering::Release);
         FRAME_START.store(t, Ordering::Release);
         Frame(t)
     }
@@ -149,7 +180,7 @@ impl Frame {
 impl Drop for Frame {
     fn drop(&mut self) {
         FRAME_START.store(0, Ordering::Release);
-        let took = now_ms().saturating_sub(self.0);
+        let took = stalled_now(self.0);
         if took >= STALL_AFTER.as_millis() as u64 {
             if let Some(p) = LOG.get() {
                 append(p, &format!("{}that frame took {:.1} s in all\n", header("UI stall ended"), took as f64 / 1000.0));
@@ -176,8 +207,52 @@ mod tests {
         assert!(s.starts_with("20"));
     }
 
+    /// Frames and phases are the process's own: one test at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn time_spent_waiting_for_the_person_is_no_stall() {
+        assert_eq!(stalled(1000, 9000, 0, 0), 8000);
+        assert_eq!(stalled(1000, 9000, 0, 1500), 500, "a menu open since 1500");
+        assert_eq!(stalled(1000, 9000, 7000, 0), 1000, "and closed again");
+        assert_eq!(stalled(1000, 9000, 9999, 1), 0);
+        assert!(MenuPhase::Open.waits_for_person() && MenuPhase::Dragging.waits_for_person());
+        assert!(!MenuPhase::Invoking.waits_for_person() && !MenuPhase::Building.waits_for_person());
+    }
+
+    #[test]
+    fn an_open_menu_or_a_drag_is_not_logged_but_slow_work_after_it_is() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("trees-crashlog-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let log = d.join("crash.log");
+        let l = log.clone();
+        std::thread::spawn(move || watchdog(&l, Duration::from_millis(300), Duration::from_millis(20)));
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        for p in [MenuPhase::Open, MenuPhase::Dragging] {
+            let f = Frame::begin();
+            set_menu_phase(p);
+            std::thread::sleep(Duration::from_millis(700));
+            assert!(stalled_now(f.0) < 200);
+            set_menu_phase(MenuPhase::None);
+            std::thread::sleep(Duration::from_millis(60));
+            drop(f);
+            assert_eq!(read(), "", "{p:?}");
+        }
+        let f = Frame::begin();
+        set_menu_phase(MenuPhase::Open);
+        std::thread::sleep(Duration::from_millis(200));
+        set_menu_phase(MenuPhase::Invoking);
+        std::thread::sleep(Duration::from_millis(700));
+        set_menu_phase(MenuPhase::None);
+        drop(f);
+        assert!(read().contains("native menu or drag: Invoking"), "{}", read());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn watchdog_notes_a_long_frame_once() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("trees-crashlog-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let log = d.join("crash.log");

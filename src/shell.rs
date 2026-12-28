@@ -288,7 +288,12 @@ pub fn drag_out(hwnd: isize, paths: &[PathBuf]) -> Result<u32> {
     }
     #[cfg(windows)]
     {
-        win::drag_out(hwnd, paths)
+        // Asking the shell for the files' data is work; the drag itself waits
+        // for the person.
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Building);
+        let r = win::drag_out(hwnd, paths);
+        crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::None);
+        r
     }
     #[cfg(not(windows))]
     {
@@ -969,6 +974,7 @@ mod win {
         unsafe {
             // A null drop source: the shell's default one (Esc cancels, the
             // button going up drops, drag images from the data object).
+            crate::crashlog::set_menu_phase(crate::crashlog::MenuPhase::Dragging);
             let effect = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
             // winit took the mouse capture on button-down and counts on seeing
             // the button-up to give it back; Windows' drag loop ate that. A
