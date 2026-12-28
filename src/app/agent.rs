@@ -27,8 +27,9 @@ pub struct AgentUi {
     problem: Option<String>,
     /// The question on screen, and since when.
     shown: Option<(u64, f64)>,
-    /// Copies and moves an agent is waiting for: (call, job).
-    jobs: Vec<(u64, Arc<Progress>)>,
+    /// Copies, moves and deletes an agent is waiting for.
+    jobs: Vec<AgentJob>,
+    seen: Seen,
     /// Where the active tab was last frame, to tell when it moved.
     was_at: Option<Location>,
     pub panels: Vec<Panel>,
@@ -42,6 +43,14 @@ pub struct AgentUi {
     found: Option<FileChange>,
 }
 
+struct AgentJob {
+    call: u64,
+    client: String,
+    job: Arc<Progress>,
+    /// Since when its "Replace or skip?" has been up.
+    asking: Option<f64>,
+}
+
 pub fn folder() -> PathBuf {
     crate::settings::config_dir().join("agent")
 }
@@ -49,9 +58,9 @@ pub fn folder() -> PathBuf {
 fn panels() -> Vec<Panel> {
     vec![
         Panel::new("toolbar", "Back, forward, the address and search.", &["top", "bottom"]).always_shown(),
-        Panel::new("places", "Pinned folders, tags and drives.", &["left", "right"]).always_shown().sized(150.0, 220.0, 360.0),
+        Panel::new("places", "Pinned folders, tags and drives.", &["left", "right"]).always_shown().sized(150.0, 210.0, 360.0),
         Panel::new("files", "The files of the open folder.", &["center"]).always_shown(),
-        Panel::new("preview", "The selected file, or what's in the folder.", &["right", "left"]).sized(240.0, 320.0, 640.0),
+        Panel::new("preview", "The selected file, or what's in the folder.", &["right", "left"]).sized(240.0, 340.0, 640.0),
         Panel::new("status", "Counts, sizes and running jobs.", &["bottom", "top"]).always_shown(),
     ]
 }
@@ -112,7 +121,7 @@ impl AgentUi {
             .log_file(folder().join("changes.jsonl"))
             .wake(move || c.request_repaint())
             .build();
-        AgentUi { surface, server: None, clients: None, open: false, name: String::new(), problem: None, shown: None, jobs: Vec::new(), was_at: None, panels, layout, before: Vec::new(), save_at: None, resized: false, found: Some(found) }
+        AgentUi { surface, server: None, clients: None, open: false, name: String::new(), problem: None, shown: None, jobs: Vec::new(), seen: Seen::new(), was_at: None, panels, layout, before: Vec::new(), save_at: None, resized: false, found: Some(found) }
     }
 
     pub fn asking(&self) -> bool {
@@ -141,38 +150,71 @@ fn elsewhere(p: &Path) -> bool {
 
 /// Folders where a new or changed file can make programs run or behave
 /// differently: Windows, programs, app data (it has the Startup folder), dot
-/// folders like .ssh. Short names (PROGRA~1) can hide any of them.
+/// folders like .ssh, PowerShell's profiles, trees' own settings. Short names
+/// (PROGRA~1) can hide any of them.
 fn touchy(p: &Path) -> bool {
-    const NAMES: &[&str] = &["windows", "program files", "program files (x86)", "programdata", "appdata", "startup", "$recycle.bin", "system volume information", "etc", "bin", "sbin", "usr", "library"];
+    const NAMES: &[&str] = &["windows", "program files", "program files (x86)", "programdata", "appdata", "startup", "powershell", "windowspowershell", "$recycle.bin", "system volume information", "etc", "bin", "sbin", "usr", "library"];
     let names = |p: &Path| {
-        p.components().any(|c| match c {
-            Component::Normal(n) => {
-                let n = n.to_string_lossy().to_lowercase();
-                let n = n.trim_end_matches(['.', ' ']);
-                NAMES.contains(&n) || n.starts_with('.') || n.split('~').nth(1).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
-            }
-            _ => false,
-        })
+        lower(p).starts_with(lower(&crate::settings::config_dir()))
+            || p.components().any(|c| match c {
+                Component::Normal(n) => {
+                    let n = n.to_string_lossy().to_lowercase();
+                    let n = n.trim_end_matches(['.', ' ']);
+                    NAMES.contains(&n) || n.starts_with('.') || n.split('~').nth(1).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+                }
+                _ => false,
+            })
     };
-    // Through links too; the nearest folder that exists says where it is.
-    names(p) || p.ancestors().find_map(crate::labels::real_path).is_some_and(|r| names(&r) || elsewhere(&r))
+    names(p) || really(p).is_some_and(|r| names(&r))
 }
 
-fn call_paths(c: &Call) -> Result<Vec<PathBuf>, Refusal> {
+/// Where a path leads through links and mapped drives: the nearest folder
+/// that exists says.
+fn really(p: &Path) -> Option<PathBuf> {
+    p.ancestors().find_map(crate::labels::real_path)
+}
+
+fn lower(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_lowercase())
+}
+
+/// A whole drive, or a folder with someone's home, Windows or programs in it:
+/// moving it moves those, and a copy has their keys and passwords.
+fn holds_system(p: &Path) -> bool {
+    const HOMES: &[&str] = &["USERPROFILE", "HOME", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA"];
+    const INSIDE: &[&str] = &["AppData", ".ssh", "Windows", "Program Files", "ProgramData", "PowerShell", "WindowsPowerShell"];
+    let mut keep: Vec<PathBuf> = HOMES.iter().filter_map(std::env::var_os).map(PathBuf::from).filter(|p| p.is_absolute()).collect();
+    keep.push(crate::settings::config_dir());
+    let real: Vec<PathBuf> = keep.iter().filter_map(|k| crate::labels::real_path(k)).collect();
+    keep.extend(real);
+    let above = |p: &Path| p.parent().is_none() || keep.iter().any(|k| lower(k).starts_with(lower(p)));
+    above(p) || crate::labels::real_path(p).is_some_and(|r| above(&r)) || INSIDE.iter().any(|n| p.join(n).is_dir())
+}
+
+/// The files a call is about, and the folder they go to. "This PC" is a place
+/// to look at, never one to put files.
+fn call_paths(c: &Call) -> Result<(Vec<PathBuf>, Option<PathBuf>), Refusal> {
     let mut v: Vec<&str> = c.texts("paths");
     v.extend(c.text("path"));
-    v.extend(c.text("folder").filter(|f| *f != "This PC"));
-    v.into_iter().map(|p| plain(p).ok_or(NOT_A_PATH)).collect()
+    let from = v.into_iter().map(|p| plain(p).ok_or(NOT_A_PATH)).collect::<Result<_, _>>()?;
+    let to = match c.text("folder") {
+        Some("This PC") if c.command == "go_to" => None,
+        f => f.map(|f| plain(f).ok_or(NOT_A_PATH)).transpose()?,
+    };
+    Ok((from, to))
 }
 
 fn ext(name: &str) -> String {
-    Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+    Path::new(name.trim()).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
-/// "3 items. Photos holds 12." The number changes when the folder does, and
-/// then the question is asked again.
+fn count(n: usize) -> String {
+    format!("{n} item{}.", if n == 1 { "" } else { "s" })
+}
+
+/// "3 items. Photos holds 12."
 fn what_goes(paths: &[PathBuf]) -> String {
-    let mut s = format!("{} item{}.", paths.len(), if paths.len() == 1 { "" } else { "s" });
+    let mut s = count(paths.len());
     for p in paths.iter().filter(|p| p.is_dir()).take(20) {
         let n = std::fs::read_dir(p).map(|d| d.take(10_000).count()).unwrap_or(0);
         s.push_str(&format!(" {} holds {n}.", p.file_name().unwrap_or_default().to_string_lossy()));
@@ -180,25 +222,99 @@ fn what_goes(paths: &[PathBuf]) -> String {
     s
 }
 
+/// Changes when another file is at one of these paths, or something in the
+/// folders does (the first few thousand items, outer ones first).
+fn fingerprint(paths: &[PathBuf]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut add = |p: &Path, m: std::io::Result<std::fs::Metadata>| {
+        p.hash(&mut h);
+        m.ok().map(|m| (m.len(), m.modified().ok(), m.created().ok(), m.is_dir())).hash(&mut h);
+    };
+    let mut folders = std::collections::VecDeque::new();
+    for p in paths {
+        // The link and what it leads to.
+        add(p, p.symlink_metadata());
+        add(p, p.metadata());
+        if p.is_dir() {
+            folders.push_back(p.clone());
+        }
+    }
+    let mut left = 5000;
+    while let Some(d) = folders.pop_front() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten().take(left) {
+            left -= 1;
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push_back(e.path());
+            }
+            add(&e.path(), e.metadata());
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    h.finish()
+}
+
+/// The commands that change or run files.
+fn on_files(c: &Call) -> bool {
+    matches!(c.command.as_str(), "new_folder" | "rename" | "copy_to" | "move_to" | "recycle" | "delete_forever" | "open") || (c.command == "undo" && c.text("what") == Some("files"))
+}
+
 /// What trees thinks of a call, apart from what's in its window.
 fn judge(c: &Call) -> Verdict {
-    let paths = match call_paths(c) {
+    let (from, to) = match call_paths(c) {
         Ok(p) => p,
         Err(r) => return Verdict::Refuse(r),
     };
-    if paths.iter().any(|p| elsewhere(p)) {
-        // Before anything looks at the path.
-        return if c.dry_run { Verdict::Refuse(Refusal::new("no_dry_run", "No dry run for files on other computers.")) } else { Verdict::Ask(Some("This is on another computer. Opening it sends your Windows sign-in there.".into())) };
+    let command = c.command.as_str();
+    let deletes = matches!(command, "recycle" | "delete_forever");
+    let far = from.iter().chain(&to).any(|p| elsewhere(p));
+    let mut why: Vec<String> = Vec::new();
+    if far {
+        // Nothing may look at these paths before the yes.
+        if c.dry_run {
+            return Verdict::Refuse(Refusal::new("no_dry_run", "No dry run for files on other computers."));
+        }
+        why.push("This is on another computer. Opening it sends your Windows sign-in there.".into());
+        if deletes {
+            why.push(count(from.len()));
+        }
+    } else {
+        // A drive that's gone answers slowly: ask each one once.
+        let mut drives: Vec<&Path> = from.iter().chain(&to).filter_map(|p| p.ancestors().last()).collect();
+        drives.sort();
+        drives.dedup();
+        if drives.iter().any(|d| d.metadata().is_err()) {
+            return Verdict::Refuse(Refusal::new("no_drive", "That drive isn't there."));
+        }
+        if deletes {
+            why.push(what_goes(&from));
+        }
     }
-    let changes = matches!(c.command.as_str(), "new_folder" | "rename" | "copy_to" | "move_to" | "recycle" | "delete_forever");
-    let mut why = Vec::new();
-    if matches!(c.command.as_str(), "recycle" | "delete_forever") {
-        why.push(what_goes(&paths));
+    if !far && on_files(c) && command != "open" {
+        // Every path this makes or takes away.
+        let mut all: Vec<PathBuf> = from.iter().chain(&to).cloned().collect();
+        if let (Some(p), Some(n)) = (from.first(), c.text("name")) {
+            all.push(p.with_file_name(n.trim()));
+        }
+        if all.iter().any(|p| touchy(p)) {
+            why.push("This is in a folder that Windows or your programs use.".into());
+        }
+        if all.iter().any(|p| really(p).is_some_and(|r| elsewhere(&r))) {
+            why.push("This is on another computer.".into());
+        }
+        if command != "new_folder" && from.iter().any(|p| holds_system(p)) {
+            why.push("This has your own, Windows' or your programs' folders in it.".into());
+        }
+        if let Some(to) = to.as_ref().filter(|_| command != "new_folder") {
+            let merged = from.iter().filter_map(|p| Some((p, to.join(p.file_name()?)))).find(|(p, d)| *p != d && p.is_dir() && d.is_dir());
+            if let Some((_, d)) = merged {
+                why.push(format!("There is already a folder {}; the two would be combined.", d.display()));
+            }
+        }
     }
-    if changes && paths.iter().any(|p| touchy(p)) {
-        why.push("This is in a folder that Windows or your programs use.".into());
-    }
-    if c.command == "open" && !paths.iter().any(|p| p.is_dir()) {
+    if command == "open" && (far || !from.iter().any(|p| p.is_dir())) {
         why.push("Opening a file can run a program.".into());
     }
     if let (Some(p), Some(n)) = (c.text("path"), c.text("name")) {
@@ -207,6 +323,28 @@ fn judge(c: &Call) -> Verdict {
         }
     }
     if why.is_empty() { Verdict::Allow } else { Verdict::Ask(Some(why.join(" "))) }
+}
+
+/// What a question was about when it was last checked: (fingerprint, how
+/// often it changed), per call.
+type Seen = std::collections::BTreeMap<u64, (u64, u32)>;
+
+/// Put it in the question when the files aren't the ones it was asked about:
+/// the yes was to other words then, and doesn't count.
+fn note_changes(seen: &mut Seen, call: u64, now: u64, text: String) -> String {
+    let s = seen.entry(call).or_insert((now, 0));
+    if s.0 != now {
+        *s = (now, s.1 + 1);
+    }
+    let n = s.1;
+    while seen.len() > 200 {
+        seen.pop_first();
+    }
+    match n {
+        0 => text,
+        1 => format!("{text} The files have changed since you were first asked."),
+        n => format!("{text} The files have changed {n} times since you were first asked."),
+    }
 }
 
 /// trees, as the commands see it.
@@ -238,6 +376,10 @@ impl Host for Hands<'_> {
     }
 
     fn check(&mut self, c: &Call) -> Verdict {
+        // Files stay as they are while the person reads a question about some.
+        if on_files(c) && !c.dry_run && self.0.agent.surface.asks().iter().any(|a| a.call.id < c.id && on_files(&a.call)) {
+            return Verdict::Refuse(Refusal::new("question_open", "The user is answering a question about files. Try again after that."));
+        }
         if c.command == "undo" && c.text("what") == Some("files") {
             // It may be the user's own change.
             return match self.0.undo.last() {
@@ -245,13 +387,21 @@ impl Host for Hands<'_> {
                 None => Verdict::Refuse(Refusal::new("nothing_to_undo", "There is nothing to undo.")),
             };
         }
-        judge(c)
+        match judge(c) {
+            Verdict::Ask(Some(text)) if on_files(c) && !c.dry_run => {
+                let from = call_paths(c).map(|p| p.0).unwrap_or_default();
+                // Not on other computers: nothing looks there before the yes.
+                let now = if from.iter().any(|p| elsewhere(p)) { 0 } else { fingerprint(&from) };
+                Verdict::Ask(Some(note_changes(&mut self.0.agent.seen, c.id, now, text)))
+            }
+            v => v,
+        }
     }
 
     fn run(&mut self, c: &Call) -> Result<Ran, Refusal> {
         let (a, ctx) = (&mut *self.0, self.1);
-        let paths = call_paths(c)?;
-        let first = paths.first().cloned();
+        let (paths, to) = call_paths(c)?;
+        let first = paths.first().or(to.as_ref()).cloned();
         let there = |p: &PathBuf| if p.symlink_metadata().is_ok() { Ok(()) } else { Err(GONE) };
         let folder = |p: &PathBuf| if p.is_dir() { Ok(()) } else { Err(Refusal::new("not_a_folder", "There is no folder at that path.")) };
         let ok = || Ok(json!("ok").into());
@@ -358,12 +508,11 @@ impl Host for Hands<'_> {
                 return Ok(json!({"path": new.display().to_string()}).into());
             }
             "copy_to" | "move_to" => {
-                let mut paths = paths;
-                let to = paths.pop().ok_or(NOT_A_PATH)?;
+                let to = to.ok_or(NOT_A_PATH)?;
                 folder(&to)?;
                 paths.iter().try_for_each(there)?;
                 let kind = if c.command == "copy_to" { OpKind::Copy } else { OpKind::Move };
-                return Ok(a.agent_job(c.id, kind, paths, Some(to)));
+                return Ok(a.agent_job(c, kind, paths, Some(to)));
             }
             "recycle" | "delete_forever" => {
                 paths.iter().try_for_each(there)?;
@@ -375,7 +524,7 @@ impl Host for Hands<'_> {
                 }
                 a.hover_stop_if_in(&paths);
                 let kind = if c.command == "recycle" { OpKind::Recycle } else { OpKind::Delete };
-                return Ok(a.agent_job(c.id, kind, paths, None));
+                return Ok(a.agent_job(c, kind, paths, None));
             }
             "tag" => {
                 paths.iter().try_for_each(there)?;
@@ -440,10 +589,10 @@ impl App {
         }
     }
 
-    fn agent_job(&mut self, call: u64, kind: OpKind, paths: Vec<PathBuf>, to: Option<PathBuf>) -> Ran {
+    fn agent_job(&mut self, c: &Call, kind: OpKind, paths: Vec<PathBuf>, to: Option<PathBuf>) -> Ran {
         let j = fileops::start(kind, paths, to);
         self.jobs.push(j.clone());
-        self.agent.jobs.push((call, j));
+        self.agent.jobs.push(AgentJob { call: c.id, client: c.client.clone(), job: j, asking: None });
         Ran::Later
     }
 
@@ -455,7 +604,7 @@ impl App {
         let surface = self.agent.surface.clone();
         surface.poll(&mut Hands(self, ctx));
         let done = |j: &Progress| j.finished.load(std::sync::atomic::Ordering::Acquire);
-        self.agent.jobs.retain(|(call, j)| {
+        self.agent.jobs.retain(|AgentJob { call, job: j, .. }| {
             if !done(j) {
                 return true;
             }
@@ -463,7 +612,7 @@ impl App {
             let n = j.done.lock().unwrap().len();
             surface.emit("job_finished", json!({"done": n, "problems": errors.len()}));
             // Why is for the person: it's in the toast, and in the log here.
-            let r = if errors.is_empty() { Ok(json!({"done": n})) } else { Err(Refusal::new("partly_done", "Not everything worked; look at the folder. The user can see why in the app.").detail(errors.join("\n"))) };
+            let r = if j.cancel.load(std::sync::atomic::Ordering::Relaxed) { Err(Refusal::new("cancelled", "The user stopped it; some of it may be done. Look at the folder.")) } else if errors.is_empty() { Ok(json!({"done": n})) } else { Err(Refusal::new("partly_done", "Not everything worked; look at the folder. The user can see why in the app.").detail(errors.join("\n"))) };
             surface.complete(*call, r);
             false
         });
@@ -568,7 +717,10 @@ impl App {
     /// The top edge of a side panel: drag it to the other side of the window.
     pub(super) fn panel_grip(&mut self, ui: &mut egui::Ui, panel: &str) {
         let th = self.theme;
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::drag());
+        // In the margin: it takes no room, and what's in the panel wins.
+        let top = ui.max_rect();
+        let r = egui::Rect::from_min_max(egui::pos2(top.left(), top.top() - 4.0), egui::pos2(top.right(), top.top() + 6.0));
+        let resp = ui.interact(r, ui.id().with("grip"), Sense::drag());
         let resp = resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to the other side of the window");
         if resp.hovered() || resp.dragged() {
             for i in -1..=1 {
@@ -617,12 +769,33 @@ impl App {
 
     // ------------------------------------------------------------ windows
 
+    /// Who started a job that asks "Replace or skip?", if an agent did, and
+    /// whether the question has been up long enough to be answered.
+    pub(super) fn agent_conflict(&mut self, job: &Arc<Progress>) -> Option<(String, bool)> {
+        let now = self.now;
+        let j = self.agent.jobs.iter_mut().find(|j| Arc::ptr_eq(&j.job, job))?;
+        Some((j.client.clone(), now - *j.asking.get_or_insert(now) >= READ_FIRST))
+    }
+
+    /// Something else is in front of the question, or trees isn't in front:
+    /// it has to be read again before a click counts.
+    pub(super) fn agent_question_hidden(&mut self) {
+        self.agent.shown = None;
+    }
+
     /// An agent's question. Only this can answer it.
     pub(super) fn agent_question(&mut self, ctx: &egui::Context) {
         let Some(ask) = self.agent.surface.asks().into_iter().next() else {
             self.agent.shown = None;
             return;
         };
+        if !ctx.input(|i| i.focused) {
+            self.agent.shown = None;
+        }
+        if self.agent.shown.is_none() {
+            // This Esc closed what was in front.
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        }
         let since = match self.agent.shown {
             Some((id, t)) if id == ask.id => t,
             _ => {
@@ -724,7 +897,12 @@ fn question(ctx: &egui::Context, th: &Theme, ask: &agent_surface::Ask, ready: bo
         ui.add_space(6.0);
         ui.label(RichText::new(&ask.description).strong().color(th.text));
         ui.add_space(6.0);
+        // The buttons stay in the window, however much there is to read.
         egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() * 0.4).max(80.0)).show(ui, |ui| {
+            if let Some(d) = &ask.detail {
+                ui.add(egui::Label::new(RichText::new(visible_text(d)).color(th.warn)).wrap());
+                ui.add_space(6.0);
+            }
             for (k, v) in &ask.call.args {
                 let lines: Vec<String> = match v {
                     Value::Array(l) => l.iter().map(|x| x.as_str().unwrap_or_default().to_string()).collect(),
@@ -737,10 +915,6 @@ fn question(ctx: &egui::Context, th: &Theme, ask: &agent_surface::Ask, ready: bo
                 }
             }
         });
-        if let Some(d) = &ask.detail {
-            ui.add_space(6.0);
-            ui.label(RichText::new(visible_text(d)).color(th.warn));
-        }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let color = if ask.level == Level::Destructive { th.danger } else { th.accent };
@@ -861,6 +1035,64 @@ mod tests {
         let before = ask();
         std::fs::write(d.join("new.txt"), "x").unwrap();
         assert!(asks(&before) && ask() != before);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn new_names_and_whole_homes_ask() {
+        let text = |c: &str, args: Value| match judge(&call(c, args, false)) {
+            Verdict::Ask(Some(t)) => t,
+            v => format!("{v:?}"),
+        };
+        for (p, n) in [(r"C:\zz-trees-test\bashrc", ".bashrc"), (r"C:\zz-trees-test\x", "Startup"), (r"C:\zz-trees-test\x", " .ssh "), (r"C:\zz-trees-test\x", "WindowsPowerShell")] {
+            assert!(text("rename", json!({"path": p, "name": n})).contains("programs use"), "{n}");
+        }
+        assert!(text("rename", json!({"path": r"C:\zz-trees-test\a.txt", "name": "a.exe "})).contains("what kind"));
+        let home = std::env::var("USERPROFILE").unwrap();
+        for p in [home.as_str(), &home.to_uppercase(), &format!(r"{home}\"), r"C:\Users", r"C:\"] {
+            for c in ["move_to", "copy_to"] {
+                assert!(text(c, json!({"paths": [p], "folder": r"C:\zz-trees-test"})).contains("folders in it"), "{c} {p}");
+            }
+        }
+        assert_eq!(judge(&call("copy_to", json!({"paths": [r"C:\zz-trees-test\a"], "folder": r"C:\zz-trees-test\b"}), false)), Verdict::Allow);
+        // Every reason is given for other computers too.
+        let far = text("rename", json!({"path": r"\\server\s\a.txt", "name": "a.exe"}));
+        assert!(far.contains("another computer") && far.contains("what kind"), "{far}");
+        assert!(text("delete_forever", json!({"paths": [r"\\server\s\a", r"\\server\s\b"]})).contains("2 items"));
+    }
+
+    #[test]
+    fn this_pc_is_never_a_place_to_put_files() {
+        let base = if cfg!(windows) { r"C:\zz-trees-test\" } else { "/zz-trees-test/" };
+        for c in ["copy_to", "move_to", "new_folder", "open_tab"] {
+            let v = judge(&call(c, json!({"paths": [format!("{base}a"), format!("{base}b")], "folder": "This PC"}), false));
+            assert!(matches!(v, Verdict::Refuse(_)), "{c}: {v:?}");
+        }
+        let (from, to) = call_paths(&call("move_to", json!({"paths": [format!("{base}a")], "folder": format!("{base}b")}), false)).unwrap();
+        assert_eq!((from, to), (vec![PathBuf::from(format!("{base}a"))], Some(PathBuf::from(format!("{base}b")))));
+    }
+
+    #[test]
+    fn a_swapped_file_or_a_combined_folder_shows() {
+        let d = std::env::temp_dir().join(format!("trees-agent-swap-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("in/x")).unwrap();
+        std::fs::create_dir_all(d.join("out/x")).unwrap();
+        let (junk, thesis) = (d.join("in/x/junk.txt"), d.join("in/x/thesis.txt"));
+        std::fs::write(&junk, "junk").unwrap();
+        std::fs::write(&thesis, "years of work").unwrap();
+        let (file, folder) = ([junk.clone()], [d.join("in")]);
+        let mut seen = Seen::new();
+        let mut ask = |p: &[PathBuf], id| note_changes(&mut seen, id, fingerprint(p), "1 item.".into());
+        let first = (ask(&file, 1), ask(&folder, 2));
+        assert_eq!(first, (ask(&file, 1), ask(&folder, 2)), "nothing changed");
+        std::fs::rename(&junk, d.join("in/x/old.txt")).unwrap();
+        std::fs::rename(&thesis, &junk).unwrap();
+        let then = (ask(&file, 1), ask(&folder, 2));
+        assert!(then.0 != first.0 && then.1 != first.1, "{then:?}");
+        assert_eq!(then.0, ask(&file, 1), "asked once more, not forever");
+        let v = judge(&call("copy_to", json!({"paths": [d.join("in/x").display().to_string()], "folder": d.join("out").display().to_string()}), false));
+        assert!(matches!(&v, Verdict::Ask(Some(t)) if t.contains("combined")), "{v:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -25,14 +25,15 @@ trees has to be running. In a plain terminal, add `| more` to see the output.
 
 - Deleting anything. (There is no command to empty the Recycle Bin.)
 - Opening a file, since that can run a program.
-- Changing files in folders that Windows or your programs use, such as `AppData`.
+- Changing files in folders that Windows or your programs use, such as `AppData`, or moving or copying a folder that has them in it, such as your whole user folder.
+- Combining a folder with one of the same name.
 - Changing what kind of file something is, such as `.txt` to `.exe`.
 - Anything on another computer (`\\server\...`).
 - Undoing the last file change, since it may be yours.
 
-The question shows every file it's about. If the folder changes before you answer, you're asked again. No answer in 5 minutes means no.
+The question shows every file it's about (for undo, what is undone). While it's up, agents can't change other files. If the files change anyway before you answer, you're asked again; trees can't check that on another computer, or past the first 5,000 items. No answer in 5 minutes means no.
 
-Copies and moves run without asking. If a name is taken, trees asks you, as always.
+Other copies and moves run without asking. If a file's name is taken, trees asks you, as always, and says an agent started it.
 
 ## What agents never get
 
@@ -48,7 +49,7 @@ An agent sees file names, sizes and dates, not what's in the files.
 
 Drag the top edge of a side panel to the other side of the window, or use **View → Panels**. An agent can do the same with the `layout_` commands.
 
-It's all in `layout.toml` in the config folder. Edit it while trees runs and the window follows. If there's a mistake in the file, trees says so, keeps the layout it had, and leaves your file alone.
+It's all in `layout.toml` in the config folder. It's there once you've moved something. Edit it while trees runs, and trees follows when you're back in its window. If there's a mistake in the file, trees says so, keeps the layout it had, and leaves your file alone.
 
 ## In your own app
 

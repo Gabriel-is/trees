@@ -2139,8 +2139,18 @@ impl App {
         if let Some(j) = self.jobs.iter().find(|j| j.pending_conflict().is_some()).cloned() {
             let (src, dst) = j.pending_conflict().unwrap();
             let for_good = j.replace_is_permanent();
+            // An agent's comes up unexpected: a click meant for something
+            // else mustn't land on it.
+            let agent = self.agent_conflict(&j);
+            let ready = agent.as_ref().is_none_or(|a| a.1);
+            if !ready {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             modal(ctx, &th, "conflict", |ui| {
                 ui.heading("Replace or skip?");
+                if let Some((who, _)) = &agent {
+                    ui.label(RichText::new(format!("{who} started this.")).color(th.warn));
+                }
                 ui.add_space(6.0);
                 let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let folder = dst.parent().map(|p| p.display().to_string()).unwrap_or_default();
@@ -2156,13 +2166,13 @@ impl App {
                 }
                 ui.add_space(8.0);
                 // Its own tick for deleting for good: never carried over from Replace.
-                let all_id = egui::Id::new(("conflict-all", for_good));
+                let all_id = egui::Id::new(("conflict-all", for_good, j.started));
                 let mut all = ui.ctx().data_mut(|d| *d.get_temp_mut_or(all_id, false));
                 ui.checkbox(&mut all, "Do this for all remaining conflicts");
                 ui.ctx().data_mut(|d| d.insert_temp(all_id, all));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if !for_good && ui.add(egui::Button::new(RichText::new("Replace").color(Color32::WHITE)).fill(th.accent)).clicked() {
+                    if !for_good && ui.add_enabled(ready, egui::Button::new(RichText::new("Replace").color(Color32::WHITE)).fill(th.accent)).clicked() {
                         j.answer(Conflict::Replace, all);
                     }
                     if ui.button("Keep both").clicked() {
@@ -2172,7 +2182,7 @@ impl App {
                         j.answer(Conflict::Skip, all);
                     }
                     // Not where "Replace" was, so a double click can't hit it.
-                    if for_good && ui.add(egui::Button::new(RichText::new("Replace permanently").color(Color32::WHITE)).fill(th.danger)).clicked() {
+                    if for_good && ui.add_enabled(ready, egui::Button::new(RichText::new("Replace permanently").color(Color32::WHITE)).fill(th.danger)).clicked() {
                         j.answer(Conflict::ReplacePermanently, all);
                     }
                     if ui.button("Cancel").clicked() {
@@ -2224,10 +2234,12 @@ impl App {
             if go {
                 match self.confirm.take() {
                     Some(Confirm::DeleteForever(p)) => {
+                        self.agent.surface.user_did("delete_forever", serde_json::Value::Null);
                         self.hover_stop_if_in(&p);
                         self.jobs.push(fileops::start(OpKind::Delete, p, None));
                     }
                     Some(Confirm::Recycle(p, _)) => {
+                        self.agent.surface.user_did("recycle", serde_json::Value::Null);
                         self.tm.forget(&p, &mut self.space);
                         self.apply(Action::Recycle(p), ctx);
                     }
@@ -2517,6 +2529,8 @@ impl eframe::App for App {
         // One question at a time: trees' own come first.
         if self.confirm.is_none() && self.quit != Quit::Asking && !self.jobs.iter().any(|j| j.pending_conflict().is_some()) && crate::share::pairing().is_none() && crate::share::first_offer().is_none() {
             self.agent_question(ctx);
+        } else {
+            self.agent_question_hidden();
         }
         let about = format!(
             "trees {} on {} {}; video previews {}",
@@ -2561,10 +2575,12 @@ impl eframe::App for App {
                 ctx.request_repaint();
                 continue;
             }
-            if let Some(n) = agent::log_name(&a) {
+            let name = agent::log_name(&a);
+            self.apply(a, ctx);
+            // Not yet when it asks first: that's logged at the yes.
+            if let Some(n) = name.filter(|_| self.confirm.is_none()) {
                 self.agent.surface.user_did(n, serde_json::Value::Null);
             }
-            self.apply(a, ctx);
         }
         self.folders.end_frame();
         crate::surface::end_frame(frame.gl().map(|g| &**g));
