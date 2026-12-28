@@ -63,7 +63,7 @@ fn cache_file(root: &Path) -> PathBuf {
 }
 
 /// Bump when ScanResult changes shape; older files are ignored.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 pub fn save_scan(r: &ScanResult) -> std::io::Result<()> {
     let f = cache_file(&r.root);
@@ -748,7 +748,7 @@ Shift+click reads everything again.");
                 }
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let ext = entries::ext_of(&name);
-                let kind = entries::kind_of(&ext, false);
+                let kind = entries::kind_at(p, &name, &ext, false);
                 icons::file(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 7.0), vec2(16.0, 20.0)), kind, &ext, th.dark);
                 ui.painter().text(pos2(r.left() + 34.0, r.top() + 11.0), Align2::LEFT_CENTER, truncate(&name, 70), FontId::proportional(13.0), th.text);
                 let folder = p.parent().map(|x| x.display().to_string()).unwrap_or_default();

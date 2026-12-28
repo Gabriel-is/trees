@@ -265,7 +265,7 @@ impl App {
                 });
                 if item(ui, true, "Refresh", "F5") {
                     self.tab().reload(ctx);
-                    self.drives = shell::drives();
+                    self.refresh_drives();
                 }
             });
             ui.menu_button("Go", |ui| {

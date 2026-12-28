@@ -684,7 +684,7 @@ mod tests {
 
     fn node(name: &str, size: u64, kids: Vec<Node>) -> Node {
         let dir = !kids.is_empty();
-        Node { name: name.into(), size, files: if dir { kids.iter().map(|k| k.files).sum() } else { 1 }, is_dir: dir, aggregate: false, unseen: false, denied: false, newest: 0, children: kids }
+        Node { name: name.into(), size, files: if dir { kids.iter().map(|k| k.files).sum() } else { 1 }, is_dir: dir, aggregate: false, unseen: false, denied: false, ts_code: false, newest: 0, children: kids }
     }
 
     #[test]
@@ -709,7 +709,7 @@ mod tests {
             assert!(got.iter().any(|g| g == n), "{n:?}");
         }
         assert_eq!(tx("plain name.txt"), "plain name.txt");
-        let e = Entry { path: std::path::PathBuf::from("/x/a\nb"), name: "a\nb".into(), is_dir: false, size: 10, modified: None, created: None, hidden: false, readonly: false, is_link: false, ext: String::new(), kind: entries::Kind::Other };
+        let e = Entry { path: std::path::PathBuf::from("/x/a\nb"), name: "a\nb".into(), is_dir: false, size: 10, modified: None, created: None, hidden: false, readonly: false, is_link: false, cloud: false, ext: String::new(), kind: entries::Kind::Other };
         let s = search_results("q\nr", Some(Path::new("/x")), &[&e], 1, true);
         assert_eq!(s.text.lines().count(), 3, "{}", s.text);
     }
@@ -814,7 +814,7 @@ mod tests {
     #[test]
     fn search_copy_caps_the_list() {
         let es: Vec<Entry> = (0..400)
-            .map(|i| Entry { path: PathBuf::from(format!("/s/f{i}.txt")), name: format!("f{i}.txt"), is_dir: false, size: 10, modified: None, created: None, hidden: false, readonly: false, is_link: false, ext: "txt".into(), kind: Kind::Document })
+            .map(|i| Entry { path: PathBuf::from(format!("/s/f{i}.txt")), name: format!("f{i}.txt"), is_dir: false, size: 10, modified: None, created: None, hidden: false, readonly: false, is_link: false, cloud: false, ext: "txt".into(), kind: Kind::Document })
             .collect();
         let refs: Vec<&Entry> = es.iter().collect();
         let c = search_results("f type:doc", Some(Path::new("/s")), &refs, 400, true);

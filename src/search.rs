@@ -48,6 +48,8 @@ pub struct Item {
     pub hidden: bool,
     pub readonly: bool,
     pub is_link: bool,
+    /// Online only (see `Entry::cloud`).
+    pub cloud: bool,
 }
 
 /// A walk of some folders, running or finished.
@@ -173,6 +175,7 @@ fn read_items(dir: &Path, mut subdir: impl FnMut(PathBuf)) -> Option<Vec<Item>> 
             modified: e.as_ref().and_then(|e| e.modified),
             hidden: e.as_ref().is_some_and(|e| e.hidden),
             readonly: e.as_ref().is_some_and(|e| e.readonly),
+            cloud: e.as_ref().is_some_and(|e| e.cloud),
             name: name.into_boxed_str(),
             is_dir,
             is_link,
@@ -282,7 +285,7 @@ pub fn refresh_dir(dir: &Path, entries: &[Entry]) {
     let items = || -> Vec<Item> {
         entries
             .iter()
-            .map(|e| Item { name: e.name.clone().into_boxed_str(), size: e.size, modified: e.modified, is_dir: e.is_dir, hidden: e.hidden, readonly: e.readonly, is_link: e.is_link })
+            .map(|e| Item { name: e.name.clone().into_boxed_str(), size: e.size, modified: e.modified, is_dir: e.is_dir, hidden: e.hidden, readonly: e.readonly, is_link: e.is_link, cloud: e.cloud })
             .collect()
     };
     for w in walks {
@@ -381,10 +384,15 @@ fn folder_walk(dir: &Path) -> Arc<Walk> {
     w
 }
 
-/// Files carrying a tag, a person or a star, looked up by the app before the
-/// search starts. A folder in the set covers everything below it (folders
+/// Files carrying a tag, a person or a star, looked up before the first item
+/// is tested. A folder in the set covers everything below it (folders
 /// are tagged by path).
 pub type LabelSet = Arc<std::collections::HashSet<PathBuf>>;
+
+/// Finds a search's label sets (wanted, left out). Runs on the search's own
+/// thread, as it reads the label store and checks each file is still there;
+/// the flag says the search was cancelled.
+pub type LabelLookup = Box<dyn FnOnce(&AtomicBool) -> (Vec<LabelSet>, Vec<LabelSet>) + Send + Sync>;
 
 /// A search typed by the user, ready to test items against (see
 /// `query.rs` for the filter tokens). Or a library: every file of one kind
@@ -397,6 +405,8 @@ pub struct Matcher {
     labels: Vec<LabelSet>,
     /// No set may hold the file or a folder above it (`-tag:`, `-fav`...).
     not_labels: Vec<LabelSet>,
+    /// Fills in `labels` and `not_labels` once the search's thread runs.
+    lookup: Option<LabelLookup>,
 }
 
 impl Matcher {
@@ -405,7 +415,7 @@ impl Matcher {
     }
 
     pub fn from_query(q: Query) -> Matcher {
-        Matcher { q, kind: None, all_files: false, labels: Vec::new(), not_labels: Vec::new() }
+        Matcher { q, kind: None, all_files: false, labels: Vec::new(), not_labels: Vec::new(), lookup: None }
     }
 
     pub fn of_kind(kind: entries::Kind) -> Matcher {
@@ -426,6 +436,12 @@ impl Matcher {
     /// Leave out files in any of these sets (`-tag:`, `-person:`, `-fav`).
     pub fn without_labels(mut self, sets: Vec<LabelSet>) -> Matcher {
         self.not_labels = sets;
+        self
+    }
+
+    /// Look the label sets up when the search runs, not now.
+    pub fn with_lookup(mut self, f: LabelLookup) -> Matcher {
+        self.lookup = Some(f);
         self
     }
 
@@ -499,7 +515,7 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
 const CHUNKS_PER_ROUND: usize = 2048;
 
 /// Match `walk` (running or done) against `m`, at most `cap` results.
-fn run(m: Matcher, walk: Arc<Walk>, scope: Option<PathBuf>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+fn run(mut m: Matcher, walk: Arc<Walk>, scope: Option<PathBuf>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
     let done = Arc::new(AtomicBool::new(false));
     let took_ms = Arc::new(AtomicU64::new(0));
     let capped = Arc::new(AtomicBool::new(false));
@@ -508,6 +524,10 @@ fn run(m: Matcher, walk: Arc<Walk>, scope: Option<PathBuf>, cap: usize, tx: Send
         let hold = Using::new(walk);
         let walk = &hold.0;
         let t0 = Instant::now();
+        if let Some(find) = m.lookup.take() {
+            (m.labels, m.not_labels) = find(&cancel);
+        }
+        let m = m;
         if let Some(s) = &scope {
             revalidate(walk, s);
         }
@@ -592,6 +612,7 @@ fn to_entry(dir: &Path, it: &Item) -> Entry {
         hidden: it.hidden,
         readonly: it.readonly,
         is_link: it.is_link,
+        cloud: it.cloud,
         ext,
     }
 }
@@ -834,7 +855,14 @@ mod tests {
         let set: LabelSet = Arc::new([d.join("Photos")].into_iter().collect());
         assert_eq!(collect_with(Matcher::new("type:image,video -tag:trip").without_labels(vec![set]), scope.clone(), &[]), ["ep1 sample.mkv", "ep1.mkv", "ep2.mkv"]);
         let star: LabelSet = Arc::new([d.join("ep2.mkv")].into_iter().collect());
-        assert_eq!(collect_with(Matcher::new("ext:mkv -fav").without_labels(vec![star]), scope, &[]), ["ep1 sample.mkv", "ep1.mkv"]);
+        assert_eq!(collect_with(Matcher::new("ext:mkv -fav").without_labels(vec![star.clone()]), scope.clone(), &[]), ["ep1 sample.mkv", "ep1.mkv"]);
+        // Sets found by the search itself, off the thread that started it.
+        let me = std::thread::current().id();
+        let lookup: LabelLookup = Box::new(move |_| {
+            assert_ne!(std::thread::current().id(), me, "the label lookup ran on the caller's thread");
+            (Vec::new(), vec![star])
+        });
+        assert_eq!(collect_with(Matcher::new("ext:mkv -fav").with_lookup(lookup), scope, &[]), ["ep1 sample.mkv", "ep1.mkv"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

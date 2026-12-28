@@ -555,6 +555,9 @@ pub fn file_kind(n: &Node) -> Option<Kind> {
     if n.is_dir || n.aggregate || n.unseen {
         return None;
     }
+    if n.ts_code {
+        return Some(Kind::Code);
+    }
     Some(entries::kind_of(&entries::ext_of(&n.name), false))
 }
 

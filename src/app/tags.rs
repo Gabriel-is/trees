@@ -10,6 +10,8 @@
 
 use super::*;
 use crate::labels::{self, Labels, Tag};
+use crate::search::LabelSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
@@ -59,8 +61,6 @@ pub struct LabelsUi {
     picker_pending: bool,
     /// Done work the App acts on (open a tab of files, show a toast).
     pub events: Vec<LabelEvent>,
-    /// Read-only connection for typed label searches (see `files_for`).
-    ui_db: Option<Labels>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +111,54 @@ fn lookup(db: &Labels, path: &Path, is_dir: bool) -> (Vec<Tag>, Vec<String>, boo
     }
 }
 
+/// The files and folders on disk now for a tag, a person or the favourites
+/// (id -1: a name the store doesn't know, which has none).
+fn files_for(db: &Labels, q: &LabelQuery) -> Vec<PathBuf> {
+    match q {
+        LabelQuery::Tag(-1, _) | LabelQuery::Person(-1, _) => Vec::new(),
+        LabelQuery::Tag(id, _) => db.files_with_tag(*id),
+        LabelQuery::Person(id, _) => db.files_with_person(*id),
+        LabelQuery::Favorites => db.favorite_files(),
+    }
+}
+
+/// The sets for a typed `tag:` / `person:` / `fav` search: (wanted, left out).
+/// Reads the store and checks every file is still there, so it runs on the
+/// search's thread. Its own read-only connection: WAL reads never wait for
+/// scrub's writer, and the timeout covers a checkpoint.
+pub(super) fn label_sets(store: &Path, want: &[LabelQuery], unwanted: &[LabelQuery], cancel: &AtomicBool) -> (Vec<LabelSet>, Vec<LabelSet>) {
+    let db = Labels::open_read_only(store).ok().flatten();
+    if let Some(db) = &db {
+        let _ = db.set_busy_timeout(2000);
+    }
+    let sets = |list: &[LabelQuery]| -> Vec<LabelSet> {
+        list.iter()
+            .map(|q| match &db {
+                Some(db) if !cancel.load(Ordering::Relaxed) => Arc::new(files_for(db, q).into_iter().collect()),
+                _ => LabelSet::default(),
+            })
+            .collect()
+    };
+    (sets(want), sets(unwanted))
+}
+
+/// Tagging goes by content, and an online-only file's content isn't here:
+/// say so, and what to do about it. `total` is how many were chosen.
+fn online_only_message(cloud: &[PathBuf], total: usize) -> String {
+    match cloud {
+        [one] => {
+            let name = one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| one.display().to_string());
+            let rest = if total > 1 { ", or leave it out of the selection" } else { "" };
+            format!("Can't tag \"{}\" yet: it's online only (in the cloud, not on this PC). Open it once to download it, then tag it{rest}.", truncate(&name, 40))
+        }
+        many => {
+            let what = if many.len() == total { format!("these {total} files") } else { format!("{} of these {total} items", many.len()) };
+            let rest = if many.len() == total { "" } else { ", or leave them out of the selection" };
+            format!("Can't tag {what} yet: they're online only (in the cloud, not on this PC). Open them once to download them, then tag them{rest}.")
+        }
+    }
+}
+
 fn build_picker(db: &Labels, paths: &[PathBuf], pos: egui::Pos2) -> Result<Picker, String> {
     if db.read_only() {
         return Err("A newer scrub changed the labels store's format; update trees to edit tags.".into());
@@ -118,11 +166,19 @@ fn build_picker(db: &Labels, paths: &[PathBuf], pos: egui::Pos2) -> Result<Picke
     let mut items = Vec::new();
     let mut have: HashMap<i64, usize> = HashMap::new();
     let mut favs = 0;
+    let mut cloud: Vec<PathBuf> = Vec::new();
     for p in paths {
         let (h, tags) = if p.is_dir() {
             (None, db.path_tags_of(p).unwrap_or_default())
         } else {
-            let h = db.hash_for(p).map_err(|e| format!("Couldn't read {}: {e:#}", p.display()))?;
+            let h = match db.hash_for(p) {
+                Ok(h) => h,
+                Err(e) if e.is::<labels::OnlineOnly>() => {
+                    cloud.push(p.clone());
+                    continue;
+                }
+                Err(e) => return Err(format!("Couldn't read {}: {e:#}", p.display())),
+            };
             if db.is_favorite(&h).unwrap_or(false) {
                 favs += 1;
             }
@@ -133,6 +189,9 @@ fn build_picker(db: &Labels, paths: &[PathBuf], pos: egui::Pos2) -> Result<Picke
             *have.entry(t.id).or_default() += 1;
         }
         items.push((p.clone(), h));
+    }
+    if !cloud.is_empty() {
+        return Err(online_only_message(&cloud, paths.len()));
     }
     Ok(Picker { pos, items, have, favs, new_name: String::new(), focus_new: true })
 }
@@ -146,6 +205,28 @@ fn tag_items(db: &Labels, items: &[(PathBuf, Option<String>)], tag: i64, on: boo
         r.map_err(|e| format!("{e:#}"))?;
     }
     Ok(())
+}
+
+/// Tag or untag loose paths. Online-only files are passed over (and named in
+/// the error) without keeping the others from being tagged.
+fn tag_paths(db: &Labels, paths: &[PathBuf], tag: i64, on: bool) -> Result<(), String> {
+    let mut cloud: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let r = if p.is_dir() { db.set_path_tag(p, tag, on) } else { db.hash_for(p).and_then(|h| db.set_tag(&h, tag, on)) };
+        match r {
+            Ok(()) => {}
+            Err(e) if e.is::<labels::OnlineOnly>() => cloud.push(p.clone()),
+            Err(e) => return Err(format!("{e:#}")),
+        }
+    }
+    if cloud.is_empty() {
+        return Ok(());
+    }
+    let mut msg = online_only_message(&cloud, cloud.len());
+    if cloud.len() < paths.len() {
+        msg.push_str(if on { " The rest are tagged." } else { " The rest are untagged." });
+    }
+    Err(msg)
 }
 
 /// Keep only the newest selection lookup: older ones are for files the user
@@ -197,11 +278,7 @@ fn worker(open: impl FnOnce() -> anyhow::Result<Labels>, stamp: impl Fn() -> Opt
                 }
                 Job::Picker { paths, pos } => Reply::Picker(build_picker(&db, &paths, pos)),
                 Job::Files { q, title } => {
-                    let paths = match &q {
-                        LabelQuery::Tag(id, _) => db.files_with_tag(*id),
-                        LabelQuery::Person(id, _) => db.files_with_person(*id),
-                        LabelQuery::Favorites => db.favorite_files(),
-                    };
+                    let paths = files_for(&db, &q);
                     Reply::Files { title, paths }
                 }
                 Job::Tag { items, tag, on } => {
@@ -213,10 +290,9 @@ fn worker(open: impl FnOnce() -> anyhow::Result<Labels>, stamp: impl Fn() -> Opt
                 }
                 Job::TagPaths { paths, tag, on } => {
                     changed = true;
-                    let r = paths.iter().try_for_each(|p| if p.is_dir() { db.set_path_tag(p, tag, on) } else { db.hash_for(p).and_then(|h| db.set_tag(&h, tag, on)) });
-                    match r {
+                    match tag_paths(&db, &paths, tag, on) {
                         Ok(()) => continue,
-                        Err(e) => Reply::Error(format!("{e:#}")),
+                        Err(e) => Reply::Error(e),
                     }
                 }
                 Job::Fav { hashes, on } => {
@@ -333,27 +409,6 @@ impl LabelsUi {
             self.sel_asked = Some((e.path.clone(), e.modified, self.gen));
         }
         self.sel.as_ref().filter(|s| same(s))
-    }
-
-    /// Files for a tag/person/favourites, now, for typed `tag:` / `person:` / `fav`
-    /// searches. Uses its own read-only connection: WAL reads never wait for
-    /// scrub's writer, and the short timeout covers a checkpoint.
-    pub fn files_for(&mut self, q: &LabelQuery) -> Vec<PathBuf> {
-        if self.open.is_none() {
-            return Vec::new();
-        }
-        if self.ui_db.is_none() {
-            self.ui_db = Labels::open_read_only(&labels::db_path()).ok().flatten();
-            if let Some(db) = &self.ui_db {
-                let _ = db.set_busy_timeout(250);
-            }
-        }
-        let Some(db) = &self.ui_db else { return Vec::new() };
-        match q {
-            LabelQuery::Tag(id, _) => db.files_with_tag(*id),
-            LabelQuery::Person(id, _) => db.files_with_person(*id),
-            LabelQuery::Favorites => db.favorite_files(),
-        }
     }
 
     /// Open a tab of the files for a sidebar entry, as they are on disk now (when the worker answers).
@@ -618,6 +673,63 @@ mod tests {
         let jobs = coalesce(vec![sel("a"), Job::Fav { hashes: vec![], on: true }, sel("b"), sel("c")]);
         assert_eq!(jobs.len(), 2);
         assert!(matches!(&jobs[1], Job::Sel { path, .. } if path == Path::new("c")));
+    }
+
+    #[test]
+    fn label_sets_come_from_the_store() {
+        let d = tmp("sets");
+        let store = d.join("labels.db");
+        let go = AtomicBool::new(false);
+        // No store yet: every set is empty, and none is created.
+        let (want, not) = label_sets(&store, &[LabelQuery::Favorites], &[LabelQuery::Tag(1, String::new())], &go);
+        assert!(want.len() == 1 && not.len() == 1 && want[0].is_empty() && not[0].is_empty());
+        assert!(!store.exists());
+        let (a, b) = (d.join("a.txt"), d.join("b.txt"));
+        std::fs::write(&a, "aa").unwrap();
+        std::fs::write(&b, "bb").unwrap();
+        let db = Labels::open_at(&store).unwrap();
+        let tag = db.ensure_tag("trip").unwrap();
+        db.set_tag(&db.hash_for(&a).unwrap(), tag, true).unwrap();
+        db.set_favorite(&db.hash_for(&b).unwrap(), true).unwrap();
+        let real = |p: &Path| labels::real_path(p).unwrap();
+        let q = [LabelQuery::Tag(tag, "trip".into()), LabelQuery::Tag(-1, String::new())];
+        let (want, not) = label_sets(&store, &q, &[LabelQuery::Favorites], &go);
+        assert!(want[0].len() == 1 && want[0].contains(&real(&a)));
+        assert!(want[1].is_empty(), "an unknown name has no files");
+        assert!(not[0].len() == 1 && not[0].contains(&real(&b)));
+        go.store(true, Ordering::Relaxed);
+        assert!(label_sets(&store, &q, &[], &go).0.iter().all(|s| s.is_empty()), "cancelled: not looked up");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tagging_an_online_only_file_says_what_to_do() {
+        let d = tmp("cloud");
+        let (here, cloud) = (d.join("here.txt"), d.join("cloud.txt"));
+        std::fs::write(&here, "here").unwrap();
+        std::fs::write(&cloud, "cloud").unwrap();
+        crate::cloud::mark_for_test(&cloud, true);
+        let db = Labels::open_at(&d.join("labels.db")).unwrap();
+        let tag = db.ensure_tag("trip").unwrap();
+        let pos = egui::Pos2::ZERO;
+        let e = build_picker(&db, &[cloud.clone()], pos).err().unwrap();
+        assert!(e.contains("\"cloud.txt\"") && e.contains("online only") && e.contains("Open it once to download it"), "{e}");
+        assert!(!e.contains(&d.display().to_string()), "the name, not the whole path: {e}");
+        let e = build_picker(&db, &[here.clone(), cloud.clone()], pos).err().unwrap();
+        assert!(e.contains("leave it out"), "{e}");
+        // Dropped on a tag: the others are still tagged.
+        let e = tag_paths(&db, &[cloud.clone(), here.clone()], tag, true).unwrap_err();
+        assert!(e.contains("cloud.txt") && e.ends_with("The rest are tagged."), "{e}");
+        assert_eq!(db.tags_of(&db.hash_for(&here).unwrap()).unwrap().len(), 1);
+        // Downloaded: works.
+        crate::cloud::mark_for_test(&cloud, false);
+        tag_paths(&db, &[cloud.clone()], tag, true).unwrap();
+        assert!(build_picker(&db, &[here, cloud], pos).is_ok());
+        assert!(online_only_message(&[PathBuf::from("a"), PathBuf::from("b")], 5).starts_with("Can't tag 2 of these 5 items yet"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

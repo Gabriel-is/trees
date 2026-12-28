@@ -23,6 +23,8 @@ const MAX_TEXTURES: usize = 1500;
 struct Key {
     path: PathBuf,
     modified: Option<SystemTime>,
+    /// Online only when asked for: once downloaded, it's a new thumbnail.
+    cloud: bool,
 }
 
 struct Request {
@@ -94,8 +96,10 @@ impl Thumbs {
                                 items = q.cv.wait(items).unwrap();
                             }
                         };
-                        let image = make(&req, ff.as_deref());
-                        let duration = if req.kind == Kind::Video { crate::shell::media_duration(&req.key.path) } else { None };
+                        // Reading an online-only file would download it.
+                        let cloud = crate::cloud::online_only(&req.key.path);
+                        let image = make(&req, ff.as_deref(), cloud);
+                        let duration = if req.kind == Kind::Video && !cloud { crate::shell::media_duration(&req.key.path) } else { None };
                         if tx.send(Done { key: req.key, image, duration }).is_err() {
                             return;
                         }
@@ -159,8 +163,9 @@ impl Thumbs {
     }
 
     /// The thumbnail if ready; otherwise queue it (once) and return None.
-    pub fn get(&mut self, path: &Path, modified: Option<SystemTime>, kind: Kind, ext: &str) -> Option<&TextureHandle> {
-        let key = Key { path: path.to_path_buf(), modified };
+    /// `cloud` is what the listing says (`Entry::cloud`); the worker checks for itself.
+    pub fn get(&mut self, path: &Path, modified: Option<SystemTime>, kind: Kind, ext: &str, cloud: bool) -> Option<&TextureHandle> {
+        let key = Key { path: path.to_path_buf(), modified, cloud };
         if self.textures.contains_key(&key) {
             return self.textures.get(&key).and_then(|t| t.as_ref());
         }
@@ -201,6 +206,26 @@ impl Thumbs {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn online_only_pictures_are_not_opened() {
+        use super::*;
+        crate::shell::init_thread();
+        let d = std::env::temp_dir().join(format!("trees-thumbcloud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("pic.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 10, 10, 255])).save(&p).unwrap();
+        crate::cloud::mark_for_test(&p, true);
+        let req = Request { key: Key { path: p.clone(), modified: None, cloud: true }, kind: Kind::Image, ext: "png".into() };
+        assert!(make(&req, None, crate::cloud::online_only(&p)).is_none());
+        assert!(load_preview_image(&p, 100).is_none());
+        crate::cloud::mark_for_test(&p, false);
+        assert!(make(&req, None, crate::cloud::online_only(&p)).is_some());
+        assert!(load_preview_image(&p, 100).is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn failed_thumbnails_are_retried_then_given_up() {
         let waits: Vec<_> = (0..6).map(super::retry_after).collect();
@@ -210,11 +235,15 @@ mod tests {
     }
 }
 
-fn make(req: &Request, ffmpeg: Option<&Path>) -> Option<ColorImage> {
+/// `cloud`: only what Windows already has cached, the file itself stays closed.
+fn make(req: &Request, ffmpeg: Option<&Path>, cloud: bool) -> Option<ColorImage> {
     let path = &req.key.path;
-    if let Some((w, h, px, premul)) = crate::shell::thumbnail(path, THUMB_PX) {
+    if let Some((w, h, px, premul)) = crate::shell::thumbnail(path, THUMB_PX, cloud) {
         let size = [w as usize, h as usize];
         return Some(if premul { ColorImage::from_rgba_premultiplied(size, &px) } else { ColorImage::from_rgba_unmultiplied(size, &px) });
+    }
+    if cloud {
+        return None;
     }
     match req.kind {
         Kind::Image if DECODABLE_IMAGE_EXT.contains(&req.ext.as_str()) => decode_image(path, THUMB_PX),
@@ -232,7 +261,9 @@ pub fn decode_image(path: &Path, px: u32) -> Option<ColorImage> {
 
 /// Full-size-ish image for the preview pane (long side up to `px`).
 pub fn load_preview_image(path: &Path, px: u32) -> Option<ColorImage> {
-    decode_image(path, px).or_else(|| crate::shell::thumbnail(path, px).map(|(w, h, p, pm)| {
+    let cloud = crate::cloud::online_only(path);
+    let decoded = if cloud { None } else { decode_image(path, px) };
+    decoded.or_else(|| crate::shell::thumbnail(path, px, cloud).map(|(w, h, p, pm)| {
         if pm { ColorImage::from_rgba_premultiplied([w as usize, h as usize], &p) } else { ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &p) }
     }))
 }

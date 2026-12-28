@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke};
 
-use crate::app::{truncate, Action, App, InfoCard};
+use crate::app::{truncate, Action, App, InfoCard, TreesMenu};
+use crate::cloud;
 use crate::columns::{self, Col};
 use crate::entries::{self, human_size, Entry, Kind};
 use crate::icons::{self, Icon};
@@ -102,6 +103,10 @@ impl App {
             ui.add_space(10.0);
             ui.label(RichText::new("Drives").size(15.0).strong().color(th.text));
             ui.add_space(6.0);
+            if self.drives.is_empty() {
+                // The first list is still being read (just started).
+                ui.spinner();
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
                 for d in self.drives.clone() {
@@ -404,7 +409,7 @@ impl App {
         }
         let cut = self.clip.as_ref().is_some_and(|(paths, cut)| *cut && paths.contains(&e.path));
         // The thumbnail, or the playing video.
-        let hovered_video = e.kind == Kind::Video && resp.hovered() && self.hover.is_some();
+        let hovered_video = e.kind == Kind::Video && !e.cloud && resp.hovered() && self.hover.is_some();
         if hovered_video {
             self.hover_wanted = Some(e.path.clone());
         }
@@ -417,7 +422,7 @@ impl App {
         } else if e.is_dir {
             let s = tr.height().min(tr.width()) * 0.78;
             icons::folder(&p, Rect::from_center_size(tr.center(), vec2(s * 1.15, s)), th.folder);
-        } else if let Some(tex) = self.thumbs.get(&e.path, e.modified, e.kind, &e.ext) {
+        } else if let Some(tex) = self.thumbs.get(&e.path, e.modified, e.kind, &e.ext, e.cloud) {
             let size = tex.size_vec2();
             let ir = fit(tr, size.x / size.y.max(1.0));
             let tint = if cut { Color32::from_white_alpha(120) } else { Color32::WHITE };
@@ -719,7 +724,7 @@ impl App {
                             let ir = Rect::from_min_size(cr.min + vec2(8.0, 5.0), vec2(18.0, 18.0));
                             if e.is_dir {
                                 icons::folder(&cp, ir, th.folder);
-                            } else if let Some(tex) = (cfg!(windows) || matches!(e.kind, Kind::Image | Kind::Video)).then(|| self.thumbs.get(&e.path, e.modified, e.kind, &e.ext)).flatten() {
+                            } else if let Some(tex) = (cfg!(windows) || matches!(e.kind, Kind::Image | Kind::Video)).then(|| self.thumbs.get(&e.path, e.modified, e.kind, &e.ext, e.cloud)).flatten() {
                                 let s = tex.size_vec2();
                                 let fr = fit(ir, s.x / s.y.max(1.0));
                                 cp.image(tex.id(), fr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -757,7 +762,7 @@ impl App {
                         }
                     }
                 }
-                if e.kind == Kind::Video && resp.hovered() && self.hover.is_some() {
+                if e.kind == Kind::Video && !e.cloud && resp.hovered() && self.hover.is_some() {
                     self.hover_wanted = Some(e.path.clone());
                     popup = Some((e.path.clone(), r.left_bottom() + vec2(40.0, 4.0)));
                 }
@@ -765,7 +770,7 @@ impl App {
                     if let Some(at) = ctx.pointer_latest_pos() {
                         self.want_peek(&e, at);
                     }
-                } else if resp.hovered() && !resp.dragged() && e.kind != Kind::Video {
+                } else if resp.hovered() && !resp.dragged() && (e.kind != Kind::Video || e.cloud) {
                     resp.on_hover_text_at_pointer(tooltip_text(&e, None));
                 }
             }
@@ -938,23 +943,54 @@ impl App {
         }
     }
 
+    /// Where a preview would be, for a file that's only in the cloud: the
+    /// thumbnail if Windows has one cached (else the drawn icon) and a note.
+    fn pane_online_only(&mut self, ui: &mut egui::Ui, e: &Entry) {
+        let th = self.theme;
+        if let Some(p) = self.pane_player.as_mut().filter(|p| p.path.is_some()) {
+            p.stop();
+        }
+        // Once it's downloaded the preview is made afresh.
+        self.image_preview.take_if(|(p, _)| *p == e.path);
+        self.text_preview.take_if(|(p, _)| *p == e.path);
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(120.0, 110.0), Sense::hover());
+            if let Some(tex) = self.thumbs.get(&e.path, e.modified, e.kind, &e.ext, true) {
+                let s = tex.size_vec2();
+                egui::Image::new((tex.id(), fit(r, s.x / s.y.max(1.0)).size())).paint_at(ui, fit(r, s.x / s.y.max(1.0)));
+            } else {
+                icons::file(ui.painter(), Rect::from_center_size(r.center(), vec2(80.0, 100.0)), e.kind, &e.ext, th.dark);
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new(cloud::NOTE).size(15.0).color(th.text));
+            ui.label(RichText::new(cloud::NOTE_MORE).size(14.0).color(th.text_weak));
+        });
+    }
+
     fn pane_entry(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, e: &Entry) {
         let th = self.theme;
         let w = ui.available_width();
         let now = self.now;
+        // Whether the file is really here, checked on a worker (None: not
+        // yet). Nothing below opens it before the answer is in.
+        let known = if e.is_dir { Some(false) } else { self.pane_cloud.ask(&e.path, e.cloud, ctx) };
+        let here = known == Some(false);
+        let online = known.unwrap_or(e.cloud);
         match e.kind {
+            _ if online => self.pane_online_only(ui, e),
             Kind::Video if self.pane_player.is_some() => {
                 let h = w * 9.0 / 16.0;
                 let ppp = ctx.pixels_per_point();
                 self.pane_px = ((w * ppp) as i32, (h * ppp) as i32);
                 let sound = !self.settings.hover_sound || true;
                 let p = self.pane_player.as_mut().unwrap();
-                if p.path.as_ref() != Some(&e.path) {
+                if here && p.path.as_ref() != Some(&e.path) {
                     p.load(&e.path, now, sound, 10.0, true);
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                 ui.painter().rect_filled(r, CornerRadius::same(8), Color32::BLACK);
-                if let Some(t) = self.pane_tex.filter(|_| p.ready) {
+                if let Some(t) = self.pane_tex.filter(|_| p.ready && p.path.as_ref() == Some(&e.path)) {
                     egui::Image::new((t, r.size())).corner_radius(8).paint_at(ui, r);
                 } else if p.failed {
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, "Can't play this file", FontId::proportional(13.0), Color32::GRAY);
@@ -1005,7 +1041,7 @@ impl App {
                 ui.label(RichText::new("Shift+wheel over the video skims").color(th.text_faint).small());
             }
             Kind::Image => {
-                if self.image_preview.as_ref().is_none_or(|(p, _)| p != &e.path) {
+                if here && self.image_preview.as_ref().is_none_or(|(p, _)| p != &e.path) {
                     self.image_preview = Some((e.path.clone(), None));
                     let tx = self.img_tx.clone();
                     let p = e.path.clone();
@@ -1016,7 +1052,7 @@ impl App {
                         c.request_repaint();
                     });
                 }
-                let tex = self.image_preview.as_ref().and_then(|(_, t)| t.clone());
+                let tex = self.image_preview.as_ref().filter(|(p, _)| p == &e.path).and_then(|(_, t)| t.clone());
                 match tex {
                     Some(t) => {
                         let s = t.size_vec2();
@@ -1037,11 +1073,11 @@ impl App {
                 }
             }
             _ if !e.is_dir && is_text(e) => {
-                if self.text_preview.as_ref().is_none_or(|(p, _)| p != &e.path) {
+                if here && self.text_preview.as_ref().is_none_or(|(p, _)| p != &e.path) {
                     let text = read_head(&e.path, 48 * 1024);
                     self.text_preview = Some((e.path.clone(), text));
                 }
-                let text = self.text_preview.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+                let text = self.text_preview.as_ref().filter(|(p, _)| p == &e.path).map(|(_, t)| t.clone()).unwrap_or_default();
                 egui::Frame::new().fill(th.card).corner_radius(8).inner_margin(10).show(ui, |ui| {
                     ui.set_width(w - 20.0);
                     egui::ScrollArea::both().max_height(360.0).id_salt("text-preview").show(ui, |ui| {
@@ -1055,7 +1091,7 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(vec2(120.0, 110.0), Sense::hover());
                     if e.is_dir {
                         icons::folder(ui.painter(), r, th.folder);
-                    } else if let Some(tex) = self.thumbs.get(&e.path, e.modified, e.kind, &e.ext) {
+                    } else if let Some(tex) = self.thumbs.get(&e.path, e.modified, e.kind, &e.ext, e.cloud) {
                         let s = tex.size_vec2();
                         let ir = fit(r, s.x / s.y.max(1.0));
                         egui::Image::new((tex.id(), ir.size())).paint_at(ui, ir);
@@ -1074,7 +1110,7 @@ impl App {
             let s = self.folder_size(&e.path).map(human_size).unwrap_or_else(|| "working it out…".into());
             rows.insert(1, ("Size".into(), s));
         }
-        if matches!(e.kind, Kind::Video | Kind::Audio) {
+        if here && matches!(e.kind, Kind::Video | Kind::Audio) {
             if let Some(m) = self.media_info(&e.path).cloned() {
                 rows.extend(media_rows(&m));
             }
@@ -1127,7 +1163,7 @@ impl App {
             let s = self.folder_size(&e.path).map(human_size).unwrap_or_else(|| "working it out…".into());
             rows.insert(1, ("Size".into(), s));
         }
-        if matches!(e.kind, Kind::Video | Kind::Audio) {
+        if !e.cloud && matches!(e.kind, Kind::Video | Kind::Audio) {
             match self.media_info(&e.path).cloned() {
                 Some(m) => rows.extend(media_rows(&m)),
                 None if self.hover.is_some() => rows.push(("Media".into(), "reading…".into())),
@@ -1145,7 +1181,7 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
                     if e.is_dir {
                         icons::folder(ui.painter(), r, th.folder);
-                    } else if let Some(tex) = self.thumbs.get(&e.path, e.modified, e.kind, &e.ext) {
+                    } else if let Some(tex) = self.thumbs.get(&e.path, e.modified, e.kind, &e.ext, e.cloud) {
                         let s = tex.size_vec2();
                         let ir = fit(r, s.x / s.y.max(1.0));
                         egui::Image::new((tex.id(), ir.size())).corner_radius(4).paint_at(ui, ir);
@@ -1203,13 +1239,12 @@ impl App {
     /// folders, too many items, not Windows).
     pub fn fallback_menu(&mut self, ctx: &egui::Context) {
         use crate::ctxmenu::{Ctx, Item, Row};
-        let Some((paths, pos)) = self.fallback.clone() else { return };
+        let Some(TreesMenu { paths, pos, first_dir }) = self.fallback.clone() else { return };
         let th = self.theme;
         let mut close = false;
         let mut out: Vec<Action> = Vec::new();
         let dir = self.tab_ref().loc.folder().map(Path::to_path_buf);
         let first = paths.first().cloned();
-        let first_dir = first.as_ref().is_some_and(|p| p.is_dir());
         let c = Ctx {
             n: paths.len(),
             first_dir,
@@ -1401,6 +1436,9 @@ fn tooltip_text(e: &Entry, duration: Option<f64>) -> String {
         s.push_str(&format!("\nLength: {}", clock(d)));
     }
     s.push_str(&format!("\nDate modified: {}", entries::full_time(e.modified)));
+    if e.cloud {
+        s.push_str(&format!("\n{}: {}", cloud::NOTE, cloud::NOTE_MORE));
+    }
     s
 }
 
@@ -1444,6 +1482,9 @@ pub fn entry_rows(e: &Entry) -> Vec<(String, String)> {
     }
     if e.is_link {
         attrs.push("link");
+    }
+    if e.cloud {
+        attrs.push("online only");
     }
     if !attrs.is_empty() {
         v.push(("Attributes".into(), attrs.join(", ")));

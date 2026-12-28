@@ -58,6 +58,16 @@ pub fn menu_step<T>(pending: Option<(T, u8)>) -> (Option<T>, Option<(T, u8)>) {
     }
 }
 
+/// trees' own right-click menu while it's up.
+#[derive(Clone)]
+pub struct TreesMenu {
+    /// What it's for; empty: the folder's empty space.
+    pub paths: Arc<Vec<PathBuf>>,
+    pub pos: egui::Pos2,
+    /// The first item is a folder: worked out once, when the menu opens.
+    pub first_dir: bool,
+}
+
 pub enum Action {
     /// From trees' own right-click menu: an action over the menu's items,
     /// built only when clicked (a menu over 50k results doesn't clone them
@@ -156,6 +166,9 @@ pub struct App {
     pub hover_wanted: Option<PathBuf>,
     pub hover_target: Option<PathBuf>,
     pub hover_since: f64,
+    /// Is the video under the mouse / in the pane online only? (cloud.rs)
+    hover_cloud: crate::cloud::CloudCheck,
+    pub pane_cloud: crate::cloud::CloudCheck,
     pub hover_px: (i32, i32),
     pub hover_tex: Option<egui::TextureId>,
     pub pane_px: (i32, i32),
@@ -199,7 +212,7 @@ pub struct App {
     pub scrub: Option<PathBuf>,
     pub now: f64,
     pub grid_cols: usize,
-    pub fallback: Option<(Arc<Vec<PathBuf>>, egui::Pos2)>,
+    pub fallback: Option<TreesMenu>,
     /// Tags, favourites and people shared with scrub (app/tags.rs).
     pub labels: tags::LabelsUi,
     /// Folder-exists answers for the sidebar, checked off the UI thread (dircache.rs).
@@ -331,6 +344,8 @@ impl App {
             hover_wanted: None,
             hover_target: None,
             hover_since: 0.0,
+            hover_cloud: Default::default(),
+            pane_cloud: Default::default(),
             hover_px: (448, 252),
             hover_tex: None,
             pane_px: (640, 360),
@@ -349,7 +364,7 @@ impl App {
             folder_sizes: HashMap::new(),
             size_tx,
             size_rx,
-            drives: shell::drives(),
+            drives: Vec::new(),
             drives_at: 0.0,
             hwnd: 0,
             space: SpaceState::default(),
@@ -396,6 +411,9 @@ impl App {
             dragged_out: None,
             menu_prefs_open: false,
         };
+        // Listing drives can wait on a sleeping disk or a network drive, so the
+        // window opens first; `poll` takes the list.
+        app.refresh_drives();
         // For captures and screenshots: open a view of the start folder
         // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone or search:<text>).
         if let (Some(v), Some(dir)) = (std::env::var("TREES_OPEN_VIEW").ok(), app.current_dir()) {
@@ -446,7 +464,10 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast { text: text.into(), until: self.now + 4.0, undo: false });
+        // Long messages stay up long enough to read.
+        let text = text.into();
+        let secs = (text.chars().count() as f64 * 0.06).clamp(4.0, 15.0);
+        self.toasts.push(Toast { text, until: self.now + secs, undo: false });
     }
 
     fn toast_undo(&mut self, text: impl Into<String>) {
@@ -462,7 +483,8 @@ impl App {
                 let p = path.to_path_buf();
                 let ctx = (*self.repaint).clone();
                 std::thread::spawn(move || {
-                    let info = crate::preview::probe(&p);
+                    // Reading an online-only file would download it.
+                    let info = if crate::cloud::online_only(&p) { None } else { crate::preview::probe(&p) };
                     let _ = tx.send((p, info));
                     ctx.request_repaint();
                 });
@@ -507,6 +529,16 @@ impl App {
             if self.fallback.is_some() { ", trees menu open" } else { "" },
             if self.labels.picker.is_some() { ", tag picker open" } else { "" },
         )
+    }
+
+    /// Open trees' own menu for `paths` at the mouse.
+    fn open_trees_menu(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let first_dir = paths.first().is_some_and(|p| match self.tab_ref().entries.iter().find(|e| e.path == *p) {
+            // A search lists a link to a folder as a link: ask the disk, once.
+            Some(e) if !e.is_link => e.is_dir,
+            _ => p.is_dir(),
+        });
+        self.fallback = Some(TreesMenu { paths: Arc::new(paths), pos: ctx.pointer_latest_pos().unwrap_or_default(), first_dir });
     }
 
     /// Re-read the drive list on a worker; `poll` takes the answer.
@@ -713,13 +745,23 @@ impl App {
         if wanted != self.hover_target {
             self.hover_target = wanted.clone();
             self.hover_since = self.now;
+            self.hover_cloud.reset();
         }
         let Some(p) = self.hover.as_mut() else { return };
         match wanted {
             Some(w) => {
                 if p.path.as_ref() != Some(&w) {
                     if self.now - self.hover_since >= crate::preview::HOVER_DELAY {
-                        p.load(&w, self.now, self.settings.hover_sound, 10.0, false);
+                        // mpv opens the file itself, and that would download
+                        // an online-only one: play only what's here.
+                        match self.hover_cloud.ask(&w, false, ctx) {
+                            Some(false) => p.load(&w, self.now, self.settings.hover_sound, 10.0, false),
+                            Some(true) => {
+                                p.stop();
+                                return;
+                            }
+                            None => {}
+                        }
                     } else {
                         ctx.request_repaint_after(std::time::Duration::from_millis(60));
                     }
@@ -785,7 +827,7 @@ impl App {
                     self.menu_pending = Some((Action::NativeMenu { extended, ours: true }, MENU_WAIT_FRAMES));
                     ctx.request_repaint();
                 } else {
-                    self.fallback = Some((Arc::new(paths), ctx.pointer_latest_pos().unwrap_or_default()));
+                    self.open_trees_menu(paths, ctx);
                 }
             }
             Action::BackgroundMenu { extended } => {
@@ -797,7 +839,7 @@ impl App {
                     self.menu_pending = Some((Action::BackgroundNative { extended }, MENU_WAIT_FRAMES));
                     ctx.request_repaint();
                 } else {
-                    self.fallback = Some((Arc::new(Vec::new()), ctx.pointer_latest_pos().unwrap_or_default()));
+                    self.open_trees_menu(Vec::new(), ctx);
                 }
             }
             Action::ShellVerb { paths, verb } => {
@@ -840,13 +882,13 @@ impl App {
                     MenuOutcome::Analyze => self.apply(Action::Analyze(paths[0].clone()), ctx),
                     MenuOutcome::Compress => self.apply(Action::Compress(paths), ctx),
                     MenuOutcome::Done(_) | MenuOutcome::Cancelled => {}
-                    MenuOutcome::Unsupported => self.fallback = Some((Arc::new(paths), ctx.pointer_latest_pos().unwrap_or_default())),
+                    MenuOutcome::Unsupported => self.open_trees_menu(paths, ctx),
                 }
             }
             Action::BackgroundNative { extended } => {
                 let Some(dir) = self.current_dir() else { return };
                 if shell::background_menu(self.hwnd, &dir, extended) == MenuOutcome::Unsupported {
-                    self.fallback = Some((Arc::new(Vec::new()), ctx.pointer_latest_pos().unwrap_or_default()));
+                    self.open_trees_menu(Vec::new(), ctx);
                 }
             }
             Action::Info(p) => {
@@ -1012,6 +1054,11 @@ impl App {
                     Ok(w) => self.toast(format!("Asking Claude in {w}")),
                     Err(e) => self.toast(format!("Couldn't open Claude: {e:#}")),
                 }
+            }
+            Action::Library(kind) if self.drives.is_empty() && self.drives_rx.is_some() => {
+                // Just started: the drives aren't listed yet.
+                self.actions.push(Action::Library(kind));
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
             Action::Library(kind) => {
                 let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();

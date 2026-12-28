@@ -12,6 +12,7 @@ mod app;
 mod browser;
 mod claude;
 mod clickguard;
+mod cloud;
 mod columns;
 mod compress;
 mod crashlog;
