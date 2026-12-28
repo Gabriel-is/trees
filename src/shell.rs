@@ -377,14 +377,16 @@ pub fn clipboard_get(hwnd: isize) -> Option<(Vec<PathBuf>, bool)> {
 
 /// Explorer's own picture for a file (a real thumbnail when there is one,
 /// else its icon), as RGBA, premultiplied when `.3` is true. Windows only.
-pub fn thumbnail(path: &Path, px: u32) -> Option<(u32, u32, Vec<u8>, bool)> {
+/// `cached_only`: just a thumbnail Windows already has, without reading the
+/// file (online-only files would be downloaded to make one).
+pub fn thumbnail(path: &Path, px: u32, cached_only: bool) -> Option<(u32, u32, Vec<u8>, bool)> {
     #[cfg(windows)]
     {
-        win::thumbnail(path, px)
+        win::thumbnail(path, px, cached_only)
     }
     #[cfg(not(windows))]
     {
-        let _ = (path, px);
+        let _ = (path, px, cached_only);
         None
     }
 }
@@ -471,7 +473,7 @@ mod win {
         DefSubclassProc, DragQueryFileW, ILFindLastID, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, IShellItemImageFactory, RemoveWindowSubclass,
         SHBindToParent, SHCreateItemFromParsingName, SHGetDesktopFolder, SHOpenWithDialog, SHParseDisplayName, SetWindowSubclass, ShellExecuteW, CMF_CANRENAME,
         CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, DROPFILES, GCS_VERBW, HDROP,
-        OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
+        OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SIIGBF_BIGGERSIZEOK, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenuEx, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
@@ -874,10 +876,14 @@ mod win {
         }
     }
 
-    pub fn thumbnail(path: &Path, px: u32) -> Option<(u32, u32, Vec<u8>, bool)> {
+    pub fn thumbnail(path: &Path, px: u32, cached_only: bool) -> Option<(u32, u32, Vec<u8>, bool)> {
         unsafe {
             let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
-            let hbmp: HBITMAP = f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK).ok()?;
+            let mut flags = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK;
+            if cached_only {
+                flags |= SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY;
+            }
+            let hbmp: HBITMAP = f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, flags).ok()?;
             let out = bitmap_rgba(hbmp);
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
             out

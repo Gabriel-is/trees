@@ -59,13 +59,57 @@ pub fn kind(path: &Path, name: &str) -> Kind {
         // Not known yet: the old answer, until the background look lands.
         return guess(name);
     }
-    let k = look(path, name);
+    look_and_remember(path, name)
+}
+
+/// `.ts` files a scan opened in one folder, and what they were.
+#[derive(Default)]
+pub struct Tally {
+    video: u32,
+    code: u32,
+}
+
+/// This many files opened in one folder, all of one kind: the rest of that
+/// folder's are taken to be the same (a recording cut into thousands of pieces).
+const TALLY_ENOUGH: u32 = 16;
+/// Nobody writes a source file this big.
+const SURELY_VIDEO: u64 = 64 * 1024 * 1024;
+
+/// `kind` for the drive scan, going by what the walk already knows: the name,
+/// whether the folder is inside a project (`has_marker` there or above), and
+/// the size. Only what's still unclear is opened. The caller leaves out
+/// online-only files.
+pub fn scan_kind(path: &Path, name: &str, size: u64, in_project: bool, tally: &mut Tally) -> Kind {
+    if let Some(k) = by_name(path, name) {
+        return k;
+    }
+    // Under two packets can't be told from text, and isn't a video.
+    if in_project || size <= PACKET as u64 {
+        return Kind::Code;
+    }
+    if size >= SURELY_VIDEO {
+        return Kind::Video;
+    }
+    if let Some(k) = FILES.lock().unwrap().as_ref().and_then(|m| m.get(path).copied()) {
+        return k;
+    }
+    match (tally.video, tally.code) {
+        (v, 0) if v >= TALLY_ENOUGH => return Kind::Video,
+        (0, c) if c >= TALLY_ENOUGH => return Kind::Code,
+        _ => {}
+    }
+    let Some(k) = sniff_file(path) else { return guess(name) };
+    if k == Kind::Video {
+        tally.video += 1;
+    } else {
+        tally.code += 1;
+    }
     remember(path, k);
     k
 }
 
 /// What the name and path alone say.
-fn by_name(path: &Path, name: &str) -> Option<Kind> {
+pub fn by_name(path: &Path, name: &str) -> Option<Kind> {
     let low = name.to_ascii_lowercase();
     // Type declarations: index.d.ts, foo.d.mts.
     if low.ends_with(".d.ts") || low.ends_with(".d.mts") {
@@ -83,12 +127,18 @@ fn guess(_name: &str) -> Kind {
 }
 
 /// Look around the file, then read it. Not on the UI thread.
-fn look(path: &Path, name: &str) -> Kind {
+fn look_and_remember(path: &Path, name: &str) -> Kind {
     // Inside a JS/TS project: code, without opening every file.
-    if path.parent().is_some_and(code_tree) {
-        return Kind::Code;
-    }
-    sniff_file(path).unwrap_or_else(|| guess(name))
+    let k = if path.parent().is_some_and(code_tree) {
+        Kind::Code
+    } else if crate::cloud::online_only(path) {
+        // Reading it would download it. Not remembered: it may be here later.
+        return guess(name);
+    } else {
+        sniff_file(path).unwrap_or_else(|| guess(name))
+    };
+    remember(path, k);
+    k
 }
 
 /// Video if the first bytes are a transport stream, Code if they're
@@ -118,13 +168,25 @@ pub fn is_transport_stream(head: &[u8]) -> bool {
     synced(0, PACKET) || synced(4, PACKET + 4)
 }
 
+/// Files that make a folder a JavaScript / TypeScript project.
+const MARKERS: [&str; 3] = ["package.json", "tsconfig.json", "deno.json"];
+
+pub fn is_marker(name: &str) -> bool {
+    MARKERS.iter().any(|m| name.eq_ignore_ascii_case(m))
+}
+
+/// `dir` itself holds a project file.
+pub fn has_marker(dir: &Path) -> bool {
+    MARKERS.iter().any(|f| dir.join(f).is_file())
+}
+
 /// A folder inside a JavaScript / TypeScript project: it, or a folder above
 /// it, has package.json, tsconfig.json or deno.json. Cached per folder.
 pub fn code_tree(dir: &Path) -> bool {
     if let Some(v) = DIRS.lock().unwrap().as_ref().and_then(|m| m.get(dir).copied()) {
         return v;
     }
-    let here = ["package.json", "tsconfig.json", "deno.json"].iter().any(|f| dir.join(f).is_file());
+    let here = has_marker(dir);
     let v = here || dir.parent().is_some_and(code_tree);
     let mut g = DIRS.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
@@ -155,7 +217,7 @@ fn queue(path: PathBuf) {
                     continue;
                 }
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                remember(&p, look(&p, &name));
+                look_and_remember(&p, &name);
             }
         });
         if spawned.is_err() {
@@ -194,6 +256,46 @@ mod tests {
         g[0] = b'G';
         assert!(!is_transport_stream(&g));
         assert!(!is_transport_stream(&[]));
+    }
+
+    #[test]
+    fn scans_open_only_what_is_unclear() {
+        let d = std::env::temp_dir().join(format!("trees-tsscan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // None of these exist, so an answer other than the guess (video) never opened them.
+        let gone = |n: &str, size: u64, project: bool| scan_kind(&d.join(n), n, size, project, &mut Tally::default());
+        assert_eq!(gone("index.d.ts", 5000, false), Kind::Code);
+        assert_eq!(gone("app.ts", 5000, true), Kind::Code);
+        assert_eq!(gone("tiny.ts", 100, false), Kind::Code);
+        assert_eq!(gone("show.ts", SURELY_VIDEO, false), Kind::Video);
+        let mut t = Tally::default();
+        for i in 0..TALLY_ENOUGH {
+            let n = format!("m{i}.ts");
+            std::fs::write(d.join(&n), "let a = 1;\n".repeat(40)).unwrap();
+            assert_eq!(scan_kind(&d.join(&n), &n, 440, false, &mut t), Kind::Code);
+        }
+        assert_eq!(scan_kind(&d.join("gone.ts"), "gone.ts", 440, false, &mut t), Kind::Code, "like the 16 before it");
+        std::fs::write(d.join("rec.ts"), ts_bytes(4, 188, 0)).unwrap();
+        assert_eq!(scan_kind(&d.join("rec.ts"), "rec.ts", 752, false, &mut Tally::default()), Kind::Video);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn online_only_files_are_not_opened() {
+        let d = std::env::temp_dir().join(format!("trees-tscloud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("loose.ts");
+        std::fs::write(&p, "let a = 1;\n").unwrap();
+        if !code_tree(&d) {
+            crate::cloud::mark_for_test(&p, true);
+            assert_eq!(kind(&p, "loose.ts"), Kind::Video, "the guess: it wasn't read");
+            crate::cloud::mark_for_test(&p, false);
+            assert_eq!(kind(&p, "loose.ts"), Kind::Code, "read once it's here");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

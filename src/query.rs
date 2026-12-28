@@ -3,7 +3,7 @@
 //!
 //! `type:video|image|audio|doc|code|archive|app|folder`, `ext:mp4`,
 //! `size:>1gb` / `size:<10mb` / `size:1mb..5mb`, `modified:<7d` (or
-//! `changed:`) / `modified:2026` / `modified:2026-03` / `modified:today`,
+//! `changed:`; m = minutes, h, d, w, mo = months, y) / `modified:2026` / `modified:2026-03` / `modified:today`,
 //! `tag:<name>`, `person:<name>`, `fav`, `in:<folder name>`.
 //!
 //! Parsing is pure (the clock is passed in) so it's easy to test; tags,
@@ -72,7 +72,7 @@ const KEYS: &[(&str, &str)] = &[
     ("type:", "video, image, audio, doc, code, archive, app, folder"),
     ("ext:", "a file extension, like mp4"),
     ("size:", "bigger or smaller than, like >1gb or <10mb"),
-    ("modified:", "when it changed, like <7d, 2026 or today"),
+    ("modified:", "when it changed, like <30m, <7d, <6mo or 2026"),
     ("tag:", "files with a tag"),
     ("person:", "photos of someone"),
     ("fav", "favourites only"),
@@ -209,18 +209,18 @@ pub fn parse_size(s: &str) -> Option<u64> {
     (n >= 0.0).then(|| (n * mul).round() as u64)
 }
 
-/// "7d", "3h", "2w", "6m" (months), "1y", "30min": seconds.
+/// "5m" or "30min" (minutes), "3h", "7d", "2w", "6mo" (months), "1y": seconds.
 pub fn parse_age(s: &str) -> Option<i64> {
     let s = s.trim().to_lowercase();
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
     let n: f64 = num.parse().ok()?;
-    let mul = match unit {
-        "min" | "mins" => 60.0,
+    let mul = match unit.trim() {
+        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
         "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
         "" | "d" | "day" | "days" => 86_400.0,
         "w" | "wk" | "week" | "weeks" => 7.0 * 86_400.0,
-        "m" | "mo" | "month" | "months" => 30.0 * 86_400.0,
+        "mo" | "mon" | "month" | "months" => 30.0 * 86_400.0,
         "y" | "yr" | "year" | "years" => 365.0 * 86_400.0,
         _ => return None,
     };
@@ -623,6 +623,7 @@ pub fn hints(text: &str, tags: &[String], people: &[String], folders: &[String],
                     use chrono::Datelike;
                     let year = chrono::DateTime::from_timestamp(now, 0).map(|t| t.with_timezone(&chrono::Local).year()).unwrap_or(2026);
                     push("today", "changed today".into());
+                    push("<30m", "in the last 30 minutes".into());
                     push("<7d", "in the last week".into());
                     push("<30d", "in the last month".into());
                     push(">1y", "more than a year ago".into());
@@ -763,6 +764,18 @@ mod tests {
         assert_eq!(parse_age("2w"), Some(14 * 86_400));
         assert_eq!(parse_age("1y"), Some(365 * 86_400));
         assert_eq!(parse_age("soon"), None);
+        // m is minutes, mo is months.
+        for s in ["5m", "5min", "5mins", "5 minutes", "5M"] {
+            assert_eq!(parse_age(s), Some(300), "{s}");
+        }
+        for s in ["6mo", "6mon", "6month", "6 months", "6MO"] {
+            assert_eq!(parse_age(s), Some(180 * 86_400), "{s}");
+        }
+        let q = Query::parse("modified:<5m", NOW);
+        assert_eq!((q.after, q.before), (Some(NOW - 300), None));
+        let q = Query::parse("modified:>6mo -modified:<30m", NOW);
+        assert_eq!(q.before, Some(NOW - 180 * 86_400));
+        assert_eq!(q.not_dates, [(Some(NOW - 1800), None)]);
         let q = Query::parse("size:<10mb", NOW);
         assert_eq!((q.min_size, q.max_size), (None, Some(10 * 1024 * 1024 - 1)));
         let q = Query::parse("size:1mb..5mb", NOW);

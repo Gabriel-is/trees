@@ -18,6 +18,9 @@ pub struct Entry {
     pub hidden: bool,
     pub readonly: bool,
     pub is_link: bool,
+    /// A file that's only in the cloud (OneDrive and the like): reading it
+    /// would download it, so previews and thumbnails leave it alone.
+    pub cloud: bool,
     /// Lower-cased extension without the dot ("" for folders and dotfiles).
     pub ext: String,
     pub kind: Kind,
@@ -147,6 +150,7 @@ impl Entry {
             hidden,
             readonly,
             is_link,
+            cloud: !is_dir && crate::fileops::is_cloud_only(meta),
             ext,
         }
     }
@@ -285,6 +289,7 @@ mod win_list {
                         hidden: a & (ATTR_HIDDEN | ATTR_SYSTEM) != 0,
                         readonly: a & ATTR_READONLY != 0,
                         is_link: false,
+                        cloud: !is_dir && crate::fileops::is_cloud_only_attrs(a),
                         ext,
                     })
                 };
@@ -483,7 +488,39 @@ pub fn matches_filter(name: &str, filter: &str) -> bool {
 pub fn wildcard(text: &str, pat: &str) -> bool {
     let pat = if pat.starts_with('*') { pat.to_string() } else { format!("*{pat}") };
     let pat = if pat.ends_with('*') || pat.contains('.') { pat } else { format!("{pat}*") };
+    // Only `?` can land inside a character; `*` and literals work on bytes.
+    if pat.contains('?') && !text.is_ascii() {
+        return glob_chars(text.as_bytes(), pat.as_bytes());
+    }
     glob(text.as_bytes(), pat.as_bytes())
+}
+
+/// `glob` for text that isn't all ASCII: `?` takes one whole character, and
+/// a `*` only ever ends between characters.
+fn glob_chars(t: &[u8], p: &[u8]) -> bool {
+    // Bytes in the character starting at `i` (`t` is valid UTF-8).
+    let step = |i: usize| 1 + t[i + 1..].iter().take_while(|&&b| b & 0xC0 == 0x80).count();
+    let (mut ti, mut pi, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'?' {
+            ti += step(ti);
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            ti += 1;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += step(mark);
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
 }
 
 fn glob(t: &[u8], p: &[u8]) -> bool {
@@ -828,9 +865,44 @@ mod tests {
             hidden: false,
             readonly: false,
             is_link: false,
+            cloud: false,
             kind: kind_of(&ext, is_dir),
             ext,
         }
+    }
+
+    #[test]
+    fn question_mark_is_one_character() {
+        // One byte used to match: "?" missed é (2 bytes), € (3) and emoji (4).
+        for c in ["a", "é", "€", "日", "🦊"] {
+            assert!(wildcard(&format!("x{c}y.txt"), "x?y.txt"), "{c}");
+            assert!(!wildcard(&format!("x{c}{c}y.txt"), "x?y.txt"), "{c} twice");
+            assert!(wildcard(&format!("x{c}{c}y.txt"), "x??y.txt"), "{c} twice");
+            // A `*` can't stop halfway through a character.
+            assert!(!wildcard(&format!("{c}x"), "??x"), "{c}x is two characters");
+        }
+        assert!(wildcard("été 2026.jpg", "?t? *.jpg"));
+        assert!(matches_filter("Café.txt", "caf?.txt"));
+        assert!(!matches_filter("Café.txt", "caf??.txt"));
+        assert!(wildcard("ünï", "*ï") && wildcard("ünï", "ü*ï"));
+    }
+
+    /// OFFLINE is one of the cloud-only marks, and one a test can set itself.
+    #[cfg(windows)]
+    #[test]
+    fn listings_carry_the_cloud_mark() {
+        let d = std::env::temp_dir().join(format!("trees-cloudmark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("dir")).unwrap();
+        std::fs::write(d.join("cloud.txt"), "x").unwrap();
+        std::fs::write(d.join("local.txt"), "x").unwrap();
+        crate::cloud::mark_for_test(&d.join("cloud.txt"), true);
+        for list in [list_dir(&d).unwrap(), list_dir_std(&d).unwrap()] {
+            let cloud: Vec<_> = list.iter().filter(|e| e.cloud).map(|e| e.name.as_str()).collect();
+            assert_eq!(cloud, ["cloud.txt"]);
+        }
+        assert!(Entry::from_path(&d.join("cloud.txt")).unwrap().cloud);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

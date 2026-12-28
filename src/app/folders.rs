@@ -132,7 +132,7 @@ impl App {
                 let name = m.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let ext = entries::ext_of(&name);
                 let kind = entries::kind_of(&ext, false);
-                if let Some(t) = self.thumbs.get(m, None, kind, &ext) {
+                if let Some(t) = self.thumbs.get(m, None, kind, &ext, false) {
                     thumbs.push((t.id(), t.size_vec2()));
                 }
             }

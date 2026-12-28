@@ -108,6 +108,7 @@ pub fn fake_entries(n: usize) -> Vec<Entry> {
                 hidden: false,
                 readonly: false,
                 is_link: false,
+                cloud: false,
                 ext,
             }
         })

@@ -7,7 +7,7 @@ use super::*;
 use crate::eggs;
 use crate::labels;
 use crate::query::{self, Query};
-use crate::search::{LabelSet, Matcher};
+use crate::search::Matcher;
 
 /// Search box state for the session.
 #[derive(Default)]
@@ -42,18 +42,17 @@ impl SearchUi {
 const BOX_ID: &str = "search-box";
 
 impl App {
-    /// The matcher for what's typed: tags, people and favourites looked up
-    /// in the shared label store first.
-    pub fn search_matcher(&mut self, text: &str) -> Matcher {
+    /// The matcher for what's typed. Tag and person names are matched to the
+    /// lists already in memory; their files are found once the search runs.
+    fn search_matcher(&self, text: &str) -> Matcher {
         let q = Query::parse(text, crate::folderinfo::now_secs());
         if !q.needs_labels() {
             return Matcher::from_query(q);
         }
         let want = self.label_queries(&q.tags, &q.people, q.fav);
         let unwanted = self.label_queries(&q.not_tags, &q.not_people, q.not_fav);
-        let sets = self.label_sets(&want);
-        let not_sets = self.label_sets(&unwanted);
-        Matcher::from_query(q).with_labels(sets).without_labels(not_sets)
+        // The store and the disk are read on the search's own thread.
+        Matcher::from_query(q).with_lookup(Box::new(move |cancel| tags::label_sets(&labels::db_path(), &want, &unwanted, cancel)))
     }
 
     /// Tag and person names (a prefix will do) as label-store lookups; an
@@ -82,22 +81,16 @@ impl App {
         want
     }
 
-    fn label_sets(&mut self, want: &[LabelQuery]) -> Vec<LabelSet> {
-        want.iter()
-            .map(|w| {
-                let paths = match w {
-                    LabelQuery::Tag(-1, _) | LabelQuery::Person(-1, _) => Vec::new(),
-                    w => self.labels.files_for(w),
-                };
-                Arc::new(paths.into_iter().collect::<std::collections::HashSet<PathBuf>>())
-            })
-            .collect()
-    }
-
     fn start_typed_search(&mut self, ctx: &egui::Context) {
         let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
         let q = self.tab_ref().filter.trim().to_string();
         if q.is_empty() {
+            return;
+        }
+        if roots.is_empty() && self.drives_rx.is_some() {
+            // Just started: the drives aren't listed yet.
+            self.search_due = Some(self.now + 0.1);
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
         let m = self.search_matcher(&q);
@@ -269,9 +262,9 @@ impl App {
         let tip = if listing {
             "Filters this list as you type. Filters like type:video or size:>1gb work too."
         } else if everywhere {
-            "Searches every drive as you type. Try type:video, size:>1gb, modified:<7d, tag:name, fav, in:folder, \"a phrase\", -word."
+            "Searches every drive as you type. Try type:video, size:>1gb, modified:<7d (m is minutes, mo is months), tag:name, fav, in:folder, \"a phrase\", -word."
         } else {
-            "Searches this folder and everything below it as you type. Try type:video, size:>1gb, modified:<7d, tag:name, fav, in:folder, \"a phrase\", -word."
+            "Searches this folder and everything below it as you type. Try type:video, size:>1gb, modified:<7d (m is minutes, mo is months), tag:name, fav, in:folder, \"a phrase\", -word."
         };
         // Bug #4: the scope button sits inside the box, so the box counts
         // as hovered too; over the button only the button's tip shows.

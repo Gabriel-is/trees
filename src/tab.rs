@@ -980,6 +980,7 @@ mod tests {
                 hidden: n.starts_with('.'),
                 readonly: false,
                 is_link: false,
+                cloud: false,
                 ext: entries::ext_of(n),
                 kind: entries::kind_of(&entries::ext_of(n), false),
             })

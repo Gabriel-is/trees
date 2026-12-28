@@ -74,7 +74,7 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("filter", "Typing in the search box filters this folder as you type"),
         ("deep", "Type in the search box in a folder: this folder and all its subfolders are searched as you type; results stream in, this folder's first"),
         ("scope", "The folder button inside the search box switches to Everywhere (every drive) and back; the suggestions list has the same two choices"),
-        ("tokens", "Filters work and combine: type:video, ext:mp4, size:>1gb, size:<10mb, modified:<7d, modified:2026, tag:<name>, fav, in:<folder>, \"a phrase\", -word"),
+        ("tokens", "Filters work and combine: type:video, ext:mp4, size:>1gb, size:<10mb, modified:<7d, modified:<30m (minutes), modified:<6mo (months), modified:2026, tag:<name>, fav, in:<folder>, \"a phrase\", -word"),
         ("tokenhints", "Typing ty, size: or tag: suggests the rest; Tab or a click takes it, arrows pick; a filter it can't read says so"),
         ("tabs", "Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch; middle-click a folder or tab"),
         ("tab-menu", "Drag a tab to reorder; right-click a tab: Duplicate, Pin (stays first, survives a restart), Close others / to the right; many tabs shrink to fit"),

@@ -189,6 +189,18 @@ pub struct Face {
     pub person: Option<(i64, String)>,
 }
 
+/// Why [`Labels::hash_for`] won't read a file: it's in the cloud, not here.
+#[derive(Debug)]
+pub struct OnlineOnly(pub PathBuf);
+
+impl std::fmt::Display for OnlineOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is online only (in the cloud, not on this computer). Open it once to download it, then try again", self.0.display())
+    }
+}
+
+impl std::error::Error for OnlineOnly {}
+
 pub struct Labels {
     conn: Connection,
     read_only: bool,
@@ -316,7 +328,7 @@ impl Labels {
         // it just to look up its labels: a hang on the network and space used
         // on the drive (review H10). Cached hashes above still work.
         if crate::fileops::is_cloud_only(&md) {
-            anyhow::bail!("{} is online-only (in the cloud, not on this computer); open or download it first", path.display());
+            return Err(OnlineOnly(path.to_path_buf()).into());
         }
         let h = hash_file(path)?;
         if !self.read_only {

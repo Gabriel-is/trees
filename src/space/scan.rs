@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 use super::categories as cat;
+use crate::entries::Kind;
+use crate::tsniff;
 
 /// Files kept individually per folder in the tree; the rest of that folder's
 /// files become one "N smaller files" entry, so a drive with millions of
@@ -47,6 +49,8 @@ pub struct Node {
     pub unseen: bool,
     /// Couldn't be read (access denied).
     pub denied: bool,
+    /// A `.ts` / `.mts` that's TypeScript, not video.
+    pub ts_code: bool,
     /// Newest modification time below this node (unix seconds).
     pub newest: i64,
     /// Sorted biggest first.
@@ -151,6 +155,9 @@ pub struct DirRec {
     /// The junk category and repo state it was read under.
     forced: Option<String>,
     in_repo: bool,
+    /// Read as part of a JS/TS project above; and whether it holds a project file itself.
+    in_project: bool,
+    has_marker: bool,
     has_cargo: bool,
     file_bytes: u64,
     file_count: u64,
@@ -277,19 +284,6 @@ fn secs(t: std::io::Result<SystemTime>) -> Option<i64> {
     t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64)
 }
 
-#[cfg(windows)]
-fn is_placeholder(md: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const OFFLINE: u32 = 0x1000;
-    const RECALL_ON_OPEN: u32 = 0x40000;
-    const RECALL_ON_DATA: u32 = 0x400000;
-    md.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA) != 0
-}
-#[cfg(not(windows))]
-fn is_placeholder(_md: &fs::Metadata) -> bool {
-    false
-}
-
 /// Bytes a file really takes on disk. Unix: allocated blocks (sparse files
 /// and hard links stop over-counting). Windows: its length.
 #[cfg(unix)]
@@ -327,6 +321,8 @@ struct DirInfo {
     /// Category forced by a junk folder above, and the index of that junk entry.
     forced: Option<(&'static str, usize)>,
     in_repo: bool,
+    /// Inside a JS/TS project: every `.ts` is code (see `tsniff.rs`).
+    in_project: bool,
 }
 
 fn mtime_ns(md: &fs::Metadata) -> i64 {
@@ -339,7 +335,7 @@ fn unchanged<'a>(ctx: &Ctx<'a>, path: &Path, info: &DirInfo, prev: Option<&Node>
     prev?;
     let rec = ctx.prev?.get(path)?;
     let md = fs::metadata(path).ok()?;
-    if mtime_ns(&md) != rec.mtime || rec.forced.as_deref() != info.forced.map(|f| f.0) || rec.in_repo != info.in_repo {
+    if mtime_ns(&md) != rec.mtime || rec.forced.as_deref() != info.forced.map(|f| f.0) || rec.in_repo != info.in_repo || rec.in_project != info.in_project {
         return None;
     }
     for (name, size, mtime, _) in rec.big.iter().filter(|b| b.1 >= BIG) {
@@ -390,7 +386,7 @@ fn acc_from(ctx: &Ctx, path: &Path, rec: &DirRec) -> Acc {
 }
 
 /// Register junk folders among `names` and work out each subfolder's context.
-fn plan_subdirs(path: &Path, names: Vec<String>, info: &DirInfo, in_repo: bool, has_cargo: bool, junk_here: &mut Vec<Junk>) -> Vec<(PathBuf, String, DirInfo)> {
+fn plan_subdirs(path: &Path, names: Vec<String>, info: &DirInfo, in_repo: bool, in_project: bool, has_cargo: bool, junk_here: &mut Vec<Junk>) -> Vec<(PathBuf, String, DirInfo)> {
     names
         .into_iter()
         .map(|fname| {
@@ -404,7 +400,7 @@ fn plan_subdirs(path: &Path, names: Vec<String>, info: &DirInfo, in_repo: bool, 
                     forced = Some((c, usize::MAX - (junk_here.len() - 1)));
                 }
             }
-            (p, fname, DirInfo { forced, in_repo })
+            (p, fname, DirInfo { forced, in_repo, in_project })
         })
         .collect()
 }
@@ -554,7 +550,7 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
         job.bytes.fetch_add(rec.file_bytes, Ordering::Relaxed);
         let names: Vec<String> = prev.children.iter().filter(|c| c.is_dir && !c.unseen).map(|c| c.name.clone()).collect();
         let mut junk_here = Vec::new();
-        let subdirs = plan_subdirs(path, names, &info, rec.in_repo || prev.children.iter().any(|c| c.is_dir && c.name == ".git"), rec.has_cargo, &mut junk_here);
+        let subdirs = plan_subdirs(path, names, &info, rec.in_repo || prev.children.iter().any(|c| c.is_dir && c.name == ".git"), rec.in_project || rec.has_marker, rec.has_cargo, &mut junk_here);
         let subdirs = commit(ctx, &info, acc_from(ctx, path, rec), junk_here, rec.forced_bytes, subdirs);
         ctx.index.lock().unwrap().insert(path.to_path_buf(), rec.clone());
         let files: Vec<Node> = prev.children.iter().filter(|c| !c.is_dir && !c.unseen).cloned().collect();
@@ -572,6 +568,9 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
     let entries: Vec<fs::DirEntry> = rd.flatten().collect();
     let in_repo = info.in_repo || entries.iter().any(|e| e.file_name() == ".git");
     let has_cargo = entries.iter().any(|e| e.file_name() == "Cargo.toml");
+    let has_marker = entries.iter().any(|e| e.file_name().to_str().is_some_and(tsniff::is_marker));
+    let in_project = info.in_project || has_marker;
+    let mut tally = tsniff::Tally::default();
 
     let mut local = Acc::default();
     let mut files: Vec<Node> = Vec::new();
@@ -579,7 +578,7 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
     let mut junk_here: Vec<Junk> = Vec::new();
     let mut file_bytes = 0u64;
     let mut forced_bytes = (0u64, 0u64);
-    let mut rec = DirRec { mtime: dir_mtime, forced: info.forced.map(|f| f.0.to_string()), in_repo: info.in_repo, has_cargo, ..Default::default() };
+    let mut rec = DirRec { mtime: dir_mtime, forced: info.forced.map(|f| f.0.to_string()), in_repo: info.in_repo, in_project: info.in_project, has_marker, has_cargo, ..Default::default() };
     let mut all_big: Vec<(String, u64, i64, String)> = Vec::new();
 
     for e in entries {
@@ -604,7 +603,7 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
             continue;
         }
         let Ok(md) = e.metadata() else { continue };
-        if is_placeholder(&md) {
+        if crate::fileops::is_cloud_only(&md) {
             continue; // cloud-only files take no space here
         }
         let size = disk_bytes(ctx, &md);
@@ -615,6 +614,13 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
         job.files.fetch_add(1, Ordering::Relaxed);
         job.bytes.fetch_add(size, Ordering::Relaxed);
 
+        // TypeScript and video share .ts / .mts. Junk counts as junk either
+        // way, so nothing in there is opened.
+        let ts_code = tsniff::ambiguous(cat::ext_of(&name_l))
+            && match info.forced {
+                Some(_) => in_project || tsniff::by_name(&p, &fname) == Some(Kind::Code),
+                None => tsniff::scan_kind(&p, &fname, md.len(), in_project, &mut tally) == Kind::Code,
+            };
         let path_l = cat::norm(&p.to_string_lossy());
         let c: String = match info.forced {
             Some((c, _)) => {
@@ -622,7 +628,7 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
                 forced_bytes.1 += 1;
                 c.to_string()
             }
-            None => cat::classify(&path_l, &name_l, None, in_repo, &[]).to_string(),
+            None => cat::classify(&path_l, &name_l, ts_code, None, in_repo, &[]).to_string(),
         };
         let ce = local.cats.entry(c.clone()).or_default();
         ce.0 += size;
@@ -654,7 +660,7 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
             local.downloads_old.1 += size;
             push_top(&mut local.downloads_top, (size, p.clone()), 20);
         }
-        files.push(Node { name: fname, size, files: 1, newest: mtime, ..Default::default() });
+        files.push(Node { name: fname, size, files: 1, newest: mtime, ts_code, ..Default::default() });
     }
 
     if !(files.is_empty() && subdir_names.is_empty()) {
@@ -678,7 +684,7 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
 
     // Register junk folders found here in the shared list so their sizes can
     // be filled in as their insides are scanned; remap local indices.
-    let subdirs = plan_subdirs(path, subdir_names, &info, in_repo, has_cargo, &mut junk_here);
+    let subdirs = plan_subdirs(path, subdir_names, &info, in_repo, in_project, has_cargo, &mut junk_here);
     let subdirs = commit(ctx, &info, local, junk_here, forced_bytes, subdirs);
 
     let own_files = files.len() as u64;
@@ -765,6 +771,7 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
     let path_l = cat::norm(&root.to_string_lossy());
     let in_repo = root.ancestors().any(|a| a.join(".git").exists());
+    let in_project = root.ancestors().skip(1).any(tsniff::has_marker);
     // A scan started inside a junk folder still counts it as junk.
     let mut tree = {
         let name_l = name.to_lowercase();
@@ -773,9 +780,9 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
             Some((kind, reason, c)) => {
                 let mut acc = ctx.acc.lock().unwrap();
                 acc.junk.push(Junk { path: root.clone(), kind: kind.into(), reason: reason.into(), bytes: 0, files: 0 });
-                DirInfo { forced: Some((c, acc.junk.len() - 1)), in_repo }
+                DirInfo { forced: Some((c, acc.junk.len() - 1)), in_repo, in_project }
             }
-            None => DirInfo { forced: None, in_repo },
+            None => DirInfo { forced: None, in_repo, in_project },
         };
         scan_dir(&ctx, root, name, info, prev_tree, 0)
     };
@@ -965,6 +972,52 @@ mod tests {
         assert_eq!(r3.analysis.largest.first(), full.analysis.largest.first());
         let many = r3.tree.children.iter().find(|c| c.name == "many").unwrap();
         assert_eq!(many.children.len(), FILES_PER_DIR, "reused folders keep their file nodes");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn typescript_is_not_counted_as_video() {
+        let d = std::env::temp_dir().join(format!("trees-scants-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let mut packets = vec![0u8; 188 * 40];
+        packets.iter_mut().step_by(188).for_each(|b| *b = 0x47);
+        let text = "export const a = 1;\n".repeat(200);
+        for p in ["rec", "loose", "proj/src/deep", "mixed"] {
+            fs::create_dir_all(d.join(p)).unwrap();
+        }
+        fs::write(d.join("rec/news.ts"), &packets).unwrap();
+        fs::write(d.join("rec/clip.MTS"), &packets).unwrap();
+        fs::write(d.join("loose/util.ts"), &text).unwrap();
+        fs::write(d.join("loose/types.d.ts"), &text).unwrap();
+        fs::write(d.join("proj/package.json"), "{}").unwrap();
+        fs::write(d.join("proj/src/deep/app.ts"), &text).unwrap();
+        fs::write(d.join("mixed/show.ts"), &packets).unwrap();
+        // The temp folder may itself be inside a project: then all is code.
+        let above = d.ancestors().any(tsniff::has_marker);
+        let check = |r: &ScanResult| {
+            if above {
+                return;
+            }
+            assert_eq!(r.analysis.cats.get("video").map(|c| c.1), Some(3), "{:?}", r.analysis.cats);
+            let kind = |path: &[&str]| {
+                let names: Vec<String> = path.iter().map(|s| s.to_string()).collect();
+                crate::treemap::file_kind(r.tree.at(&names).unwrap()).unwrap()
+            };
+            assert_eq!(kind(&["rec", "news.ts"]), Kind::Video);
+            assert_eq!(kind(&["loose", "util.ts"]), Kind::Code);
+            assert_eq!(kind(&["proj", "src", "deep", "app.ts"]), Kind::Code);
+        };
+        let r1 = run(&job_from(&d, None)).unwrap();
+        check(&r1);
+        let r2 = run(&job_from(&d, Some(r1.clone()))).unwrap();
+        assert_eq!(r2.read, 0, "nothing changed: reused");
+        check(&r2);
+        // A project file added above: the folders below are read again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(d.join("mixed/tsconfig.json"), "{}").unwrap();
+        fs::write(d.join("tsconfig.json"), "{}").unwrap();
+        let r3 = run(&job_from(&d, Some(r2))).unwrap();
+        assert!(r3.analysis.cats.get("video").is_none(), "{:?}", r3.analysis.cats);
         fs::remove_dir_all(&d).unwrap();
     }
 
