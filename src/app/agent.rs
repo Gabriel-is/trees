@@ -18,6 +18,10 @@ use crate::entries::SortKey;
 /// click meant for something else mustn't land on it.
 const READ_FIRST: f64 = 0.8;
 
+/// After a no, that client can't ask anything new for this long, so the
+/// person can get to the Agent access window.
+const AFTER_NO: f64 = 30.0;
+
 pub struct AgentUi {
     pub surface: Arc<Surface>,
     server: Option<Server>,
@@ -30,6 +34,8 @@ pub struct AgentUi {
     /// Copies, moves and deletes an agent is waiting for.
     jobs: Vec<AgentJob>,
     seen: Seen,
+    /// The person said no to this client: no new questions until then.
+    no_until: std::collections::HashMap<String, f64>,
     /// Where the active tab was last frame, to tell when it moved.
     was_at: Option<Location>,
     pub panels: Vec<Panel>,
@@ -47,8 +53,8 @@ struct AgentJob {
     call: u64,
     client: String,
     job: Arc<Progress>,
-    /// Since when its "Replace or skip?" has been up.
-    asking: Option<f64>,
+    /// Which "Replace or skip?" is up, and since when.
+    asking: Option<(PathBuf, f64)>,
 }
 
 pub fn folder() -> PathBuf {
@@ -121,7 +127,7 @@ impl AgentUi {
             .log_file(folder().join("changes.jsonl"))
             .wake(move || c.request_repaint())
             .build();
-        AgentUi { surface, server: None, clients: None, open: false, name: String::new(), problem: None, shown: None, jobs: Vec::new(), seen: Seen::new(), was_at: None, panels, layout, before: Vec::new(), save_at: None, resized: false, found: Some(found) }
+        AgentUi { surface, server: None, clients: None, open: false, name: String::new(), problem: None, shown: None, jobs: Vec::new(), seen: Seen::new(), no_until: Default::default(), was_at: None, panels, layout, before: Vec::new(), save_at: None, resized: false, found: Some(found) }
     }
 
     pub fn asking(&self) -> bool {
@@ -153,14 +159,15 @@ fn elsewhere(p: &Path) -> bool {
 /// folders like .ssh, PowerShell's profiles, trees' own settings. Short names
 /// (PROGRA~1) can hide any of them.
 fn touchy(p: &Path) -> bool {
-    const NAMES: &[&str] = &["windows", "program files", "program files (x86)", "programdata", "appdata", "startup", "powershell", "windowspowershell", "$recycle.bin", "system volume information", "etc", "bin", "sbin", "usr", "library"];
+    const NAMES: &[&str] = &["windows", "program files", "program files (x86)", "programdata", "appdata", "startup", "powershell", "windowspowershell", "$recycle.bin", "system volume information"];
+    const UNIX: &[&str] = &["etc", "bin", "sbin", "usr", "library"];
     let names = |p: &Path| {
         lower(p).starts_with(lower(&crate::settings::config_dir()))
             || p.components().any(|c| match c {
                 Component::Normal(n) => {
                     let n = n.to_string_lossy().to_lowercase();
                     let n = n.trim_end_matches(['.', ' ']);
-                    NAMES.contains(&n) || n.starts_with('.') || n.split('~').nth(1).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+                    NAMES.contains(&n) || (!cfg!(windows) && UNIX.contains(&n)) || n.starts_with('.') || n.split('~').nth(1).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
                 }
                 _ => false,
             })
@@ -318,11 +325,27 @@ fn judge(c: &Call) -> Verdict {
         why.push("Opening a file can run a program.".into());
     }
     if let (Some(p), Some(n)) = (c.text("path"), c.text("name")) {
-        if ext(p) != ext(n) {
+        // "v1.2" is a folder's name, not a kind; "x.{...}" makes it a special one.
+        let folder = !far && from.first().is_some_and(|p| p.is_dir()) && !n.contains('{');
+        if ext(p) != ext(n) && !folder {
             why.push("This changes what kind of file it is.".into());
         }
     }
     if why.is_empty() { Verdict::Allow } else { Verdict::Ask(Some(why.join(" "))) }
+}
+
+/// The person said yes to the files as they were. So agents change nothing
+/// while a question about files is up, nor until their last copy, move or
+/// delete has ended; and none deletes while trees is still moving files.
+fn must_wait(c: &Call, asks: &[Call], agent_jobs: bool, any_jobs: bool) -> Option<Refusal> {
+    if !on_files(c) || c.dry_run {
+        return None;
+    }
+    if asks.iter().any(|a| a.id < c.id && on_files(a)) {
+        return Some(Refusal::new("question_open", "The user is answering a question about files. Try again after that."));
+    }
+    let deletes = matches!(c.command.as_str(), "recycle" | "delete_forever");
+    (agent_jobs || (deletes && any_jobs)).then_some(Refusal::new("busy", "trees is still copying, moving or deleting. Try again when running_jobs in state is 0."))
 }
 
 /// What a question was about when it was last checked: (fingerprint, how
@@ -376,20 +399,19 @@ impl Host for Hands<'_> {
     }
 
     fn check(&mut self, c: &Call) -> Verdict {
-        // Files stay as they are while the person reads a question about some.
-        if on_files(c) && !c.dry_run && self.0.agent.surface.asks().iter().any(|a| a.call.id < c.id && on_files(&a.call)) {
-            return Verdict::Refuse(Refusal::new("question_open", "The user is answering a question about files. Try again after that."));
+        let asks: Vec<Call> = self.0.agent.surface.asks().into_iter().map(|a| a.call).collect();
+        let running = self.0.jobs.iter().any(|j| !j.finished.load(std::sync::atomic::Ordering::Acquire));
+        if let Some(r) = must_wait(c, &asks, !self.0.agent.jobs.is_empty(), running) {
+            return Verdict::Refuse(r);
         }
-        if c.command == "undo" && c.text("what") == Some("files") {
-            // It may be the user's own change.
-            return match self.0.undo.last() {
-                Some(u) => Verdict::Ask(Some(format!("{}.", u.label()))),
-                None => Verdict::Refuse(Refusal::new("nothing_to_undo", "There is nothing to undo.")),
-            };
+        let v = self.look(c);
+        let (now, ui) = (self.0.now, &self.0.agent);
+        if matches!(v, Verdict::Ask(_)) && !c.dry_run && !ui.seen.contains_key(&c.id) && ui.no_until.get(&c.client).is_some_and(|t| now < *t) {
+            return Verdict::Refuse(Refusal::new("said_no", "The user just said no to something. Wait half a minute before asking for anything else."));
         }
-        match judge(c) {
-            Verdict::Ask(Some(text)) if on_files(c) && !c.dry_run => {
-                let from = call_paths(c).map(|p| p.0).unwrap_or_default();
+        match v {
+            Verdict::Ask(Some(text)) if !c.dry_run => {
+                let from = if on_files(c) { call_paths(c).map(|p| p.0).unwrap_or_default() } else { Vec::new() };
                 // Not on other computers: nothing looks there before the yes.
                 let now = if from.iter().any(|p| elsewhere(p)) { 0 } else { fingerprint(&from) };
                 Verdict::Ask(Some(note_changes(&mut self.0.agent.seen, c.id, now, text)))
@@ -399,6 +421,23 @@ impl Host for Hands<'_> {
     }
 
     fn run(&mut self, c: &Call) -> Result<Ran, Refusal> {
+        self.act(c)
+    }
+}
+
+impl Hands<'_> {
+    fn look(&mut self, c: &Call) -> Verdict {
+        if c.command == "undo" && c.text("what") == Some("files") {
+            // It may be the user's own change.
+            return match self.0.undo.last() {
+                Some(u) => Verdict::Ask(Some(format!("{}.", u.label()))),
+                None => Verdict::Refuse(Refusal::new("nothing_to_undo", "There is nothing to undo.")),
+            };
+        }
+        judge(c)
+    }
+
+    fn act(&mut self, c: &Call) -> Result<Ran, Refusal> {
         let (a, ctx) = (&mut *self.0, self.1);
         let (paths, to) = call_paths(c)?;
         let first = paths.first().or(to.as_ref()).cloned();
@@ -643,6 +682,26 @@ impl App {
 
     // ------------------------------------------------------------- layout
 
+    /// trees is closing: save a change that hasn't settled yet.
+    pub(super) fn save_layout_now(&mut self) {
+        self.layout_from_settings();
+        if self.agent.save_at.take().is_some() {
+            let _ = self.agent.layout.save();
+        }
+    }
+
+    fn layout_from_settings(&mut self) {
+        let s = &self.settings;
+        let ui = &mut self.agent;
+        let old = ui.layout.value.clone();
+        let _ = ui.layout.value.set_hidden(&ui.panels, "preview", !s.preview_pane);
+        let _ = ui.layout.value.resize(&ui.panels, "places", s.sidebar_width);
+        let _ = ui.layout.value.resize(&ui.panels, "preview", s.pane_width);
+        if ui.layout.value != old {
+            ui.save_at = Some(self.now + 1.0);
+        }
+    }
+
     /// Keep the layout, its file and the settings the rest of trees reads
     /// (preview pane, widths) the same, whichever of them changed.
     fn layout_tick(&mut self, ctx: &egui::Context) {
@@ -662,15 +721,8 @@ impl App {
             FileChange::Broken(e) => self.toast(format!("layout.toml can't be used: {}", truncate(e.lines().next().unwrap_or_default(), 120))),
             FileChange::None => {}
         }
-        let s = &self.settings;
+        self.layout_from_settings();
         let ui = &mut self.agent;
-        let old = ui.layout.value.clone();
-        let _ = ui.layout.value.set_hidden(&ui.panels, "preview", !s.preview_pane);
-        let _ = ui.layout.value.resize(&ui.panels, "places", s.sidebar_width);
-        let _ = ui.layout.value.resize(&ui.panels, "preview", s.pane_width);
-        if ui.layout.value != old {
-            ui.save_at = Some(self.now + 1.0);
-        }
         // Only when it settles: not for every pixel of a drag.
         if ui.save_at.is_some_and(|t| self.now >= t) {
             ui.save_at = None;
@@ -720,7 +772,7 @@ impl App {
         // In the margin: it takes no room, and what's in the panel wins.
         let top = ui.max_rect();
         let r = egui::Rect::from_min_max(egui::pos2(top.left(), top.top() - 4.0), egui::pos2(top.right(), top.top() + 6.0));
-        let resp = ui.interact(r, ui.id().with("grip"), Sense::drag());
+        let resp = ui.interact(r, ui.id().with("grip"), Sense::click_and_drag());
         let resp = resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to the other side of the window");
         if resp.hovered() || resp.dragged() {
             for i in -1..=1 {
@@ -771,10 +823,13 @@ impl App {
 
     /// Who started a job that asks "Replace or skip?", if an agent did, and
     /// whether the question has been up long enough to be answered.
-    pub(super) fn agent_conflict(&mut self, job: &Arc<Progress>) -> Option<(String, bool)> {
+    pub(super) fn agent_conflict(&mut self, job: &Arc<Progress>, about: &Path, focused: bool) -> Option<(String, bool)> {
         let now = self.now;
         let j = self.agent.jobs.iter_mut().find(|j| Arc::ptr_eq(&j.job, job))?;
-        Some((j.client.clone(), now - *j.asking.get_or_insert(now) >= READ_FIRST))
+        if !focused || j.asking.as_ref().is_none_or(|a| a.0 != about) {
+            j.asking = Some((about.to_path_buf(), now));
+        }
+        Some((j.client.clone(), j.asking.as_ref().is_some_and(|a| now - a.1 >= READ_FIRST)))
     }
 
     /// Something else is in front of the question, or trees isn't in front:
@@ -807,6 +862,9 @@ impl App {
         let answer = question(ctx, &self.theme, &ask, ready);
         if let Some(yes) = answer {
             self.agent.surface.answer(ask.id, yes);
+            if !yes {
+                self.agent.no_until.insert(ask.call.client.clone(), self.now + AFTER_NO);
+            }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -1060,6 +1118,25 @@ mod tests {
         let far = text("rename", json!({"path": r"\\server\s\a.txt", "name": "a.exe"}));
         assert!(far.contains("another computer") && far.contains("what kind"), "{far}");
         assert!(text("delete_forever", json!({"paths": [r"\\server\s\a", r"\\server\s\b"]})).contains("2 items"));
+    }
+
+    #[test]
+    fn nothing_changes_under_a_question_or_a_running_delete() {
+        let at = |id: u64, command: &str, dry: bool| Call { id, ..call(command, json!({}), dry) };
+        let code = |r: Option<Refusal>| r.map(|r| r.code.to_string());
+        let ask = [at(5, "delete_forever", false)];
+        for c in ["rename", "move_to", "copy_to", "new_folder", "recycle", "delete_forever", "open"] {
+            assert_eq!(code(must_wait(&at(6, c, false), &ask, false, false)).as_deref(), Some("question_open"), "{c}");
+            // The yes is given, and the delete is still working its way down.
+            assert_eq!(code(must_wait(&at(6, c, false), &[], true, true)).as_deref(), Some("busy"), "{c}");
+        }
+        // The call being asked about, looking, and dry runs go on.
+        assert_eq!(code(must_wait(&at(5, "delete_forever", false), &ask, false, false)), None);
+        assert_eq!(code(must_wait(&at(6, "list", false), &ask, true, true)), None);
+        assert_eq!(code(must_wait(&at(6, "recycle", true), &ask, true, true)), None);
+        // The person's own copy only holds up deletes.
+        assert_eq!(code(must_wait(&at(6, "rename", false), &[], false, true)), None);
+        assert_eq!(code(must_wait(&at(6, "recycle", false), &[], false, true)).as_deref(), Some("busy"));
     }
 
     #[test]

@@ -2141,7 +2141,7 @@ impl App {
             let for_good = j.replace_is_permanent();
             // An agent's comes up unexpected: a click meant for something
             // else mustn't land on it.
-            let agent = self.agent_conflict(&j);
+            let agent = self.agent_conflict(&j, &dst, ctx.input(|i| i.focused));
             let ready = agent.as_ref().is_none_or(|a| a.1);
             if !ready {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -2603,6 +2603,7 @@ impl eframe::App for App {
             self.settings.pinned_tabs = self.tabs[..self.tab_pins.min(self.tabs.len())].iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
         }
         self.settings.tabs = self.settings.tabs_on_exit(self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect());
+        self.save_layout_now();
         self.settings.save();
         self.feedback.save();
         crate::share::shutdown();
