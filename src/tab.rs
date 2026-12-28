@@ -230,7 +230,7 @@ pub struct Tab {
     pub error: Option<String>,
     pub loading: Option<Receiver<std::io::Result<Listing>>>,
     /// The sort the last `poll` asked for: a reload sorts on its worker with it.
-    sort_hint: Sort,
+    pub sort_hint: Sort,
     /// The last folder listing, compactly, for the watcher's "what changed"
     /// and for keeping the selection without hashing every path.
     fingerprint: Option<Arc<Fingerprint>>,
@@ -409,6 +409,13 @@ impl Tab {
         }
     }
 
+    /// The order to read the first folder in (before the first `poll`), so
+    /// the worker sorts it and the window doesn't have to.
+    pub fn sorted_by(mut self, sort: Sort) -> Tab {
+        self.sort_hint = sort;
+        self
+    }
+
     pub fn title(&self) -> String {
         if let Some(s) = &self.search {
             return format!("Search: {}", s.query);
@@ -421,8 +428,9 @@ impl Tab {
     pub fn reload(&mut self, ctx: &egui::Context) {
         self.search = None;
         let Some(dir) = self.loc.folder().map(Path::to_path_buf) else {
+            self.loading = None;
             drop_off_thread(std::mem::take(&mut self.entries));
-        self.fingerprint = None;
+            self.fingerprint = None;
             self.visible.clear();
             self.error = None;
             self.watcher = None;
@@ -866,6 +874,8 @@ impl Tab {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let p = crate::search::start_with(m, scope, roots, tx, cancel.clone(), ctx.clone());
+        // A folder still being read mustn't land on top of the results.
+        self.loading = None;
         drop_off_thread(std::mem::take(&mut self.entries));
         self.fingerprint = None;
         self.visible.clear();
@@ -882,6 +892,8 @@ impl Tab {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let p = crate::search::start_with(crate::search::Matcher::all_files(), Some(dir.clone()), &[], tx, cancel.clone(), ctx.clone());
+        // A folder still being read mustn't land on top of the results.
+        self.loading = None;
         drop_off_thread(std::mem::take(&mut self.entries));
         self.fingerprint = None;
         self.visible.clear();
@@ -901,6 +913,8 @@ impl Tab {
         let cancel = Arc::new(AtomicBool::new(false));
         let p = crate::search::start_with(crate::search::Matcher::of_kind(kind), None, roots, tx, cancel.clone(), ctx.clone());
         self.loc = Location::Computer;
+        // A folder still being read mustn't land on top of the results.
+        self.loading = None;
         drop_off_thread(std::mem::take(&mut self.entries));
         self.fingerprint = None;
         self.visible.clear();
@@ -967,6 +981,48 @@ mod tests {
             .collect();
         t.refilter(false);
         t
+    }
+
+    /// A slow folder that finishes after a search or library list started
+    /// must not replace the results.
+    #[test]
+    fn late_folder_listing_does_not_replace_results() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("trees-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start: [fn(&mut Tab, &egui::Context, &Path); 3] = [
+            |t, c, _| t.start_subtree(c),
+            |t, c, d| t.start_search("a".into(), crate::search::Matcher::all_files(), false, c, &[d.to_path_buf()]),
+            |t, c, d| t.start_library(entries::Kind::Video, "All videos", c, &[d.to_path_buf()]),
+        ];
+        for go in start {
+            let mut t = Tab::new(Location::Folder(dir.clone()));
+            let (_tx, rx) = channel();
+            t.loading = Some(rx);
+            go(&mut t, &ctx, &dir);
+            assert!(t.search.is_some() && t.loading.is_none());
+        }
+        let mut t = Tab::new(Location::Computer);
+        let (_tx, rx) = channel();
+        t.loading = Some(rx);
+        t.reload(&ctx);
+        assert!(t.loading.is_none(), "This PC");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_listing_is_sorted_the_saved_way_on_the_worker() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("trees-first-sort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), vec![0u8; 1]).unwrap();
+        std::fs::write(dir.join("b.txt"), vec![0u8; 50]).unwrap();
+        let sort = Sort { key: entries::SortKey::Size, descending: true, folders_first: true };
+        let mut t = Tab::new(Location::Folder(dir.clone())).sorted_by(sort);
+        t.reload(&ctx);
+        let got = t.loading.take().unwrap().recv().unwrap().unwrap();
+        assert!(got.sort == sort && got.entries[0].name == "b.txt");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

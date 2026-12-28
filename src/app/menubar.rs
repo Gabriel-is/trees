@@ -79,7 +79,7 @@ impl App {
             ui.menu_button("File", |ui| {
                 if item(ui, true, "New tab", "Ctrl+T") {
                     let loc = self.tab_ref().loc.clone();
-                    let mut t = Tab::new(loc);
+                    let mut t = Tab::new(loc).sorted_by(self.settings.sort);
                     t.reload(ctx);
                     self.tabs.push(t);
                     self.active = self.tabs.len() - 1;

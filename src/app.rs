@@ -305,6 +305,7 @@ impl App {
             tabs.push(Tab::new(dirs::home_dir().map(Location::Folder).unwrap_or(Location::Computer)));
         }
         for t in &mut tabs {
+            t.sort_hint = settings.sort;
             t.reload(&cc.egui_ctx);
         }
         let cfg = crate::settings::config_dir();
@@ -767,7 +768,7 @@ impl App {
                 }
             }
             Action::OpenNewTab(p) => {
-                let mut t = Tab::new(Location::Folder(p));
+                let mut t = Tab::new(Location::Folder(p)).sorted_by(self.settings.sort);
                 t.reload(ctx);
                 self.tabs.push(t);
             }
@@ -1016,7 +1017,7 @@ impl App {
             Action::Library(kind) => {
                 let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
                 let title = library_title(kind);
-                let mut t = Tab::new(Location::Computer);
+                let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
                 t.start_library(kind, title, ctx, &roots);
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
@@ -1053,7 +1054,7 @@ impl App {
                 self.tab().view = TabView::TreeMap;
             }
             Action::Subtree(p) => {
-                let mut t = Tab::new(Location::Folder(p));
+                let mut t = Tab::new(Location::Folder(p)).sorted_by(self.settings.sort);
                 t.start_subtree(ctx);
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
@@ -1065,7 +1066,7 @@ impl App {
                 }
             }
             Action::ShowFiles { title, paths } => {
-                let mut t = Tab::new(Location::Computer);
+                let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
                 t.show_list(title, paths.iter().filter_map(|p| entries::Entry::from_path(p).ok()).collect());
                 t.resort(self.settings.sort, self.settings.show_hidden);
                 self.tabs.push(t);
@@ -1105,7 +1106,7 @@ impl App {
             match (k, cmd, m.shift, m.alt) {
                 (Key::T, true, false, _) => {
                     let loc = self.tab_ref().loc.clone();
-                    let mut t = Tab::new(loc);
+                    let mut t = Tab::new(loc).sorted_by(self.settings.sort);
                     t.reload(ctx);
                     self.tabs.push(t);
                     self.active = self.tabs.len() - 1;
@@ -1392,7 +1393,7 @@ impl App {
                 }
             }
             Some(Cmd::Duplicate(i)) => {
-                let mut t = Tab::new(self.tabs[i].loc.clone());
+                let mut t = Tab::new(self.tabs[i].loc.clone()).sorted_by(self.settings.sort);
                 t.reload(ctx);
                 let at = (i + 1).max(self.tab_pins);
                 self.tabs.insert(at, t);
@@ -1402,7 +1403,7 @@ impl App {
             Some(Cmd::Move(from, to)) => tabstrip::move_tab(&mut self.tabs, &mut self.active, from, to),
             Some(Cmd::New) => {
                 let loc = self.tab_ref().loc.clone();
-                let mut t = Tab::new(loc);
+                let mut t = Tab::new(loc).sorted_by(self.settings.sort);
                 t.reload(ctx);
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
@@ -1926,13 +1927,13 @@ impl App {
                 first.get_or_insert(i);
                 continue;
             }
-            let mut t = Tab::new(Location::Folder(p.clone()));
+            let mut t = Tab::new(Location::Folder(p.clone())).sorted_by(self.settings.sort);
             t.reload(&ctx);
             self.tabs.push(t);
             first.get_or_insert(self.tabs.len() - 1);
         }
         if self.tabs.is_empty() {
-            let mut t = Tab::new(Location::Computer);
+            let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
             t.reload(&ctx);
             self.tabs.push(t);
         }
