@@ -27,6 +27,8 @@
 
 - Double-click could open the wrong item.
 - File operations that failed partway could leave half a copy behind.
+- Copying a folder no longer stops at one file that can't be read: trees copies the rest and tells you what it skipped.
+- Replacing a file on a drive with no Recycle Bin (network drives, some USB sticks) asks first, because it can't be undone.
 - Online-only files (OneDrive and others) are no longer downloaded just by looking at them.
 - TypeScript files no longer count as videos.
 - A slow folder that finished loading late could replace your search results.
