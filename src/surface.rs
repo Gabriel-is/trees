@@ -106,7 +106,7 @@ unsafe fn reset_gl(gl: &glow::Context) {
 
 /// End of a frame: put GL back the way egui's painter wants it (in case a
 /// player left something bound), then wait for the display's next refresh.
-/// Call last in `update`, on the GL thread. `video`: a preview is playing.
+/// Call last in `update`, on the GL thread. `video`: a preview is playing or about to.
 pub fn end_frame(gl: Option<&glow::Context>, video: bool) {
     if let Some(gl) = gl {
         unsafe {
@@ -118,13 +118,15 @@ pub fn end_frame(gl: Option<&glow::Context>, video: bool) {
     pace(video);
 }
 
-/// While a preview plays the window redraws all the time. On a fast screen
-/// that means a frame every 4 ms, which the window can't always keep: the gaps
-/// come out uneven, and a screen with variable refresh (G-Sync, FreeSync)
-/// follows them and visibly changes brightness, all of it at once. So draw
-/// every second (third...) refresh there: about 120 a second, evenly.
+/// How many screen refreshes one frame lasts. A hover preview redraws the
+/// window all the time. On a 240 Hz screen that's a frame every 4 ms, which
+/// the window can't always keep, so the gaps come out uneven; a screen with
+/// variable refresh (G-Sync, FreeSync) may follow them and flicker. There,
+/// draw every second (360 Hz: third) refresh, evenly, while a video plays.
+/// Slower screens keep every refresh. The steps are at 236, 354... Hz, away
+/// from real refresh rates: the measured one wobbles a little.
 fn refreshes_per_frame(hz: f64, video: bool) -> i64 {
-    if video { ((hz / 120.0).round() as i64).max(1) } else { 1 }
+    if video { ((hz / 118.0) as i64).max(1) } else { 1 }
 }
 
 /// Frame pacing without GL vsync (see main.rs), ported from scrub: let each
@@ -229,7 +231,7 @@ mod tests {
 
     #[test]
     fn a_playing_preview_draws_at_an_even_rate_the_window_can_keep() {
-        for (hz, want) in [(59.94, 1), (75.0, 1), (120.0, 1), (143.9, 1), (239.76, 2), (360.0, 3), (480.0, 4)] {
+        for (hz, want) in [(59.94, 1), (75.0, 1), (120.0, 1), (143.9, 1), (165.0, 1), (179.998, 1), (180.002, 1), (239.76, 2), (240.01, 2), (299.99, 2), (300.01, 2), (359.9, 3), (360.1, 3), (480.0, 4)] {
             assert_eq!(refreshes_per_frame(hz, true), want, "{hz} Hz");
         }
         // Nothing playing: every refresh, so scrolling stays as smooth as the screen.
