@@ -2676,7 +2676,8 @@ impl eframe::App for App {
             }
         }
         self.folders.end_frame();
-        crate::surface::end_frame(frame.gl().map(|g| &**g));
+        let video = self.hover.as_ref().is_some_and(|p| p.path.is_some()) || self.pane_player.as_ref().is_some_and(|p| p.path.is_some() && !p.paused);
+        crate::surface::end_frame(frame.gl().map(|g| &**g), video);
     }
 
     /// After a drag out to another app, Windows' drag loop swallowed the
