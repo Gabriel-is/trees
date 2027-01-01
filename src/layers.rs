@@ -230,7 +230,8 @@ impl Layer {
                     Kind::Oval { half, line } => (ink, round(out_of_oval(p, *half), *line)),
                     Kind::Text { .. } => {
                         let t = text.as_ref().expect("made above");
-                        (ink, t.at(p[0] * px + t.wide as f32 / 2.0 - 0.5, p[1] * px + t.high as f32 / 2.0 - 0.5))
+                        let on = px * t.by;
+                        (ink, t.at(p[0] * on + t.wide as f32 / 2.0 - 0.5, p[1] * on + t.high as f32 / 2.0 - 0.5))
                     }
                     Kind::Picture { .. } => {
                         let i = small.as_ref().expect("made above");
@@ -323,11 +324,18 @@ fn font() -> &'static FontArc {
     })
 }
 
-/// Letters as coverage, 0 to 1.
+/// Reads the font now, so the window's thread doesn't have to later.
+pub fn get_font() {
+    font();
+}
+
+/// Letters as coverage, 0 to 255.
 struct Written {
     wide: usize,
     high: usize,
-    ink: Vec<f32>,
+    ink: Vec<u8>,
+    /// Its size to the size asked for: below 1 if that would take too much memory.
+    by: f32,
 }
 
 impl Written {
@@ -336,7 +344,7 @@ impl Written {
         let (fx, fy) = (x - x0, y - y0);
         let one = |x: f32, y: f32| {
             let inside = x >= 0.0 && y >= 0.0 && (x as usize) < self.wide && (y as usize) < self.high;
-            if inside { self.ink[y as usize * self.wide + x as usize] } else { 0.0 }
+            if inside { self.ink[y as usize * self.wide + x as usize] as f32 / 255.0 } else { 0.0 }
         };
         one(x0, y0) * (1.0 - fx) * (1.0 - fy) + one(x0 + 1.0, y0) * fx * (1.0 - fy) + one(x0, y0 + 1.0) * (1.0 - fx) * fy + one(x0 + 1.0, y0 + 1.0) * fx * fy
     }
@@ -366,15 +374,23 @@ fn text_size(text: &str, high: f32) -> (f32, f32) {
     (wide, lines as f32 * high)
 }
 
-fn written(text: &str, high: f32) -> Written {
-    // Bigger letters don't fit in any picture that can be opened.
-    let high = high.clamp(1.0, 8000.0);
-    let (all, wide, lines) = letters(text, high);
-    let (w, h) = ((wide.ceil() as usize).clamp(1, 32_000), ((lines as f32 * high).ceil() as usize).clamp(1, 32_000));
-    if w * h > 200_000_000 {
-        return Written { wide: 0, high: 0, ink: Vec::new() };
+/// Bytes for the letters of one layer. One letter takes four for each of its
+/// pixels while it's drawn, so it has a limit of its own.
+const MOST_INK: f32 = 100e6;
+const HIGHEST: f32 = 4000.0;
+
+/// Letters too big for that are made smaller and stretched: a little softer,
+/// but all there, as the small copy on the screen shows them.
+fn written(text: &str, wanted: f32) -> Written {
+    let (w, h) = text_size(text, 100.0);
+    let fits = (MOST_INK / (w * h).max(1.0)).sqrt() * 100.0;
+    let high = wanted.min(fits).min(HIGHEST);
+    if high.is_nan() || high <= 0.0 {
+        return Written { wide: 0, high: 0, ink: Vec::new(), by: 1.0 };
     }
-    let mut ink = vec![0.0f32; w * h];
+    let (all, wide, lines) = letters(text, high);
+    let (w, h) = ((wide.ceil() as usize).max(1), ((lines as f32 * high).ceil() as usize).max(1));
+    let mut ink = vec![0u8; w * h];
     let up = font().as_scaled(PxScale::from(high)).ascent();
     for (id, x, line) in all {
         let g = id.with_scale_and_position(PxScale::from(high), ab_glyph::point(x, up + line as f32 * high));
@@ -384,11 +400,11 @@ fn written(text: &str, high: f32) -> Written {
             let (x, y) = (b.min.x as isize + gx as isize, b.min.y as isize + gy as isize);
             if (0..w as isize).contains(&x) && (0..h as isize).contains(&y) {
                 let i = &mut ink[y as usize * w + x as usize];
-                *i = (*i + part).min(1.0);
+                *i = i.saturating_add((part * 255.0).round() as u8);
             }
         });
     }
-    Written { wide: w, high: h, ink }
+    Written { wide: w, high: h, ink, by: high / wanted }
 }
 
 #[cfg(test)]
@@ -491,6 +507,26 @@ mod tests {
         for text in ["", "\n", " "] {
             on(white(20, 20), Layer::new(1, Kind::Text { text: text.into(), high: 0.5 }, [0.5, 0.5], RED));
         }
+    }
+
+    /// Big letters were left out of the saved picture, and shown before.
+    #[test]
+    fn big_text_is_saved_as_it_shows() {
+        for (text, high, down) in [("WWWWWW", 0.9, 0.0), ("W", 1.5, 0.0), ("WWW\nWWW", 0.6, 0.3)] {
+            let l = Layer::new(1, Kind::Text { text: text.into(), high }, [0.5, 0.025 + down], [0, 0, 0]);
+            // In tenths of the width: how dark each is.
+            let ink = |w: u32, h: u32| {
+                let i = on(white(w, h), l.clone());
+                let mut v = [0.0f64; 10];
+                i.enumerate_pixels().for_each(|(x, _, p)| v[(x * 10 / w) as usize] += (255.0 - p[0] as f64) * 10.0 / (255 * w * h) as f64);
+                v
+            };
+            let (shown, saved) = (ink(800, 40), ink(12_000, 600));
+            assert!(shown.iter().sum::<f64>() > 0.5, "{text}: {shown:?}");
+            assert!(shown.iter().zip(saved).all(|(a, b)| (a - b).abs() < 0.03), "{text}: {shown:?} {saved:?}");
+        }
+        let w = written(&"WWWWWWWWWW\n".repeat(50), 9000.0);
+        assert!(w.ink.len() < 110_000_000 && w.by < 0.5, "{} {}", w.ink.len(), w.by);
     }
 
     #[test]

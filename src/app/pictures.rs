@@ -336,6 +336,7 @@ impl PictureUi {
                 return;
             }
             let bytes = picture::read(&p);
+            crate::layers::get_font();
             // One at a time: holding an arrow key mustn't fill the memory.
             // Not while reading: a slow drive would hold up the others.
             static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -478,6 +479,12 @@ impl PictureUi {
                 self.drawing = Some(rx);
             }
         }
+    }
+
+    /// Agents may save a copy, never over the picture itself.
+    fn save_agents_copy(&mut self, kind: &str, ctx: &egui::Context) -> Option<Result<(), String>> {
+        let f = Format::of(Path::new(&format!("x.{kind}")))?;
+        Some(self.save(Some(f), true, ctx))
     }
 
     /// Writes the file on a thread. `copy`: beside the original, as that kind.
@@ -1090,8 +1097,7 @@ impl App {
     }
 
     pub(super) fn save_picture_copy(&mut self, kind: &str, ctx: &egui::Context) -> Option<Result<(), String>> {
-        let f = Format::of(Path::new(&format!("x.{kind}")))?;
-        self.picture.as_mut().map(|p| p.save(Some(f), true, ctx))
+        self.picture.as_mut()?.save_agents_copy(kind, ctx)
     }
 
     pub(super) fn close_picture(&mut self, ctx: &egui::Context) -> bool {
@@ -1199,7 +1205,36 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_not_the_picture_saved() {
+    fn an_agents_copy_leaves_the_picture_itself_alone() {
+        let d = std::env::temp_dir().join(format!("trees-picture-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("a.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([1, 2, 3, 255])).save(&path).unwrap();
+        let (bytes, was) = (std::fs::read(&path).unwrap(), stamp(&path));
+        let ctx = egui::Context::default();
+        let mut p = PictureUi::open(path.clone(), Vec::new(), &ctx);
+        for _ in 0..500 {
+            p.poll(&ctx);
+            if p.picture.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for (i, kind) in ["png", "jpg", "webp", "bmp", "png"].into_iter().enumerate() {
+            p.change(Edit::turn_right);
+            p.save_agents_copy(kind, &ctx).unwrap().unwrap();
+            let saved = p.saving.take().unwrap().recv().unwrap();
+            assert!(std::fs::read(&path).is_ok_and(|b| b == bytes) && stamp(&path) == was, "{kind}: the original changed");
+            let at = saved.unwrap().at;
+            assert!(at != path && at.parent() == Some(&d), "{at:?}");
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), i + 2);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_is_in_a_copy_is_not_lost() {
         let mut p = PictureUi::open(PathBuf::from("none.png"), Vec::new(), &egui::Context::default());
         p.change(Edit::turn_left);
         assert!(p.changed() && p.unsaved());
