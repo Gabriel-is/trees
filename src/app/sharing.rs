@@ -185,11 +185,7 @@ impl App {
 
     /// Remember a network (share/netid.rs) as one to share on.
     fn share_on_network(&mut self, id: String) {
-        let known = &mut self.settings.share_networks;
-        known.retain(|k| *k != id);
-        known.push(id);
-        let extra = known.len().saturating_sub(share::netid::MAX_NETWORKS);
-        known.drain(..extra);
+        share::netid::remember(&mut self.settings.share_networks, id);
         self.settings.share_networks_set = true;
         self.save_soon();
     }

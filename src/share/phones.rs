@@ -197,6 +197,12 @@ mod tests {
     const KEY: &str = "TESTKEY234";
 
     #[test]
+    fn the_limits_are_the_decided_ones() {
+        assert_eq!((CODE_TTL, CODE_REFRESH), (Duration::from_secs(300), Duration::from_secs(60)));
+        assert_eq!((SESSION_SECS, MAX_PHONES, TOUCH_SECS), (2_592_000, 20, 600));
+    }
+
+    #[test]
     fn a_code_works_once_and_not_for_long() {
         let mut p = Phones::default();
         let t0 = Instant::now();

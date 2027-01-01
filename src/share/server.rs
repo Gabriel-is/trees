@@ -539,7 +539,7 @@ mod tests {
         let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
         let f = dir.join("big.bin");
         std::fs::write(&f, &data).unwrap();
-        let link = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        let link = hub.links.lock().unwrap().create(&f, links::now_secs(), None).unwrap();
         let base = format!("http://{addr}");
 
         // The page names the file and never the folder.
@@ -669,7 +669,7 @@ mod tests {
         let (hub, server, addr, dir) = start_test_hub("host");
         let f = dir.join("a.bin");
         std::fs::write(&f, b"x").unwrap();
-        let link = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        let link = hub.links.lock().unwrap().create(&f, links::now_secs(), None).unwrap();
         for route in ["/phone".to_string(), "/api/info".into(), "/api/links".into(), format!("/s/{}", link.token)] {
             let r = raw(addr, &format!("GET {route} HTTP/1.1\r\nHost: evil.example:{}\r\nX-Trees-Key: TESTKEY234\r\n\r\n", addr.port()), b"", Duration::ZERO);
             assert!(r.contains("421"), "{route}: {r}");
@@ -684,7 +684,7 @@ mod tests {
         let base = format!("http://{addr}");
         let f = dir.join("ok.bin");
         std::fs::write(&f, b"fine").unwrap();
-        let good = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        let good = hub.links.lock().unwrap().create(&f, links::now_secs(), None).unwrap();
         let dead = |n: u32| {
             for _ in 0..n {
                 let _ = ureq::get(&format!("{base}/s/0123456789abcdef0123456789abcdef")).call();
@@ -832,7 +832,7 @@ mod tests {
         let f = dir.join("n.bin");
         let data: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
         std::fs::write(&f, &data).unwrap();
-        let link = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        let link = hub.links.lock().unwrap().create(&f, links::now_secs(), None).unwrap();
         let url = format!("http://{addr}/s/{}/file", link.token);
         for m in ["POST", "PUT", "DELETE"] {
             match ureq::request(m, &url).call() {
@@ -888,7 +888,7 @@ mod tests {
         let f = dir.join("big.bin");
         let len = 200u64 << 20;
         std::fs::File::create(&f).unwrap().set_len(len).unwrap();
-        let link = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        let link = hub.links.lock().unwrap().create(&f, links::now_secs(), None).unwrap();
         let mut down = ureq::get(&format!("http://{addr}/s/{}/file", link.token)).call().unwrap().into_reader();
         let mut buf = vec![0u8; 100_000];
         down.read_exact(&mut buf).unwrap();
@@ -923,6 +923,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Ten seconds in all, however steadily it comes.
+    #[test]
+    fn a_small_body_that_drips_in_is_cut_off() {
+        use std::io::Write;
+        let (_, server, addr, dir) = start_test_hub("drip");
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write!(s, "POST /api/pair/hello HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 60000\r\n\r\n").unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (t0, mut b) = (Instant::now(), [0u8; 1]);
+        // Until it answers, hangs up, or 20 s are over.
+        while t0.elapsed() < Duration::from_secs(20) && s.write_all(b"a").is_ok() {
+            match s.read(&mut b) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                _ => break,
+            }
+        }
+        let t = t0.elapsed();
+        assert!(t > Duration::from_secs(8) && t < Duration::from_secs(16), "{t:?}");
+        server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Hunt B S9: offers past the cap are refused, not answered "ok" and dropped.
     #[test]
     fn offers_past_the_cap_are_refused() {
@@ -950,7 +972,7 @@ mod tests {
         let (hub, server, addr, dir) = start_test_hub("length");
         let f = dir.join("big.bin");
         std::fs::write(&f, vec![3u8; 300_000]).unwrap();
-        let link = hub.links.lock().unwrap().create(&f, 3600, links::now_secs(), None).unwrap();
+        let link = hub.links.lock().unwrap().create(&f, links::now_secs(), None).unwrap();
         let r = ureq::get(&format!("http://{addr}/s/{}/file", link.token)).call().unwrap();
         assert_eq!(r.header("Content-Length"), Some("300000"));
         assert!(r.header("Transfer-Encoding").is_none());

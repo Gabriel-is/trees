@@ -355,7 +355,7 @@ mod tests {
         std::fs::write(&src, &data).unwrap();
         let store = links::LinkStore::load(dir.join("links.json"));
         let hub = Arc::new(Hub::new(store, dir.join("Downloads"), "TESTKEY234", "Sender"));
-        let link = hub.links.lock().unwrap().create(&src, 3600, links::now_secs(), Some("Receiver".into())).unwrap();
+        let link = hub.links.lock().unwrap().create(&src, links::now_secs(), Some("Receiver".into())).unwrap();
         let (server, addr) = server::serve(hub.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let offer = offer_from(&serde_json::json!({"from": "Sender", "name": "movie.bin", "size": data.len(), "url": format!("http://{addr}/s/{}/file", link.token)}), "127.0.0.1".parse().unwrap()).unwrap();
 

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// How long a new link works unless asked otherwise.
-pub const DEFAULT_TTL_SECS: u64 = 24 * 3600;
+/// How long a link works.
+const TTL_SECS: u64 = 24 * 3600;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Link {
@@ -82,7 +82,7 @@ impl LinkStore {
 
     /// A new link for one file. Folders, missing files and relative paths
     /// are refused.
-    pub fn create(&mut self, path: &Path, ttl_secs: u64, now: u64, sent_to: Option<String>) -> Result<Link, String> {
+    pub fn create(&mut self, path: &Path, now: u64, sent_to: Option<String>) -> Result<Link, String> {
         if !path.is_absolute() {
             return Err("only files with a full path can be shared".into());
         }
@@ -91,7 +91,7 @@ impl LinkStore {
             return Err("only single files can be shared, not folders".into());
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-        let link = Link { token: new_token(), path: path.to_path_buf(), name, size: meta.len(), created: now, expires: now + ttl_secs, downloads: 0, sent_to };
+        let link = Link { token: new_token(), path: path.to_path_buf(), name, size: meta.len(), created: now, expires: now + TTL_SECS, downloads: 0, sent_to };
         self.prune(now);
         self.links.push(link.clone());
         self.save();
@@ -163,11 +163,12 @@ mod tests {
         std::fs::write(&f, b"hello").unwrap();
         let store_file = dir.join("share_links.json");
         let mut s = LinkStore::load(store_file.clone());
-        let l = s.create(&f, 100, 1000, None).unwrap();
+        let l = s.create(&f, 1000, None).unwrap();
         assert_eq!(l.size, 5);
         assert_eq!(l.name, "a.txt");
-        assert!(s.get(&l.token, 1050).is_some());
-        assert!(s.get(&l.token, 1100).is_none(), "expired at the deadline");
+        // A day.
+        assert!(s.get(&l.token, 1000 + 86_399).is_some());
+        assert!(s.get(&l.token, 1000 + 86_400).is_none(), "expired at the deadline");
         // Persisted: a new store sees it.
         let s2 = LinkStore::load(store_file.clone());
         assert_eq!(s2.links.len(), 1);
@@ -175,8 +176,8 @@ mod tests {
         assert!(s.get(&l.token, 1050).is_none());
         assert!(LinkStore::load(store_file).links.is_empty());
         // Expired links are pruned when a new one is made.
-        let a = s.create(&f, 10, 0, None).unwrap();
-        let _b = s.create(&f, 10, 20, None).unwrap();
+        let a = s.create(&f, 0, None).unwrap();
+        let _b = s.create(&f, 86_400, None).unwrap();
         assert!(s.links.iter().all(|l| l.token != a.token));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -185,9 +186,9 @@ mod tests {
     fn only_files_can_be_shared() {
         let dir = crate::share::test_dir("links-files");
         let mut s = LinkStore::default();
-        assert!(s.create(&dir, 10, 0, None).is_err(), "folders are refused");
-        assert!(s.create(Path::new("relative.txt"), 10, 0, None).is_err());
-        assert!(s.create(&dir.join("missing.bin"), 10, 0, None).is_err());
+        assert!(s.create(&dir, 0, None).is_err(), "folders are refused");
+        assert!(s.create(Path::new("relative.txt"), 0, None).is_err());
+        assert!(s.create(&dir.join("missing.bin"), 0, None).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
