@@ -91,10 +91,10 @@ impl TreeMapUi {
         }
     }
 
-    /// Recycled paths leave every scan tree (and the selection).
-    pub fn forget(&mut self, paths: &[PathBuf], space: &mut SpaceState) {
+    /// Paths that are gone leave every scan tree (and the selection).
+    pub fn forget(&mut self, paths: &[PathBuf], to_bin: bool, space: &mut SpaceState) {
         for p in paths {
-            space.removed(p);
+            space.removed(p, to_bin);
             for r in space.cache.values_mut() {
                 if let Ok(rel) = p.strip_prefix(&r.root) {
                     let names = names_of(rel);

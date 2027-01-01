@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use super::categories::TEMPORARY;
 use super::scan::{Analysis, Dupe, REENCODE_SAVE};
 
 /// Copies worth suggesting: not program files (apps ship their own copies of
@@ -57,16 +58,29 @@ pub fn plan(a: &Analysis, recycle_bin: Option<(u64, usize)>) -> Vec<Tip> {
         });
     }
 
-    let cache = of_kind("cache");
+    let (temp, cache): (Vec<_>, Vec<_>) = of_kind("cache").into_iter().partition(|j| j.reason == TEMPORARY);
     if !cache.is_empty() {
         tips.push(Tip {
             id: "cache",
-            title: "App caches and temporary files".into(),
+            title: "App caches".into(),
             bytes: cache.iter().map(|j| j.bytes).sum(),
             estimate: false,
-            detail: format!("{} of browser, GPU shader and app caches, and temp folders.", plural(cache.len() as u64, "folder", "folders")),
-            how: "Close the app first. Apps rebuild their caches, so the space slowly comes back as you use them.".into(),
+            detail: format!("{} that browsers, graphics drivers and other apps fill to start faster.", plural(cache.len() as u64, "folder", "folders")),
+            how: "Safe to clear at any time: apps build them again, so the space slowly comes back. Files in use stay; close the app to clear those too.".into(),
             items: cache.iter().map(|j| (j.path.clone(), j.bytes, j.reason.to_string())).collect(),
+            bulk_ok: false,
+        });
+    }
+
+    if !temp.is_empty() {
+        tips.push(Tip {
+            id: "temp",
+            title: "Temporary files".into(),
+            bytes: temp.iter().map(|j| j.bytes).sum(),
+            estimate: false,
+            detail: format!("{} where programs keep what they're working on. That can be a running installer, an unfinished download or unsaved work.", plural(temp.len() as u64, "folder", "folders")),
+            how: "Close your programs and let installers finish first. These files don't come back by themselves.".into(),
+            items: temp.iter().map(|j| (j.path.clone(), j.bytes, j.reason.to_string())).collect(),
             bulk_ok: false,
         });
     }
@@ -181,6 +195,18 @@ mod tests {
         assert_eq!(t[1].items.len(), 3);
         assert!(t[0].estimate && t[0].bytes == 4500);
         assert!(t[2].bulk_ok);
+    }
+
+    #[test]
+    fn temporary_files_are_not_called_a_cache() {
+        let mut a = Analysis::default();
+        for (p, bytes) in [(r"c:\users\x\appdata\local\nvidia\dxcache", 500), (r"c:\users\x\appdata\local\temp", 90)] {
+            let name = p.rsplit('\\').next().unwrap();
+            let reason = super::super::categories::cache_dir(p, name).unwrap();
+            a.junk.push(Junk { path: p.into(), kind: "cache".into(), reason: reason.into(), bytes, files: 1 });
+        }
+        let t = plan(&a, None);
+        assert_eq!(t.iter().map(|t| (t.id, t.bytes, t.items.len())).collect::<Vec<_>>(), [("cache", 500, 1), ("temp", 90, 1)]);
     }
 
     #[test]

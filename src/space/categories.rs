@@ -76,6 +76,9 @@ pub fn norm(path: &str) -> String {
     path.to_lowercase().replace('/', "\\")
 }
 
+/// Why a temp folder is on the list. Unlike a cache it may hold work in progress.
+pub const TEMPORARY: &str = "temporary files";
+
 /// Cache folders: rebuilt by the app that made them.
 pub fn cache_dir(path_lower: &str, name_lower: &str) -> Option<&'static str> {
     let in_app_data = path_lower.contains("\\appdata\\") || path_lower.contains("\\.cache\\") || path_lower.contains("\\library\\caches\\");
@@ -83,7 +86,7 @@ pub fn cache_dir(path_lower: &str, name_lower: &str) -> Option<&'static str> {
         "cache" | "cache2" | "code cache" | "gpucache" | "shadercache" | "dxcache" | "grshadercache" | "cache_data" if in_app_data => {
             Some("app cache (rebuilt automatically)")
         }
-        "temp" | "tmp" if path_lower.contains("\\appdata\\local\\") => Some("temporary files"),
+        "temp" | "tmp" if path_lower.contains("\\appdata\\local\\") => Some(TEMPORARY),
         ".cache" if !in_app_data => Some("cache folder (rebuilt automatically)"),
         _ => None,
     }

@@ -30,7 +30,7 @@ mod sharing;
 mod pictures;
 mod shelves;
 mod tags;
-mod treemap;
+pub mod treemap;
 pub use tags::LabelQuery;
 
 /// Frames painted between asking for a native menu and opening it. The
@@ -733,6 +733,7 @@ impl App {
         for j in finished {
             let errors = j.errors.lock().unwrap().clone();
             let done: Vec<PathBuf> = j.done.lock().unwrap().iter().map(|(_, t)| t.clone()).filter(|t| !t.as_os_str().is_empty()).collect();
+            self.count_cleared(&j, ctx);
             let mut undo_id = 0;
             if let Some(u) = Undo::for_job(&j) {
                 let n = j.done.lock().unwrap().len();
@@ -821,6 +822,7 @@ impl App {
                 Ok(()) => {
                     self.toast("Recycle Bin emptied");
                     self.space.bin_emptied();
+                    self.drives_at = 0.0; // the free space changed
                 }
                 Err(e) => self.toast(e),
             }
@@ -848,6 +850,29 @@ impl App {
         if self.settings_dirty.is_some_and(|t| now - t > 0.8) {
             self.settings_dirty = None;
             self.settings.save();
+        }
+    }
+
+    /// The space screens follow a finished job: only by what has really gone.
+    fn count_cleared(&mut self, j: &Progress, ctx: &egui::Context) {
+        if !matches!(j.kind, OpKind::Recycle | OpKind::Delete | OpKind::Undo) {
+            return;
+        }
+        if j.kind == OpKind::Undo {
+            // What came back is counted again.
+            if self.space.binned > 0 && self.space.result.is_some() {
+                self.space.rescan();
+            }
+            return;
+        }
+        let some = self.space.job_done(j, &mut self.tm);
+        if j.kind == OpKind::Recycle {
+            if !self.jobs.iter().any(|o| o.kind == OpKind::Recycle) {
+                self.space.moving.clear();
+            }
+            if self.space.result.is_some() && some {
+                self.space.count_bin(ctx);
+            }
         }
     }
 
@@ -1110,6 +1135,7 @@ impl App {
             Action::Recycle(paths) => {
                 if !paths.is_empty() {
                     self.hover_stop_if_in(&paths);
+                    self.space.moving.extend(paths.iter().cloned());
                     self.start_job(OpKind::Recycle, paths, None);
                 }
             }
@@ -2459,7 +2485,6 @@ impl App {
                     }
                     Some(Confirm::Recycle(p, _)) => {
                         self.agent.surface.user_did("recycle", serde_json::Value::Null);
-                        self.tm.forget(&p, &mut self.space);
                         self.apply(Action::Recycle(p), ctx);
                     }
                     Some(Confirm::EmptyBin) => {
