@@ -766,6 +766,28 @@ pub mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A folder further in that Windows keeps us out of.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_further_in_that_cant_be_read_is_counted() {
+        let d = std::env::temp_dir().join(format!("trees-unread-{}", std::process::id()));
+        let shut = d.join("a").join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::write(d.join("a").join("x.txt"), "12345").unwrap();
+        // Everyone may not list it, then everyone may again.
+        let icacls = |args: &[&str]| assert!(std::process::Command::new("icacls").arg(&shut).args(args).output().unwrap().status.success());
+        icacls(&["/deny", "*S-1-1-0:(RD)"]);
+        let s = summarize(&d, &AtomicBool::new(false), 1000, 10_000);
+        icacls(&["/remove:d", "*S-1-1-0"]);
+        std::fs::remove_dir_all(&d).unwrap();
+        let s = s.unwrap();
+        assert_eq!((s.unread, s.denied, s.bytes, s.dirs), (1, false, 5, 2));
+        assert_eq!(s.unread_label().unwrap(), "1 folder in it couldn't be read, and isn't counted");
+        assert!(s.to_text(&d).contains("couldn't be read"));
+        assert_eq!(s.to_json(&d)["folders_not_read"], 1);
+        assert!(Summary { unread: 1, from_scan: true, ..s }.unread_label().is_none());
+    }
+
     #[test]
     fn summarize_stops_at_budget_and_cancel() {
         let d = temp_tree("budget");
