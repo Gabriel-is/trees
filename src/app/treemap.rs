@@ -47,6 +47,8 @@ pub struct TreeMapUi {
     pub by_count: bool,
     /// Our own scan, when no space scan covers the folder.
     pub job: Option<Arc<ScanJob>>,
+    /// A saved scan being read.
+    loading: Option<crate::space::view::Loading>,
     pub failed: bool,
     pub mixes: MixCache,
     /// The card a right-click menu is open for.
@@ -96,7 +98,7 @@ impl TreeMapUi {
             for r in space.cache.values_mut() {
                 if let Ok(rel) = p.strip_prefix(&r.root) {
                     let names = names_of(rel);
-                    r.tree.remove(&names);
+                    Arc::make_mut(r).tree.remove(&names);
                 }
             }
             if let Some(root) = &self.root {
@@ -126,7 +128,7 @@ fn covering<'a>(space: &'a SpaceState, root: &Path) -> Option<(&'a ScanResult, V
         let Ok(rel) = root.strip_prefix(&r.root) else { continue };
         let names = names_of(rel);
         if r.tree.at(&names).is_some_and(|n| n.is_dir && !n.denied) {
-            return Some((r, names));
+            return Some((&**r, names));
         }
     }
     None
@@ -195,11 +197,7 @@ impl App {
                 self.tm.job = None;
                 match j.result.lock().unwrap().take() {
                     Some(r) => {
-                        let copy = r.clone();
-                        std::thread::spawn(move || {
-                            let _ = crate::space::view::save_scan(&copy);
-                        });
-                        self.space.cache.insert(r.root.clone(), r);
+                        self.space.cache.insert(r.root.clone(), Arc::new(r));
                         self.tm.mixes.clear();
                     }
                     None => self.tm.failed = true,
@@ -210,12 +208,20 @@ impl App {
         }
         let have = covering(&self.space, &root).is_some();
         if !have && self.tm.job.is_none() && !self.tm.failed {
-            // A saved scan of exactly this folder opens at once; else scan it.
-            match crate::space::view::load_scan(&root) {
-                Some(r) => {
-                    self.space.cache.insert(r.root.clone(), r);
+            // A saved scan of exactly this folder; else scan it.
+            if self.tm.loading.as_ref().is_none_or(|l| l.root != root) {
+                self.tm.loading = Some(crate::space::view::Loading::start(root.clone(), ctx));
+            }
+            match self.tm.loading.as_ref().and_then(|l| l.take()) {
+                None => {} // still reading
+                Some(Some(r)) => {
+                    self.tm.loading = None;
+                    self.space.cache.insert(r.root.clone(), Arc::new(r));
                 }
-                None => self.tm.job = Some(scan::start(root.clone(), None)),
+                Some(None) => {
+                    self.tm.loading = None;
+                    self.tm.job = Some(scan::start(root.clone(), None));
+                }
             }
         }
 

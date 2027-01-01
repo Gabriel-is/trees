@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Sense, Stroke};
@@ -33,13 +34,19 @@ pub enum SpaceTab {
 pub struct SpaceState {
     pub target: Option<PathBuf>,
     pub job: Option<Arc<ScanJob>>,
-    pub result: Option<ScanResult>,
+    pub result: Option<Arc<ScanResult>>,
+    /// The saved scan being read.
+    pub loading: Option<Loading>,
     pub tab: SpaceTab,
     /// Where the map is drilled to, as names below the root.
     pub path: Vec<String>,
     /// Files changed since the scan.
     pub stale: bool,
     pub recycle: Option<(u64, usize)>,
+    /// Every drive has its own bin, so counting can mean waking them all.
+    pub recycle_rx: Option<Receiver<Option<(u64, usize)>>>,
+    /// A folder's smaller files being listed: (title, files).
+    pub small: Option<Receiver<(String, Vec<entries::Entry>)>>,
     pub snapshots: Vec<Snapshot>,
     pub samples: Vec<DriveSample>,
     pub tips: Vec<Tip>,
@@ -49,7 +56,42 @@ pub struct SpaceState {
     pub freed: u64,
     pub note: Option<String>,
     /// Scans of other folders this session, so switching back is instant.
-    pub cache: std::collections::HashMap<PathBuf, ScanResult>,
+    pub cache: std::collections::HashMap<PathBuf, Arc<ScanResult>>,
+}
+
+/// A saved scan being read on a thread (a whole drive's can be 250 MB).
+pub struct Loading {
+    pub root: PathBuf,
+    rx: Receiver<Option<ScanResult>>,
+}
+
+impl Loading {
+    pub fn start(root: PathBuf, ctx: &egui::Context) -> Loading {
+        let (tx, rx) = channel();
+        let (r, c) = (root.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(load_scan(&r));
+            c.request_repaint();
+        });
+        Loading { root, rx }
+    }
+
+    /// None while it's still being read; Some(None) when there is none.
+    pub fn take(&self) -> Option<Option<ScanResult>> {
+        match self.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Disconnected) => Some(None),
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+}
+
+/// The files the map lumps together as "N smaller files": those in `dir` that
+/// aren't shown by name. Biggest first.
+pub fn smaller_files(dir: &Path, named: &HashSet<String>) -> Vec<entries::Entry> {
+    let mut v: Vec<_> = entries::list_dir(dir).unwrap_or_default().into_iter().filter(|e| !e.is_dir && !named.contains(&e.name)).collect();
+    v.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+    v
 }
 
 /// Saved scans: one file per scanned folder in the config dir, written after
@@ -100,46 +142,53 @@ pub fn load_scan_covering(p: &Path) -> Option<(ScanResult, Vec<String>)> {
 
 impl SpaceState {
     /// Show `p`: keep the current scan if it's of the same folder, else scan.
-    pub fn open(&mut self, p: PathBuf) {
-        if self.target.as_ref() == Some(&p) && (self.result.is_some() || self.job.is_some()) {
+    pub fn open(&mut self, p: PathBuf, ctx: &egui::Context) {
+        if self.target.as_ref() == Some(&p) && (self.result.is_some() || self.job.is_some() || self.loading.is_some()) {
             return;
         }
-        self.switch_to(p);
+        self.switch_to(p, ctx);
     }
 
     /// Show `p`: a scan from earlier (this session or saved) at once, with a
     /// fresh scan running behind it; a scan from scratch otherwise.
-    pub fn switch_to(&mut self, p: PathBuf) {
+    pub fn switch_to(&mut self, p: PathBuf, ctx: &egui::Context) {
+        // A scan of the folder shown before mustn't land on this one.
+        self.cancel();
         if let Some(r) = self.result.take() {
             self.cache.insert(r.root.clone(), r);
         }
         self.path.clear();
         self.target = Some(p.clone());
-        let known = self.cache.remove(&p).or_else(|| load_scan(&p));
-        if let Some(r) = known {
-            let age = history::now() - r.started;
-            self.show(r, false);
-            if age > 120 {
-                self.rescan();
-            }
-        } else {
+        match self.cache.remove(&p) {
+            Some(r) => self.show_known(r, ctx),
+            None => self.loading = Some(Loading::start(p, ctx)),
+        }
+    }
+
+    /// An earlier scan: on screen at once, updated behind it if it's old.
+    fn show_known(&mut self, r: Arc<ScanResult>, ctx: &egui::Context) {
+        let age = history::now() - r.started;
+        self.show(r, false, ctx);
+        if age > 120 {
             self.rescan();
         }
     }
 
     /// Put a scan on screen (and remember it when it's new).
-    fn show(&mut self, r: ScanResult, fresh: bool) {
+    fn show(&mut self, r: Arc<ScanResult>, fresh: bool, ctx: &egui::Context) {
         let cfg = crate::settings::config_dir();
         if fresh {
             history::record_scan(&cfg, &r);
-            let copy = r.clone();
-            std::thread::spawn(move || {
-                let _ = save_scan(&copy);
-            });
         }
         self.snapshots = history::snapshots_for(&cfg, &r.root);
         self.samples = history::drive_samples(&cfg);
-        self.recycle = crate::fileops::recycle_bin_summary();
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::fileops::recycle_bin_summary());
+            c.request_repaint();
+        });
+        self.recycle_rx = Some(rx);
         self.tips = tips::plan(&r.analysis, self.recycle);
         // A refresh keeps you where you were on the map, if that's still there.
         if r.tree.at(&self.path).is_none() {
@@ -174,6 +223,7 @@ impl SpaceState {
     }
 
     pub fn cancel(&mut self) {
+        self.loading = None;
         if let Some(j) = self.job.take() {
             j.cancel.store(true, Ordering::Relaxed);
         }
@@ -186,6 +236,24 @@ impl SpaceState {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.loading.as_ref().and_then(|l| l.take()) {
+            self.loading = None;
+            match r {
+                Some(r) => self.show_known(Arc::new(r), ctx),
+                None => self.rescan(),
+            }
+        }
+        match self.recycle_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(b)) => {
+                self.recycle_rx = None;
+                self.recycle = b;
+                if let Some(r) = &self.result {
+                    self.tips = tips::plan(&r.analysis, b);
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => self.recycle_rx = None,
+            _ => {}
+        }
         let Some(j) = &self.job else { return };
         if !j.done.load(Ordering::Acquire) {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -194,7 +262,7 @@ impl SpaceState {
         let r = j.result.lock().unwrap().take();
         self.job = None;
         match r {
-            Some(r) => self.show(r, true),
+            Some(r) => self.show(Arc::new(r), true, ctx),
             None if self.result.is_none() => self.note = Some("Scan stopped.".into()),
             None => {}
         }
@@ -211,7 +279,7 @@ impl SpaceState {
         if let Some(r) = &mut self.result {
             if let Ok(rel) = p.strip_prefix(&r.root) {
                 let names: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-                if let Some(n) = r.tree.remove(&names) {
+                if let Some(n) = Arc::make_mut(r).tree.remove(&names) {
                     self.freed += n;
                 }
                 // Don't leave the map drilled into something that's gone.
@@ -229,6 +297,8 @@ enum MapEvent {
     Recycle(Vec<String>),
     Reveal(Vec<String>),
     Open(Vec<String>),
+    /// The files lumped together in this folder (or, past the map's depth, the folder itself).
+    Smaller(Vec<String>, bool),
 }
 
 impl App {
@@ -243,17 +313,17 @@ impl App {
             egui::ComboBox::from_id_salt("space-target").selected_text(truncate(&current, 48)).width(260.0).show_ui(ui, |ui| {
                 for d in self.drives.clone() {
                     if ui.selectable_label(self.space.target.as_ref() == Some(&d.mount), format!("{}  ·  {} used", d.label, human_size(d.total - d.free))).clicked() {
-                        self.space.switch_to(d.mount.clone());
+                        self.space.switch_to(d.mount.clone(), ui.ctx());
                     }
                 }
                 let here = self.tabs[self.active].back.last().and_then(|l| l.folder().map(Path::to_path_buf));
                 for p in [dirs::home_dir(), dirs::download_dir(), here].into_iter().flatten() {
                     if ui.selectable_label(false, p.display().to_string()).clicked() {
-                        self.space.switch_to(p.clone());
+                        self.space.switch_to(p.clone(), ui.ctx());
                     }
                 }
             });
-            if self.space.job.is_none() && self.space.target.is_some() {
+            if self.space.job.is_none() && self.space.loading.is_none() && self.space.target.is_some() {
                 let r = ui.button("Scan again").on_hover_text("Reads only the folders that changed since the last scan.
 Shift+click reads everything again.");
                 if r.clicked() {
@@ -287,6 +357,13 @@ Shift+click reads everything again.");
                 scanning_card(ui, &th, &j, &mut self.space);
                 return;
             }
+        }
+        if self.space.loading.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Opening the last scan…").color(th.text_weak));
+            });
+            return;
         }
         if self.space.result.is_none() {
             self.space_intro(ui);
@@ -342,7 +419,7 @@ Shift+click reads everything again.");
                 ui.painter().text(pos2(x, rect.top() + 60.0), Align2::LEFT_CENTER, format!("{} used", human_size(d.total - d.free)), FontId::proportional(12.5), th.text_weak);
                 ui.painter().text(pos2(x, rect.top() + 80.0), Align2::LEFT_CENTER, format!("{} free", human_size(d.free)), FontId::proportional(12.5), th.text_faint);
                 if resp.clicked() {
-                    self.space.switch_to(d.mount.clone());
+                    self.space.switch_to(d.mount.clone(), ui.ctx());
                 }
             }
         });
@@ -469,6 +546,19 @@ Shift+click reads everything again.");
                 }
                 MapEvent::Reveal(names) => self.actions.push(Action::Reveal(join(&names))),
                 MapEvent::Open(names) => self.actions.push(Action::Open(join(&names))),
+                MapEvent::Smaller(names, true) => self.actions.push(Action::OpenNewTab(join(&names))),
+                MapEvent::Smaller(names, false) => {
+                    let Some(n) = self.space.result.as_ref().and_then(|r| r.tree.at(&names)) else { continue };
+                    let named: HashSet<String> = n.children.iter().filter(|c| !c.is_dir && !c.aggregate).map(|c| c.name.clone()).collect();
+                    let (dir, title) = (join(&names), format!("Smaller files in {}", n.name));
+                    let (tx, rx) = channel();
+                    let c = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send((title, smaller_files(&dir, &named)));
+                        c.request_repaint();
+                    });
+                    self.space.small = Some(rx);
+                }
             }
         }
     }
@@ -816,7 +906,8 @@ fn scanning_card(ui: &mut egui::Ui, th: &Theme, j: &ScanJob, state: &mut SpaceSt
         ui.label(RichText::new(format!("{} files  ·  {}  ·  {:.0} s", group(files), human_size(bytes), secs)).color(th.text_weak));
         let cur = j.current.lock().unwrap().clone();
         ui.label(RichText::new(truncate(&cur, 110)).color(th.text_faint).small());
-        if let Some((cap, free)) = scan::volume_of(&j.root).filter(|_| scan::is_volume_root(&j.root)) {
+        // Worked out by the scan: asking Windows here stops the window while drives wake up.
+        if let Some((cap, free)) = j.volume.get().copied().flatten() {
             let used = cap.saturating_sub(free).max(1);
             ui.add_space(6.0);
             ui.add(egui::ProgressBar::new((bytes as f32 / used as f32).min(0.99)).desired_height(6.0).corner_radius(3.0));
@@ -915,7 +1006,7 @@ fn sunburst(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], rect: R
         })
         .unwrap_or((-1.0, 0.0));
     let mut mesh = Mesh::default();
-    let mut hovered: Option<(Vec<String>, String, u64, u64, bool, bool)> = None;
+    let mut hovered: Option<(Vec<String>, String, u64, u64, bool, bool)> = None; // (.., folder, lumped or unseen)
     let total = node.size.max(1) as f64;
 
     #[allow(clippy::too_many_arguments)]
@@ -979,6 +1070,10 @@ fn sunburst(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], rect: R
         let text = format!("{name}\n{}  ·  {pct:.1}%{}", human_size(*size), if *is_dir { format!("\n{} files", group(*files)) } else { String::new() });
         resp.clone().on_hover_text_at_pointer(text);
         let full: Vec<String> = path.iter().cloned().chain(rel.iter().cloned()).collect();
+        if resp.clicked() && *special && !files_unseen(node, rel) {
+            let deeper = node.at(rel).is_some_and(|n| is_deeper(n));
+            events.push(MapEvent::Smaller(full[..full.len() - 1].to_vec(), deeper));
+        }
         if resp.clicked() && *is_dir && !special {
             events.push(MapEvent::Drill(full.clone()));
         }
@@ -991,6 +1086,15 @@ fn sunburst(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], rect: R
     } else if center_hover && resp.clicked() && !path.is_empty() {
         events.push(MapEvent::Up);
     }
+}
+
+/// The stand-in for folders too deep for the map (not a folder's small files).
+fn is_deeper(n: &Node) -> bool {
+    n.aggregate && n.name.contains(" deeper folder")
+}
+
+fn files_unseen(node: &Node, rel: &[String]) -> bool {
+    node.at(rel).is_none_or(|n| n.unseen)
 }
 
 fn children_list(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], events: &mut Vec<MapEvent>) {
@@ -1010,7 +1114,7 @@ fn children_list(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], ev
             } else {
                 ui.painter().circle_filled(ir.center(), 5.0, col);
             }
-            let name = if ch.aggregate { format!("{} smaller files", group(ch.files)) } else { ch.name.clone() };
+            let name = if ch.aggregate && !is_deeper(ch) { format!("{} smaller files", group(ch.files)) } else { ch.name.clone() };
             ui.painter().text(pos2(r.left() + 32.0, r.top() + 12.0), Align2::LEFT_CENTER, truncate(&name, 50), FontId::proportional(13.0), if ch.unseen { th.text_weak } else { th.text });
             let bw = (r.width() - 150.0).max(40.0);
             let br = Rect::from_min_size(pos2(r.left() + 32.0, r.top() + 24.0), vec2(bw, 4.0));
@@ -1026,7 +1130,12 @@ fn children_list(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], ev
             if crate::clickguard::double_clicked(&resp, ("map-list", &full)) && !ch.is_dir && !special {
                 events.push(MapEvent::Open(full.clone()));
             }
-            if ch.unseen {
+            if ch.aggregate && resp.clicked() {
+                events.push(MapEvent::Smaller(path.to_vec(), is_deeper(ch)));
+            }
+            if ch.aggregate {
+                resp.on_hover_text(if is_deeper(ch) { "Click to open this folder" } else { "Click to list them" });
+            } else if ch.unseen {
                 resp.on_hover_text("Space the scan couldn't see: Windows system files, other users' folders, or folders it wasn't allowed into.");
             } else if !special {
                 resp.context_menu(|ui| {
@@ -1158,13 +1267,45 @@ mod tests {
     }
 
     #[test]
+    fn smaller_files_are_the_ones_without_a_name_on_the_map() {
+        let d = std::env::temp_dir().join(format!("trees-smaller-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        // One more than the map names, so the two smallest are lumped.
+        for i in 0..49usize {
+            std::fs::write(d.join(format!("f{i:02}.bin")), vec![0u8; 100 - i]).unwrap();
+        }
+        let r = scan::run(&scan::test_job(d.clone())).unwrap();
+        let lump = r.tree.children.iter().find(|c| c.aggregate).expect("lumped");
+        assert!(!is_deeper(lump));
+        let named: HashSet<String> = r.tree.children.iter().filter(|c| !c.is_dir && !c.aggregate).map(|c| c.name.clone()).collect();
+        let got = smaller_files(&d, &named);
+        assert_eq!(got.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["f47.bin", "f48.bin"]);
+        assert_eq!((got.len() as u64, got.iter().map(|e| e.size).sum::<u64>()), (lump.files, lump.size));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn opening_a_folder_drops_the_scan_of_the_one_before() {
+        let ctx = egui::Context::default();
+        let mut s = SpaceState::default();
+        let old = Arc::new(scan::test_job(PathBuf::from("/old")));
+        s.target = Some("/old".into());
+        s.job = Some(old.clone());
+        s.switch_to(PathBuf::from("/trees-no-such-folder"), &ctx);
+        assert!(old.cancel.load(Ordering::Relaxed) && s.job.is_none() && s.loading.is_some());
+        s.cancel();
+        assert!(s.loading.is_none());
+    }
+
+    #[test]
     fn removing_a_recycled_folder_updates_the_tree() {
         let mut s = SpaceState::default();
         let mut root = Node { name: "r".into(), is_dir: true, size: 30, files: 3, ..Default::default() };
         let a = Node { name: "a".into(), is_dir: true, size: 20, files: 2, ..Default::default() };
         let b = Node { name: "b".into(), size: 10, files: 1, ..Default::default() };
         root.children = vec![a, b];
-        s.result = Some(ScanResult { root: PathBuf::from("/x"), tree: root, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, index: Default::default() });
+        s.result = Some(Arc::new(ScanResult { root: PathBuf::from("/x"), tree: root, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, index: Default::default() }));
         s.path = vec!["a".into()];
         s.removed(Path::new("/x/a"));
         let r = s.result.as_ref().unwrap();

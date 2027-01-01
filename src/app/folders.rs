@@ -33,6 +33,8 @@ pub struct FolderUi {
     pub decks_open: bool,
     /// The current folder's modified time, looked up at most every 2 s.
     pub cur_mtime: Option<(PathBuf, Option<SystemTime>, f64)>,
+    /// That look, under way on a thread: a drive that's asleep takes long.
+    pub cur_mtime_rx: Option<(PathBuf, std::sync::mpsc::Receiver<Option<SystemTime>>)>,
     /// Fingerprint of the last extra-column sort: (visible hash, arrivals).
     pub sorted: (u64, u64),
 }
@@ -55,17 +57,32 @@ impl App {
         self.folders.get(path, mtime)
     }
 
-    /// The current folder's modified time (cached for 2 s).
-    fn current_mtime(&mut self, dir: &Path) -> Option<SystemTime> {
+    /// The current folder's modified time as last looked up (a look every
+    /// 2 s, never waited for). None: not known yet.
+    fn current_mtime(&mut self, dir: &Path) -> Option<Option<SystemTime>> {
         let now = self.now;
-        if let Some((p, m, at)) = &self.fui.cur_mtime {
-            if p == dir && now - at < 2.0 {
-                return *m;
+        if let Some((p, rx)) = &self.fui.cur_mtime_rx {
+            match rx.try_recv() {
+                Ok(m) => {
+                    self.fui.cur_mtime = Some((p.clone(), m, now));
+                    self.fui.cur_mtime_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.fui.cur_mtime_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let m = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
-        self.fui.cur_mtime = Some((dir.to_path_buf(), m, now));
-        m
+        let known = self.fui.cur_mtime.as_ref().filter(|c| c.0 == dir).map(|c| (c.1, c.2));
+        let asked = self.fui.cur_mtime_rx.as_ref().is_some_and(|(p, _)| p == dir);
+        if !asked && known.is_none_or(|(_, at)| now - at >= 2.0) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (d, wake) = (dir.to_path_buf(), self.repaint.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(std::fs::metadata(d).and_then(|m| m.modified()).ok());
+                wake.request_repaint();
+            });
+            self.fui.cur_mtime_rx = Some((dir.to_path_buf(), rx));
+        }
+        known.map(|k| k.0)
     }
 
     /// The current folder's summary.
@@ -74,7 +91,7 @@ impl App {
         if self.tab_ref().search.is_some() {
             return None;
         }
-        let m = self.current_mtime(&dir);
+        let m = self.current_mtime(&dir)?;
         self.summary(&dir, m).map(|s| (dir, s))
     }
 

@@ -185,7 +185,9 @@ pub struct ScanJob {
     /// Folders reused from the previous scan.
     pub reused: AtomicU64,
     /// The scan to update; None reads everything.
-    prev: Option<ScanResult>,
+    prev: Option<Arc<ScanResult>>,
+    /// (capacity, free) of a whole drive being scanned, for the progress bar.
+    pub volume: std::sync::OnceLock<Option<(u64, u64)>>,
 }
 
 #[derive(Default)]
@@ -705,8 +707,25 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
     Visit { node, own_bytes: file_bytes, own_files, own_newest, files, subdirs }
 }
 
+/// (capacity, free) of the volume holding `path`. Asks only that volume:
+/// listing every drive waits for each one that's asleep to spin up, and for
+/// mapped drives whose server is gone.
+#[cfg(windows)]
+pub fn volume_of(path: &Path) -> Option<(u64, u64)> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    // A folder that isn't there (yet): the one it would go in.
+    path.ancestors().find_map(|p| {
+        let (mut total, mut free) = (0u64, 0u64);
+        // SAFETY: the path is a null-terminated string and both numbers outlive the call.
+        unsafe { GetDiskFreeSpaceExW(&HSTRING::from(p.as_os_str()), None, Some(&mut total), Some(&mut free)) }.ok()?;
+        Some((total, free))
+    })
+}
+
 /// (capacity, free) of the volume holding `path`, matched by the longest
 /// mount point that contains it.
+#[cfg(not(windows))]
 pub fn volume_of(path: &Path) -> Option<(u64, u64)> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -728,7 +747,7 @@ pub fn is_volume_root(path: &Path) -> bool {
 /// Start a scan on a background thread. With `prev` (an earlier scan of the
 /// same folder), folders that haven't changed since are reused instead of
 /// read again, unless the last full walk is over FULL_EVERY old.
-pub fn start(root: PathBuf, prev: Option<ScanResult>) -> Arc<ScanJob> {
+pub fn start(root: PathBuf, prev: Option<Arc<ScanResult>>) -> Arc<ScanJob> {
     let mut job = test_job(root.clone());
     job.prev = prev.filter(|p| p.root == root && now_s() - p.full < FULL_EVERY && !p.index.is_empty());
     let job = Arc::new(job);
@@ -737,6 +756,10 @@ pub fn start(root: PathBuf, prev: Option<ScanResult>) -> Arc<ScanJob> {
         .name("trees-scan".into())
         .spawn(move || {
             let r = run(&j);
+            // Saved here: the window's thread would have to copy it first.
+            if let Some(r) = &r {
+                let _ = super::view::save_scan(r);
+            }
             *j.result.lock().unwrap() = r;
             j.done.store(true, Ordering::Release);
         })
@@ -752,6 +775,7 @@ fn now_s() -> i64 {
 pub fn run(job: &ScanJob) -> Option<ScanResult> {
     let started = now_s();
     let root = &job.root;
+    let _ = job.volume.set(is_volume_root(root).then(|| volume_of(root)).flatten());
     #[cfg(unix)]
     let root_dev = {
         use std::os::unix::fs::MetadataExt;
@@ -870,6 +894,7 @@ pub fn test_job(root: PathBuf) -> ScanJob {
         started: std::time::Instant::now(),
         reused: AtomicU64::new(0),
         prev: None,
+        volume: Default::default(),
     }
 }
 
@@ -880,6 +905,14 @@ mod tests {
     fn write(p: &Path, n: usize) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, vec![1u8; n]).unwrap();
+    }
+
+    #[test]
+    fn a_volume_is_found_from_any_folder_on_it() {
+        let d = std::env::temp_dir();
+        let (total, free) = volume_of(&d).unwrap();
+        assert!(total > 0 && free <= total);
+        assert_eq!(volume_of(&d.join("not-there/at-all")).map(|v| v.0), Some(total));
     }
 
     #[test]
@@ -923,7 +956,7 @@ mod tests {
 
     fn job_from(root: &Path, prev: Option<ScanResult>) -> ScanJob {
         let mut j = test_job(root.to_path_buf());
-        j.prev = prev;
+        j.prev = prev.map(Arc::new);
         j
     }
 

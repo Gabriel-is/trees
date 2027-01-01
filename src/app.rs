@@ -744,6 +744,18 @@ impl App {
             }
         }
         self.space.poll(ctx);
+        if let Some(Ok((title, files))) = self.space.small.as_ref().map(|rx| rx.try_recv()) {
+            self.space.small = None;
+            if files.is_empty() {
+                self.toast("Those files aren't there any more. Scan again to update the map.");
+            } else {
+                let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
+                t.show_list(title, files);
+                t.refilter(self.settings.show_hidden);
+                self.tabs.push(t);
+                self.active = self.tabs.len() - 1;
+            }
+        }
         self.toasts.retain(|t| t.until > now);
         if !self.toasts.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1131,7 +1143,7 @@ impl App {
             }
             Action::Analyze(p) => {
                 self.tab().view = TabView::Space;
-                self.space.open(p);
+                self.space.open(p, ctx);
             }
             Action::SelectAll => self.tab().select_all(),
             Action::Toast(s) => self.toast(s),
@@ -2338,6 +2350,7 @@ impl App {
                         Ok(()) => {
                             self.toast("Recycle Bin emptied");
                             self.space.recycle = None;
+                            self.space.recycle_rx = None;
                         }
                         Err(e) => self.toast(format!("{e:#}")),
                     },
