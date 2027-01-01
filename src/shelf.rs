@@ -80,21 +80,19 @@ impl Shelf {
         self.files.retain(|f| !same(f, p));
     }
 
-    /// Files and folders went somewhere else (keys from [`moves`]): follow
-    /// them, and what's inside them. False when nothing here was touched.
-    pub fn follow(&mut self, moves: &HashMap<String, PathBuf>) -> bool {
-        let mut any = false;
-        for p in self.folders.iter_mut().chain(&mut self.files).chain(&mut self.save_to) {
-            let to = p.ancestors().enumerate().find_map(|(up, a)| moves.get(&norm_path(a)).map(|to| (up, to)));
-            if let Some((up, to)) = to {
-                let parts: Vec<_> = p.components().collect();
-                let mut now = to.clone();
-                now.extend(&parts[parts.len() - up..]);
-                *p = now;
-                any = true;
-            }
+    fn list(&mut self, which: Which) -> &mut Vec<PathBuf> {
+        match which {
+            Which::Folders => &mut self.folders,
+            Which::Files => &mut self.files,
         }
-        any
+    }
+
+    /// Everything on it, once each.
+    fn tidy(&mut self) {
+        for which in [Which::Folders, Which::Files] {
+            let mut seen = HashSet::new();
+            self.list(which).retain(|p| seen.insert(norm_path(p)));
+        }
     }
 
     /// Something on it is on another computer.
@@ -110,15 +108,135 @@ impl Shelf {
     }
 }
 
-pub fn moves(pairs: impl IntoIterator<Item = (PathBuf, PathBuf)>) -> HashMap<String, PathBuf> {
-    pairs.into_iter().map(|(from, to)| (norm_path(&from), to)).collect()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Which {
+    Folders,
+    Files,
 }
 
-/// Gives every shelf its own number (a hand-edited file may have none, or one twice).
+/// A shelf's folder or file that went elsewhere, kept to undo it exactly.
+#[derive(Clone, Debug)]
+pub struct Change {
+    /// The entry in the undo list it belongs to.
+    undo: u64,
+    shelf: u64,
+    which: Which,
+    old: PathBuf,
+    new: PathBuf,
+    /// The new place was on the shelf already.
+    had: bool,
+}
+
+impl Change {
+    pub fn shelf(&self) -> u64 {
+        self.shelf
+    }
+}
+
+fn there(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+fn gone(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What on the shelves went along with these (from, to), by what's on disk
+/// now: merging folders can leave things behind, and those stay on the shelf.
+pub fn went(shelves: &[Shelf], pairs: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    let moves: HashMap<String, &PathBuf> = pairs.iter().map(|(from, to)| (norm_path(from), to)).collect();
+    let mut seen = HashSet::new();
+    let mut v = Vec::new();
+    for p in shelves.iter().flat_map(|s| s.folders.iter().chain(&s.files)) {
+        // The nearest: a file can move apart from its folder.
+        let Some((up, to)) = p.ancestors().enumerate().find_map(|(up, a)| moves.get(&norm_path(a)).map(|to| (up, *to))) else { continue };
+        if !seen.insert(norm_path(p)) {
+            continue;
+        }
+        let parts: Vec<_> = p.components().collect();
+        let mut new = to.clone();
+        new.extend(&parts[parts.len() - up..]);
+        // "Photo" to "photo" is the same file.
+        if same(p, &new) || (gone(p) && there(&new)) {
+            v.push((p.clone(), new));
+        }
+    }
+    v
+}
+
+/// Changes the shelves accordingly. What changed, for undoing it with `undo`.
+pub fn follow(shelves: &mut [Shelf], moved: &[(PathBuf, PathBuf)], undo: u64) -> Vec<Change> {
+    let moved: HashMap<String, &PathBuf> = moved.iter().map(|(old, new)| (norm_path(old), new)).collect();
+    let mut changes = Vec::new();
+    for s in shelves {
+        let (id, before) = (s.id, s.clone());
+        for which in [Which::Folders, Which::Files] {
+            for p in s.list(which) {
+                if let Some(&new) = moved.get(&norm_path(p)) {
+                    let had = !same(p, new) && if which == Which::Folders { before.holds(new) } else { before.has_file(new) };
+                    changes.push(Change { undo, shelf: id, which, old: std::mem::replace(p, new.clone()), new: new.clone(), had });
+                }
+            }
+        }
+        if let Some(p) = &mut s.save_to {
+            if let Some(&new) = moved.get(&norm_path(p)) {
+                *p = new.clone();
+            }
+        }
+        s.tidy();
+    }
+    changes
+}
+
+/// The changes of undo entry `undo` whose things are back where they were.
+pub fn returned(changes: &[Change], undo: u64) -> Vec<Change> {
+    changes.iter().filter(|c| c.undo == undo && there(&c.old)).cloned().collect()
+}
+
+/// Puts the shelves back as they were before these changes. `log`: every
+/// change so far; the undone ones leave it.
+pub fn unfollow(shelves: &mut [Shelf], back: &[Change], log: &mut Vec<Change>) -> Vec<u64> {
+    let is = |a: &Change, b: &Change| a.undo == b.undo && a.shelf == b.shelf && a.which == b.which && a.old == b.old;
+    log.retain(|c| !back.iter().any(|b| is(b, c)));
+    let mut ids = Vec::new();
+    for s in shelves {
+        for which in [Which::Folders, Which::Files] {
+            let mine: Vec<&Change> = back.iter().filter(|c| c.shelf == s.id && c.which == which).collect();
+            // Later ones first, so that they end up in their old order.
+            for (n, c) in mine.iter().enumerate().rev() {
+                let id = s.id;
+                let list = s.list(which);
+                // Taken off since: it stays off.
+                let Some(at) = list.iter().position(|p| same(p, &c.new)) else { continue };
+                list.insert(at, c.old.clone());
+                // The last of those that went there takes it away, unless
+                // it was there before or some of them still are.
+                let more = mine[..n].iter().any(|o| same(&o.new, &c.new)) || log.iter().any(|o| o.undo == c.undo && o.shelf == id && o.which == which && same(&o.new, &c.new));
+                if !more && !c.had {
+                    let at = list.iter().rposition(|p| same(p, &c.new)).unwrap_or(at + 1);
+                    list.remove(at);
+                }
+                if which == Which::Folders && s.save_to.as_deref().is_some_and(|p| same(p, &c.new)) && !c.had {
+                    s.save_to = Some(c.old.clone());
+                }
+                ids.push(s.id);
+            }
+        }
+        s.tidy();
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Gives every shelf its own number (a hand-edited file may have none, or one
+/// twice). By the clock, so that a removed shelf's number isn't used again.
 pub fn number(shelves: &mut [Shelf]) {
-    let mut next = shelves.iter().map(|s| s.id).max().unwrap_or(0).saturating_add(1);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let mut next = shelves.iter().map(|s| s.id).max().unwrap_or(0).saturating_add(1).max(now);
     let mut seen = HashSet::new();
     for s in shelves {
+        s.tidy();
         if s.id == 0 || !seen.insert(s.id) {
             s.id = next;
             next += 1;
@@ -140,6 +258,13 @@ fn tagged(tag: &str) -> Result<Vec<PathBuf>, String> {
     let _ = db.set_busy_timeout(2000);
     let v = db.paths_tagged(tag).map_err(|e| format!("{e:#}"))?.ok_or("there's no tag with that name any more")?;
     Ok(v.into_iter().filter(|p| !p.to_string_lossy().replace('/', "\\").starts_with(r"\\")).filter_map(|p| crate::labels::real_path(&p)).collect())
+}
+
+/// The files put on it and those with its tag (for searching; on a worker).
+pub fn single_files(shelf: &Shelf) -> Vec<Entry> {
+    let by_tag = shelf.tag.as_deref().and_then(|t| tagged(t).ok()).unwrap_or_default();
+    let mut seen = HashSet::new();
+    shelf.files.iter().chain(&by_tag).filter(|p| seen.insert(norm_path(p))).filter_map(|p| Entry::from_path(p).ok()).collect()
 }
 
 /// Reads the shelf (on a worker). A folder that can't be read is named in the
@@ -176,11 +301,15 @@ fn read_with(
     for f in &shelf.files {
         by_drive.entry(drive_of(f)).or_default().push(f.clone());
     }
+    let missing = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     for (drive, files) in by_drive {
+        let missing = missing.clone();
         let read = move || {
             let found: Vec<Entry> = files.iter().filter_map(|p| Entry::from_path(p).ok()).collect();
             // Gone while its folder is there was deleted or renamed elsewhere. Folders gone too: say so.
-            let lost = files.iter().filter(|p| !found.iter().any(|e| e.path == **p) && p.parent().is_some_and(|d| !d.exists())).count();
+            let (left, away): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().filter(|p| !found.iter().any(|e| e.path == *p)).partition(|p| gone(p) && p.parent().is_some_and(Path::is_dir));
+            missing.lock().unwrap().extend(left);
+            let lost = away.len();
             if found.is_empty() && lost > 0 {
                 return Err(format!("{lost} file{} put here can't be found", if lost == 1 { "" } else { "s" }));
             }
@@ -231,7 +360,8 @@ fn read_with(
     let key = PathBuf::from(format!("shelf:{}", shelf.id));
     let fingerprint = std::sync::Arc::new(Fingerprint::of(&key, &all));
     let diff = prev.filter(|p| p.dir == key).map(|p| p.diff(&fingerprint));
-    Listing { entries: all, sort, fingerprint, diff, notes, singles }
+    let missing = std::mem::take(&mut *missing.lock().unwrap());
+    Listing { entries: all, sort, fingerprint, diff, notes, missing }
 }
 
 /// What a path's first answer depends on: its drive, or its server and share.
@@ -278,7 +408,7 @@ mod tests {
         });
         // The same name in two folders: both show. Here twice over: once. Gone: not there.
         assert_eq!(names(&l), ["a/one.txt", "b/one.txt", "b/two.txt", "c/hand.txt", "c/other.txt"]);
-        assert_eq!(l.singles.len(), 2);
+        assert_eq!(l.missing, [d.join("c/gone.txt")]);
         assert!(l.notes.is_empty(), "{:?}", l.notes);
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -314,16 +444,85 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Moves things on disk, and the shelves after them.
+    fn mv(shelves: &mut [Shelf], log: &mut Vec<Change>, undo: u64, disk: &[(PathBuf, PathBuf)], pairs: &[(PathBuf, PathBuf)]) {
+        for (a, b) in disk {
+            std::fs::rename(a, b).unwrap();
+        }
+        let w = went(shelves, pairs);
+        log.extend(follow(shelves, &w, undo));
+    }
+
     #[test]
-    fn what_trees_moves_is_followed() {
-        let t = std::env::temp_dir().join("sf");
-        let mut s = Shelf { folders: vec![t.join("a/in"), t.join("ab")], save_to: Some(t.join("a/in")), files: vec![t.join("a/x.txt"), t.join("y.txt")], ..Default::default() };
-        // A folder above them, and a file by name. "ab" only starts like "a".
-        assert!(s.follow(&moves([(t.join("a"), t.join("new")), (t.join("y.txt"), t.join("z.txt"))])));
-        assert_eq!(s.folders, [t.join("new/in"), t.join("ab")]);
-        assert_eq!(s.save_to, Some(t.join("new/in")));
-        assert_eq!(s.files, [t.join("new/x.txt"), t.join("z.txt")]);
-        assert!(!s.follow(&moves([(t.join("a"), t.join("b"))])));
+    fn what_trees_moves_is_followed_and_comes_back() {
+        let d = dir("follow");
+        let was = Shelf { id: 1, folders: vec![d.join("a"), d.join("b")], save_to: Some(d.join("a")), files: vec![d.join("a/one.txt"), d.join("c/hand.txt")], ..Default::default() };
+        let (mut s, mut log) = (vec![was.clone()], Vec::new());
+        // A folder, and a file in another by name.
+        let m = [(d.join("a"), d.join("new")), (d.join("c/hand.txt"), d.join("c/z.txt"))];
+        mv(&mut s, &mut log, 5, &m, &m);
+        assert_eq!(s[0].folders, [d.join("new"), d.join("b")]);
+        assert_eq!(s[0].save_to, Some(d.join("new")));
+        assert_eq!(s[0].files, [d.join("new/one.txt"), d.join("c/z.txt")]);
+        // Only the folder comes back (the other couldn't): only that changes.
+        std::fs::rename(d.join("new"), d.join("a")).unwrap();
+        let back = returned(&log, 5);
+        assert_eq!(unfollow(&mut s, &back, &mut log), [1]);
+        assert_eq!((s[0].folders.clone(), s[0].save_to.clone()), (was.folders.clone(), was.save_to.clone()));
+        assert_eq!(s[0].files, [d.join("a/one.txt"), d.join("c/z.txt")]);
+        std::fs::rename(d.join("c/z.txt"), d.join("c/hand.txt")).unwrap();
+        let back = returned(&log, 5);
+        unfollow(&mut s, &back, &mut log);
+        assert!(s[0] == was && log.is_empty(), "{s:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_a_merge_leaves_behind_stays_on_the_shelf() {
+        let d = dir("merge");
+        // a goes into b, where a file of the same name is kept.
+        std::fs::write(d.join("a/extra.txt"), "x").unwrap();
+        let was = Shelf { id: 1, folders: vec![d.join("a"), d.join("b")], files: vec![d.join("a/one.txt"), d.join("a/extra.txt")], ..Default::default() };
+        let (mut s, mut log) = (vec![was.clone()], Vec::new());
+        let file = (d.join("a/extra.txt"), d.join("b/extra.txt"));
+        let pairs = [file.clone(), (d.join("a"), d.join("b"))];
+        mv(&mut s, &mut log, 1, &[file.clone()], &pairs);
+        assert_eq!(s[0].folders, was.folders);
+        assert_eq!(s[0].files, [d.join("a/one.txt"), d.join("b/extra.txt")]);
+        // Now all of it goes: b is on the shelf already, and shows once.
+        std::fs::remove_file(d.join("b/one.txt")).unwrap();
+        mv(&mut s, &mut log, 2, &[(d.join("a/one.txt"), d.join("b/one.txt"))], &[]);
+        std::fs::remove_dir(d.join("a")).unwrap();
+        mv(&mut s, &mut log, 2, &[], &[(d.join("a"), d.join("b"))]);
+        assert_eq!(s[0].folders, [d.join("b")]);
+        assert_eq!(s[0].files, [d.join("b/one.txt"), d.join("b/extra.txt")]);
+        // Undone: a is there again, and b stays.
+        std::fs::create_dir(d.join("a")).unwrap();
+        std::fs::rename(d.join("b/one.txt"), d.join("a/one.txt")).unwrap();
+        let back = returned(&log, 2);
+        unfollow(&mut s, &back, &mut log);
+        assert_eq!(s[0].folders, was.folders);
+        assert_eq!(s[0].files, [d.join("a/one.txt"), d.join("b/extra.txt")]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn two_that_went_to_one_name_come_back_as_two() {
+        let d = dir("two");
+        let was = Shelf { id: 1, files: vec![d.join("a/one.txt"), d.join("b/one.txt"), d.join("c/hand.txt")], ..Default::default() };
+        let (mut s, mut log) = (vec![was.clone()], Vec::new());
+        let to = d.join("c/one.txt");
+        let m = [(d.join("a/one.txt"), to.clone()), (d.join("b/one.txt"), to.clone())];
+        mv(&mut s, &mut log, 1, &m, &m);
+        assert_eq!(s[0].files, [to.clone(), d.join("c/hand.txt")]);
+        for f in ["a/one.txt", "b/one.txt"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        std::fs::remove_file(&to).unwrap();
+        let back = returned(&log, 1);
+        unfollow(&mut s, &back, &mut log);
+        assert_eq!(s[0].files, was.files);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

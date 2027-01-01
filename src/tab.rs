@@ -284,7 +284,9 @@ pub struct Tab {
     /// A shelf's folders that couldn't be read, and why.
     pub notes: Vec<String>,
     /// Files put on the shelf by hand (a search looks at them too).
-    singles: Vec<Entry>,
+    pub missing: Vec<PathBuf>,
+    /// Not watched for now (see `let_go`).
+    pub unwatched: bool,
     pub loading: Option<Receiver<std::io::Result<Listing>>>,
     /// The sort the last `poll` asked for: a reload sorts on its worker with it.
     pub sort_hint: Sort,
@@ -362,7 +364,7 @@ pub struct Listing {
     /// A shelf's folders that couldn't be read, and why.
     pub notes: Vec<String>,
     /// The ones of `entries` put on the shelf by hand.
-    pub singles: Vec<Entry>,
+    pub missing: Vec<PathBuf>,
 }
 
 /// What a folder held: (hash of path, modified) per entry, sorted by hash.
@@ -428,7 +430,7 @@ pub fn read_listing(dir: &Path, sort: Sort, prev: Option<&Fingerprint>) -> std::
     entries::sort_entries(&mut entries, sort);
     let fingerprint = Arc::new(Fingerprint::of(dir, &entries));
     let diff = prev.filter(|p| p.dir == dir).map(|p| p.diff(&fingerprint));
-    Ok(Listing { entries, sort, fingerprint, diff, notes: Vec::new(), singles: Vec::new() })
+    Ok(Listing { entries, sort, fingerprint, diff, notes: Vec::new(), missing: Vec::new() })
 }
 
 /// Freeing 100k entries takes milliseconds: big listings are dropped on a
@@ -450,7 +452,8 @@ impl Tab {
             visible: Vec::new(),
             error: None,
             notes: Vec::new(),
-            singles: Vec::new(),
+            missing: Vec::new(),
+            unwatched: false,
             loading: None,
             sort_hint: Sort::default(),
             fingerprint: None,
@@ -536,12 +539,17 @@ impl Tab {
     fn reload_shelf(&mut self, s: Shelf, ctx: &egui::Context) {
         let (tx, rx) = channel();
         let (c, dirty, slow) = (ctx.clone(), self.dirty.clone(), self.slow.clone());
-        // Once only: a folder that always takes long mustn't read again and again.
-        let patience = if slow.swap(false, Ordering::Relaxed) { std::time::Duration::from_secs(60) } else { crate::shelf::PATIENCE };
+        // Once a folder was slow, wait for it while the last list stays up:
+        // its files mustn't go and come back at every change.
+        let long = slow.load(Ordering::Relaxed);
+        let patience = if long { std::time::Duration::from_secs(60) } else { crate::shelf::PATIENCE };
         let (sort, prev) = (self.sort_hint, self.fingerprint.clone());
         let late = {
-            let c = ctx.clone();
+            let (c, slow) = (ctx.clone(), slow.clone());
             move || {
+                if long {
+                    return; // not again and again
+                }
                 slow.store(true, Ordering::Relaxed);
                 dirty.store(true, Ordering::Relaxed);
                 c.request_repaint();
@@ -549,7 +557,13 @@ impl Tab {
         };
         self.watch(&s.folders, &s.files, ctx);
         std::thread::spawn(move || {
-            let _ = tx.send(Ok(crate::shelf::read(&s, sort, prev.as_deref(), patience, late)));
+            let began = std::time::Instant::now();
+            let l = crate::shelf::read(&s, sort, prev.as_deref(), patience, late);
+            // Awake again, or not answering at all.
+            if long && (began.elapsed() < crate::shelf::PATIENCE || began.elapsed() >= patience) {
+                slow.store(false, Ordering::Relaxed);
+            }
+            let _ = tx.send(Ok(l));
             c.request_repaint();
         });
         self.loading = Some(rx);
@@ -560,6 +574,7 @@ impl Tab {
     /// folders until now goes on until the new ones are ready.
     fn watch(&mut self, dirs: &[PathBuf], files: &[PathBuf], ctx: &egui::Context) {
         use crate::labels::norm_path;
+        self.unwatched = false;
         // Windows says nothing when a watched folder is itself moved, deleted or
         // put back, so a shelf also watches the folders its own are in.
         let shelf = self.loc.shelf().is_some();
@@ -620,6 +635,35 @@ impl Tab {
         }
     }
 
+    /// Stop watching. Windows won't move or rename a folder while something
+    /// below it is watched. Returns once it's let go.
+    pub fn let_go(&mut self) {
+        use notify::Watcher;
+        let Some(w) = self.watcher.take() else { return };
+        self.unwatched = true;
+        for on in w.on.lock().unwrap().iter_mut() {
+            for d in &w.dirs {
+                let _ = on.unwatch(d);
+            }
+            // Answered after the ones before it.
+            let _ = on.configure(notify::Config::default());
+        }
+    }
+
+    /// Something below one of `paths` is being watched.
+    pub fn watches_below(&self, paths: &[PathBuf]) -> bool {
+        self.watcher.as_ref().is_some_and(|w| w.dirs.iter().any(|d| d.ancestors().skip(1).any(|a| paths.iter().any(|p| crate::labels::norm_path(p) == crate::labels::norm_path(a)))))
+    }
+
+    /// Like `let_go`, without waiting for it.
+    pub fn stop_watching(&mut self) {
+        self.unwatched = self.watcher.take().is_some();
+    }
+
+    pub fn is_watching(&self) -> bool {
+        self.watcher.is_some()
+    }
+
     /// Read again soon, after the listing under way.
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Relaxed);
@@ -653,7 +697,7 @@ impl Tab {
                         self.fingerprint = Some(l.fingerprint);
                         self.error = None;
                         self.notes = l.notes;
-                        self.singles = l.singles;
+                        self.missing = l.missing;
                     }
                     Err(e) => {
                         drop_off_thread(std::mem::take(&mut self.entries));
@@ -867,7 +911,7 @@ impl Tab {
         self.visible.clear();
         self.changes.clear();
         self.notes.clear();
-        self.singles.clear();
+        self.missing.clear();
         self.lib_folder = None;
         self.scroll_to = Some(0);
         if let (Some(from), Some(here)) = (came_from, self.loc.folder()) {
@@ -1056,7 +1100,7 @@ impl Tab {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let p = match &shelf {
-            Some(s) => crate::search::start_shelf(m, s.search_roots(), &self.singles, tx, cancel.clone(), ctx.clone()),
+            Some(s) => crate::search::start_shelf(m, s.clone(), tx, cancel.clone(), ctx.clone()),
             None => crate::search::start_with(m, scope, roots, tx, cancel.clone(), ctx.clone()),
         };
         // A folder still being read mustn't land on top of the results.
@@ -1145,6 +1189,29 @@ pub fn friendly_io(e: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_above_a_shelf_folder_can_be_renamed_once_let_go() {
+        let d = std::env::temp_dir().join(format!("trees-letgo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("up/in")).unwrap();
+        let s = crate::shelf::Shelf { id: 7, name: "S".into(), folders: vec![d.join("up/in")], ..Default::default() };
+        let ctx = egui::Context::default();
+        for i in 0..5 {
+            let mut t = Tab::new(Location::Shelf(s.clone()));
+            t.reload(&ctx);
+            let began = std::time::Instant::now();
+            while t.watcher.as_ref().is_some_and(|w| w.left.load(Ordering::Acquire) > 0) && began.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(t.watches_below(&[d.join("up")]) && !t.watches_below(&[d.join("up/in/x")]));
+            t.let_go();
+            assert!(t.unwatched && !t.is_watching());
+            std::fs::rename(d.join("up"), d.join("moved")).unwrap_or_else(|e| panic!("round {i}: {e}"));
+            std::fs::rename(d.join("moved"), d.join("up")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn shelves_are_saved_by_number_and_removed_ones_dont_come_back() {

@@ -540,16 +540,21 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
 }
 
 /// Search below each of a shelf's folders, and among the files put on it by hand.
-pub fn start_shelf(m: Matcher, roots: Vec<PathBuf>, by_hand: &[Entry], tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
-    let extra = by_hand
-        .iter()
-        // Below one of the folders, the walk finds it.
-        .filter(|e| !roots.iter().any(|r| e.path.starts_with(r)))
-        .filter_map(|e| Some(Chunk { dir: e.path.parent()?.to_path_buf(), items: vec![item_of(e)] }))
-        .collect();
+/// The files are looked at last: the drive one is on may take a while.
+pub fn start_shelf(m: Matcher, shelf: crate::shelf::Shelf, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+    let roots = shelf.search_roots();
     let walk = shelf_walk(&roots);
-    run_in(m, walk, None, Some(roots), extra, MAX_RESULTS, tx, cancel, ctx)
+    let within = roots.clone();
+    let extra = move || {
+        let files = crate::shelf::single_files(&shelf);
+        // Below one of the folders, the walk found it.
+        files.iter().filter(|e| !roots.iter().any(|r| e.path.starts_with(r))).filter_map(|e| Some(Chunk { dir: e.path.parent()?.to_path_buf(), items: vec![item_of(e)] })).collect()
+    };
+    run_in(m, walk, None, Some(within), Some(Box::new(extra)), MAX_RESULTS, tx, cancel, ctx)
 }
+
+/// Items from elsewhere, read on the search's thread.
+type Extra = Box<dyn FnOnce() -> Vec<Chunk> + Send>;
 
 /// Chunks filtered per round: a finished walk of every drive holds millions of
 /// items, and the cap has to bite before they're all turned into entries.
@@ -557,12 +562,12 @@ const CHUNKS_PER_ROUND: usize = 2048;
 
 /// Match `walk` (running or done) against `m`, at most `cap` results.
 fn run(m: Matcher, hold: Using, scope: Option<PathBuf>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
-    run_in(m, hold, scope, None, Vec::new(), cap, tx, cancel, ctx)
+    run_in(m, hold, scope, None, None, cap, tx, cancel, ctx)
 }
 
 /// `run`, only below `within` if that's given, plus the `extra` items.
 #[allow(clippy::too_many_arguments)]
-fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Option<Vec<PathBuf>>, extra: Vec<Chunk>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Option<Vec<PathBuf>>, extra: Option<Extra>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
     let done = Arc::new(AtomicBool::new(false));
     let took_ms = Arc::new(AtomicU64::new(0));
     let capped = Arc::new(AtomicBool::new(false));
@@ -583,14 +588,6 @@ fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Option<Ve
         }
         let mut seen = 0;
         let mut found = 0usize;
-        let first: Vec<Entry> = extra.iter().flat_map(|c| c.items.iter().filter(|it| m.accepts(&c.dir, &c.dir, it)).map(|it| to_entry(&c.dir, it))).take(cap).collect();
-        if !first.is_empty() {
-            found = first.len();
-            if tx.send(first).is_err() {
-                return;
-            }
-            ctx.request_repaint();
-        }
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -636,6 +633,12 @@ fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Option<Ve
                 continue;
             }
             std::thread::sleep(Duration::from_millis(if found == 0 { 30 } else { 120 }));
+        }
+        if let Some(extra) = extra.filter(|_| found < cap && !cancel.load(Ordering::Relaxed)) {
+            let more: Vec<Entry> = extra().iter().flat_map(|c| c.items.iter().filter(|it| m.accepts(&c.dir, &c.dir, it)).map(|it| to_entry(&c.dir, it))).take(cap - found).collect();
+            if !more.is_empty() && tx.send(more).is_err() {
+                return;
+            }
         }
         took_ms.store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
         done.store(true, Ordering::Release);
@@ -743,9 +746,10 @@ mod tests {
         for f in ["a/deep/needle1.txt", "b/needle2.txt", "c/needle3.txt", "c/needle4.txt", "c/hay.txt"] {
             std::fs::write(d.join(f), "x").unwrap();
         }
-        let by_hand: Vec<Entry> = ["c/needle3.txt", "c/hay.txt", "b/needle2.txt"].iter().map(|f| Entry::from_path(&d.join(f)).unwrap()).collect();
+        let files = ["c/needle3.txt", "c/hay.txt", "b/needle2.txt"].iter().map(|f| d.join(f)).collect();
+        let shelf = crate::shelf::Shelf { folders: vec![d.join("a"), d.join("b")], files, ..Default::default() };
         let (tx, rx) = std::sync::mpsc::channel();
-        let p = start_shelf(Matcher::new("needle"), vec![d.join("a"), d.join("b")], &by_hand, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let p = start_shelf(Matcher::new("needle"), shelf, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
         let t = Instant::now();
         while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(5));
@@ -756,8 +760,9 @@ mod tests {
         // No folders, and every drive's list at hand: still only the shelf's own files.
         let (tx, rx) = std::sync::mpsc::channel();
         let walk = Using::new(walk_of(&d));
-        let extra = vec![Chunk { dir: d.join("c"), items: vec![item_of(&by_hand[0])] }];
-        let p = run_in(Matcher::new("needle"), walk, None, Some(Vec::new()), extra, 100, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let one = Entry::from_path(&d.join("c/needle3.txt")).unwrap();
+        let extra: Extra = Box::new(move || vec![Chunk { dir: one.path.parent().unwrap().to_path_buf(), items: vec![item_of(&one)] }]);
+        let p = run_in(Matcher::new("needle"), walk, None, Some(Vec::new()), Some(extra), 100, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
         while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(40) {
             std::thread::sleep(Duration::from_millis(5));
         }

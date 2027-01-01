@@ -4,6 +4,40 @@
 use super::*;
 use crate::shelf::{self, Shelf};
 
+/// Files moved by trees, for the shelves to follow.
+pub(super) struct Follow {
+    pub pairs: Vec<(PathBuf, PathBuf)>,
+    /// Its number in the undo list; 0: none.
+    pub undo: u64,
+    /// That change was undone; `pairs` are its way back.
+    pub back: bool,
+}
+
+pub(super) struct Found {
+    undo: u64,
+    undone: bool,
+    back: Vec<shelf::Change>,
+    went: Vec<(PathBuf, PathBuf)>,
+}
+
+#[derive(Default)]
+pub(super) struct Follows {
+    waiting: std::collections::VecDeque<Follow>,
+    looking: Option<Receiver<Found>>,
+    log: Vec<shelf::Change>,
+}
+
+impl Follow {
+    /// Looks at the disk.
+    fn look(self, shelves: &[Shelf], log: &[shelf::Change]) -> Found {
+        let back = if self.back && self.undo != 0 { shelf::returned(log, self.undo) } else { Vec::new() };
+        // What was put on a shelf after the move goes back with the rest.
+        let mut now = shelves.to_vec();
+        shelf::unfollow(&mut now, &back, &mut log.to_vec());
+        Found { undo: self.undo, undone: self.back, back, went: shelf::went(&now, &self.pairs) }
+    }
+}
+
 /// What's being put on a shelf.
 pub(super) struct Put {
     folders: Vec<PathBuf>,
@@ -53,15 +87,82 @@ impl App {
         }
     }
 
-    /// trees moved or renamed these (from, to).
-    pub(super) fn shelves_follow(&mut self, pairs: Vec<(PathBuf, PathBuf)>, ctx: &egui::Context) {
-        if self.settings.shelves.is_empty() || pairs.is_empty() {
-            return;
+    /// trees moved these, or put them back. What's where is looked up on a
+    /// thread, one after another.
+    pub(super) fn shelves_follow(&mut self, f: Follow) {
+        if !self.settings.shelves.is_empty() {
+            self.follows.waiting.push_back(f);
         }
-        let moves = shelf::moves(pairs);
-        let ids: Vec<u64> = self.settings.shelves.iter_mut().filter_map(|s| s.follow(&moves).then_some(s.id)).collect();
+    }
+
+    /// For one rename, so that the new name is there when the tab reads again.
+    pub(super) fn shelves_follow_now(&mut self, from: PathBuf, to: PathBuf, undo: u64, ctx: &egui::Context) {
+        let f = Follow { pairs: vec![(from, to)], undo, back: false };
+        if self.follows.waiting.is_empty() && self.follows.looking.is_none() {
+            let found = f.look(&self.settings.shelves, &self.follows.log);
+            self.followed(found, ctx);
+        } else {
+            self.shelves_follow(f);
+        }
+    }
+
+    pub(super) fn poll_follows(&mut self, ctx: &egui::Context) {
+        match self.follows.looking.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(found)) => {
+                self.follows.looking = None;
+                self.followed(found, ctx);
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            Some(Err(_)) => self.follows.looking = None,
+            None => {}
+        }
+        if let Some(f) = self.follows.waiting.pop_front() {
+            let (tx, rx) = channel();
+            let (shelves, log, c) = (self.settings.shelves.clone(), self.follows.log.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(f.look(&shelves, &log));
+                c.request_repaint();
+            });
+            self.follows.looking = Some(rx);
+        }
+    }
+
+    fn followed(&mut self, found: Found, ctx: &egui::Context) {
+        let mut ids = shelf::unfollow(&mut self.settings.shelves, &found.back, &mut self.follows.log);
+        let changes = shelf::follow(&mut self.settings.shelves, &found.went, found.undo);
+        ids.extend(changes.iter().map(shelf::Change::shelf));
+        ids.sort_unstable();
+        ids.dedup();
+        // Nothing to undo it with: nothing to remember.
+        if found.undo != 0 && !found.undone {
+            self.follows.log.extend(changes);
+            let over = self.follows.log.len().saturating_sub(2000);
+            self.follows.log.drain(..over);
+        }
         for id in ids {
             self.shelf_changed(id, ctx);
+        }
+    }
+
+    /// Before these move: shelves stop watching what's below them, or Windows
+    /// would refuse.
+    pub(super) fn let_go_below(&mut self, paths: &[PathBuf]) {
+        if cfg!(windows) {
+            self.tabs.iter_mut().filter(|t| t.loc.shelf().is_some() && t.watches_below(paths)).for_each(Tab::let_go);
+        }
+    }
+
+    /// Only the shelf on screen is watched, and it's read again when it comes
+    /// back on screen: a watched folder's parents can't be renamed by anyone.
+    pub(super) fn mind_watchers(&mut self) {
+        let moving = self.jobs.iter().any(|j| j.kind != OpKind::Copy);
+        for (i, t) in self.tabs.iter_mut().enumerate().filter(|(_, t)| t.loc.shelf().is_some()) {
+            if i != self.active && t.is_watching() && t.loading.is_none() {
+                t.stop_watching();
+            } else if i == self.active && t.unwatched && !moving && t.search.is_none() {
+                t.unwatched = false;
+                t.mark_dirty();
+            }
         }
     }
 
@@ -125,6 +226,7 @@ impl App {
             let text = match (n, lost) {
                 (0, 0) => "Already there".to_string(),
                 (0, _) => "Couldn't find that (drive or server asleep?)".to_string(),
+                _ if lost > 0 => format!("Put {n} item{} on {name}. Couldn't find {lost} more.", if n == 1 { "" } else { "s" }),
                 _ => format!("Put {n} item{} on {name}", if n == 1 { "" } else { "s" }),
             };
             self.toast(text);
@@ -261,6 +363,12 @@ impl App {
                         }
                     });
                 }
+                let missing = self.tab_ref().missing.clone();
+                if self.tab_ref().loc.shelf().is_some_and(|o| o.id == s.id) && !missing.is_empty() && ui.button(format!("Forget {} deleted file{}", missing.len(), if missing.len() == 1 { "" } else { "s" })).clicked() {
+                    missing.iter().for_each(|p| self.settings.shelves[i].remove_file(p));
+                    changed = Some(s.id);
+                    ui.close_menu();
+                }
                 ui.menu_button("Also show a tag", |ui| {
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         if ui.selectable_label(s.tag.is_none(), "None").clicked() {
@@ -289,6 +397,8 @@ impl App {
         }
         if let Some(id) = remove {
             self.settings.shelves.retain(|s| s.id != id);
+            let saved = PathBuf::from(format!("shelf:{id}"));
+            self.settings.groups.iter_mut().for_each(|g| g.paths.retain(|p| *p != saved));
             changed = Some(id);
         }
         if let Some(id) = changed {

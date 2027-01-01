@@ -171,6 +171,8 @@ pub enum ToastButton {
 pub struct Undos {
     list: Vec<(u64, Undo)>,
     count: u64,
+    /// The number of the one taken last.
+    pub taken: u64,
 }
 
 impl Undos {
@@ -200,7 +202,9 @@ impl Undos {
             Some(id) => self.list.iter().position(|u| u.0 == id)?,
             None => self.list.len().checked_sub(1)?,
         };
-        Some(self.list.remove(i).1)
+        let (id, u) = self.list.remove(i);
+        self.taken = id;
+        Some(u)
     }
 }
 
@@ -260,7 +264,8 @@ pub struct App {
     /// Being put on shelves: which are folders and which files is asked on a thread.
     shelf_puts: Vec<(u64, Receiver<shelves::Put>)>,
     /// Undos under way, and what each takes back where (shelves follow).
-    undo_moves: Vec<(Arc<Progress>, Vec<(PathBuf, PathBuf)>)>,
+    undo_moves: Vec<(Arc<Progress>, shelves::Follow)>,
+    follows: shelves::Follows,
     /// When to start the search typed so far (search-as-you-type, debounced).
     pub search_due: Option<f64>,
     pub image_preview: Option<(PathBuf, Option<egui::TextureHandle>)>,
@@ -443,6 +448,7 @@ impl App {
             shelf_edit: None,
             shelf_puts: Vec::new(),
             undo_moves: Vec::new(),
+            follows: Default::default(),
             search_due: None,
             image_preview: None,
             text_preview: None,
@@ -544,13 +550,25 @@ impl App {
         self.toasts.push(Toast { text: text.into(), until: self.now + 6.0, button: Some(ToastButton::Undo(id)) });
     }
 
+    /// Every copy, move and delete starts here.
+    fn start_job(&mut self, kind: OpKind, paths: Vec<PathBuf>, to: Option<PathBuf>) -> Arc<Progress> {
+        if kind != OpKind::Copy {
+            self.let_go_below(&paths);
+        }
+        let j = fileops::start(kind, paths, to);
+        self.jobs.push(j.clone());
+        j
+    }
+
     /// Undo on a worker: a big folder or a slow drive mustn't freeze the window.
-    fn start_undo(&mut self, u: Undo) -> Arc<Progress> {
+    /// `id`: its number in the list; none for another try.
+    fn start_undo(&mut self, u: Undo, id: Option<u64>) -> Arc<Progress> {
         let running = self.jobs.iter().filter(|j| j.kind == OpKind::Undo).cloned().collect();
         let back = u.way_back();
+        self.let_go_below(&back.iter().map(|b| b.0.clone()).collect::<Vec<_>>());
         let j = fileops::start_undo(u, running);
-        if !back.is_empty() && !self.settings.shelves.is_empty() {
-            self.undo_moves.push((j.clone(), back));
+        if !back.is_empty() {
+            self.undo_moves.push((j.clone(), shelves::Follow { pairs: back, undo: id.unwrap_or(0), back: true }));
         }
         self.jobs.push(j.clone());
         // No button for a change that's being undone already.
@@ -705,6 +723,7 @@ impl App {
         for j in finished {
             let errors = j.errors.lock().unwrap().clone();
             let done: Vec<PathBuf> = j.done.lock().unwrap().iter().map(|(_, t)| t.clone()).filter(|t| !t.as_os_str().is_empty()).collect();
+            let mut undo_id = 0;
             if let Some(u) = Undo::for_job(&j) {
                 let n = j.done.lock().unwrap().len();
                 let msg = match j.kind {
@@ -714,21 +733,19 @@ impl App {
                     OpKind::Delete | OpKind::Undo => String::new(),
                 };
                 let id = self.undo.push(u);
+                undo_id = id;
                 self.toast_undo(msg, id);
             } else if j.replaced_for_good.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                 // Everything was replaced for good: done, but nothing to undo.
                 self.toast(if j.kind == OpKind::Move { "Moved; the old items were replaced permanently" } else { "Copied; the old items were replaced permanently" });
             }
             if j.kind == OpKind::Move {
-                let went = j.done.lock().unwrap().iter().filter(|(_, t)| !t.as_os_str().is_empty()).cloned().collect();
-                self.shelves_follow(went, ctx);
+                let pairs = j.done.lock().unwrap().iter().filter(|(_, t)| !t.as_os_str().is_empty()).cloned().collect();
+                self.shelves_follow(shelves::Follow { pairs, undo: undo_id, back: false });
             }
             if let Some(i) = self.undo_moves.iter().position(|(u, _)| Arc::ptr_eq(u, &j)) {
-                let (_, back) = self.undo_moves.swap_remove(i);
-                let stopped = j.cancel.load(std::sync::atomic::Ordering::Relaxed) && j.done.lock().unwrap().is_empty();
-                if errors.is_empty() && !stopped {
-                    self.shelves_follow(back, ctx);
-                }
+                let (_, f) = self.undo_moves.swap_remove(i);
+                self.shelves_follow(f);
             }
             if matches!(j.kind, OpKind::Copy | OpKind::Move) && !done.is_empty() {
                 let dir = done[0].parent().map(Path::to_path_buf);
@@ -781,6 +798,8 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.poll_follows(ctx);
+        self.mind_watchers();
         self.space.poll(ctx);
         if let Some(Ok(r)) = self.space.emptying.as_ref().map(|rx| rx.try_recv()) {
             self.space.emptying = None;
@@ -1049,7 +1068,7 @@ impl App {
                     // Across drives a drag copies, like Explorer; Ctrl forces a copy.
                     let other_drive = paths[0].components().next() != target.components().next();
                     let kind = if copy || other_drive { OpKind::Copy } else { OpKind::Move };
-                    self.jobs.push(fileops::start(kind, paths, Some(target)));
+                    self.start_job(kind, paths, Some(target));
                 }
             }
             Action::Rename(p) => self.tab().start_rename(&p),
@@ -1059,11 +1078,12 @@ impl App {
                 if r.text.trim() == old_name || r.text.trim().is_empty() {
                     return;
                 }
+                self.let_go_below(std::slice::from_ref(&r.path));
                 match fileops::rename(&r.path, r.text.trim()) {
                     Ok(newp) => {
                         self.thumbs.forget(&r.path);
-                        self.shelves_follow(vec![(r.path.clone(), newp.clone())], ctx);
-                        self.undo.push(Undo::Renamed { from: r.path, to: newp.clone() });
+                        let undo = self.undo.push(Undo::Renamed { from: r.path.clone(), to: newp.clone() });
+                        self.shelves_follow_now(r.path, newp.clone(), undo, ctx);
                         let t = self.tab();
                         t.select_after_load = vec![newp];
                         t.reload(ctx);
@@ -1074,7 +1094,7 @@ impl App {
             Action::Recycle(paths) => {
                 if !paths.is_empty() {
                     self.hover_stop_if_in(&paths);
-                    self.jobs.push(fileops::start(OpKind::Recycle, paths, None));
+                    self.start_job(OpKind::Recycle, paths, None);
                 }
             }
             Action::DeleteForever(paths) => {
@@ -1105,14 +1125,15 @@ impl App {
                 if paths.is_empty() {
                     return;
                 }
-                self.jobs.push(fileops::start(if cut { OpKind::Move } else { OpKind::Copy }, paths, Some(dir)));
+                self.start_job(if cut { OpKind::Move } else { OpKind::Copy }, paths, Some(dir));
             }
             Action::Undo => {
                 if let Some(u) = self.undo.take(None) {
-                    self.start_undo(u);
+                    self.start_undo(u, Some(self.undo.taken));
                 }
             }
             Action::UndoToast(b) => {
+                let id = if let ToastButton::Undo(id) = b { Some(id) } else { None };
                 let u = match b {
                     ToastButton::Undo(id) if self.undo.covered(id) => {
                         self.toast("Those files were changed again since. Undo the later change first (Ctrl+Z).");
@@ -1122,7 +1143,7 @@ impl App {
                     ToastButton::TryAgain(u) => Some(u),
                 };
                 if let Some(u) = u {
-                    self.start_undo(u);
+                    self.start_undo(u, id);
                 }
             }
             Action::NewFolder | Action::NewTextFile => {
@@ -1777,7 +1798,7 @@ impl App {
                 let typed = text.clone();
                 self.address_edit = None;
                 if go {
-                    let cur = self.current_dir().unwrap_or_default();
+                    let cur = self.target_dir().unwrap_or_default();
                     let p = entries::resolve_typed_path(&typed, &cur);
                     if p.is_dir() {
                         self.actions.push(Action::Open(p));
@@ -2134,7 +2155,7 @@ impl App {
         }
         let mut first = None;
         for p in &g.paths {
-            let Some(loc) = Location::saved_shelf(p, &self.settings.shelves).or_else(|| self.dirs.is_dir(p).then(|| Location::Folder(p.clone()))) else { continue };
+            let Some(loc) = Location::saved_shelf(p, &self.settings.shelves).or_else(|| (!p.to_string_lossy().starts_with("shelf:") && self.dirs.is_dir(p)).then(|| Location::Folder(p.clone()))) else { continue };
             if let Some(i) = self.tabs.iter().position(|t| t.loc.saved() == loc.saved()) {
                 first.get_or_insert(i);
                 continue;
@@ -2405,7 +2426,7 @@ impl App {
                     Some(Confirm::DeleteForever(p)) => {
                         self.agent.surface.user_did("delete_forever", serde_json::Value::Null);
                         self.hover_stop_if_in(&p);
-                        self.jobs.push(fileops::start(OpKind::Delete, p, None));
+                        self.start_job(OpKind::Delete, p, None);
                     }
                     Some(Confirm::Recycle(p, _)) => {
                         self.agent.surface.user_did("recycle", serde_json::Value::Null);
@@ -2733,7 +2754,7 @@ impl eframe::App for App {
         let own = self.dragged_out.as_ref().is_some_and(|(out, at)| at.elapsed().as_secs_f32() < 3.0 && dropped.iter().all(|p| out.contains(p)));
         if !dropped.is_empty() && !own {
             if let Some(dir) = self.target_dir() {
-                self.jobs.push(fileops::start(OpKind::Copy, dropped, Some(dir)));
+                self.start_job(OpKind::Copy, dropped, Some(dir));
             }
         }
         for a in std::mem::take(&mut self.actions) {

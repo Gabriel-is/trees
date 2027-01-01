@@ -581,11 +581,12 @@ impl Hands<'_> {
             "rename" => {
                 let p = first.ok_or(NOT_A_PATH)?;
                 there(&p)?;
+                a.let_go_below(std::slice::from_ref(&p));
                 let new = fileops::rename(&p, c.text("name").unwrap_or_default().trim()).map_err(|e| Refusal::new("cant_rename", "It can't have that name: the name is taken or not allowed, or the file is in use.").detail(format!("{e:#}")))?;
                 a.thumbs.forget(&p);
                 if new != p {
-                    a.shelves_follow(vec![(p.clone(), new.clone())], ctx);
-                    a.undo.push(Undo::Renamed { from: p, to: new.clone() });
+                    let undo = a.undo.push(Undo::Renamed { from: p.clone(), to: new.clone() });
+                    a.shelves_follow_now(p, new.clone(), undo, ctx);
                 }
                 a.refresh_tabs();
                 return Ok(json!({"path": new.display().to_string()}).into());
@@ -641,7 +642,7 @@ impl Hands<'_> {
             }
             "undo" => {
                 let u = a.undo.take(None).ok_or(Refusal::new("nothing_to_undo", "There is nothing to undo."))?;
-                let j = a.start_undo(u);
+                let j = a.start_undo(u, Some(a.undo.taken));
                 return Ok(a.agent_waits(c, j));
             }
             "open" => {
@@ -698,8 +699,7 @@ impl App {
     }
 
     fn agent_job(&mut self, c: &Call, kind: OpKind, paths: Vec<PathBuf>, to: Option<PathBuf>) -> Ran {
-        let j = fileops::start(kind, paths, to);
-        self.jobs.push(j.clone());
+        let j = self.start_job(kind, paths, to);
         self.agent_waits(c, j)
     }
 

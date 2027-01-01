@@ -275,8 +275,8 @@ impl Labels {
     /// Every path known to carry the tag called exactly `name`, here or not,
     /// without looking at the disk. None: no such tag.
     pub fn paths_tagged(&self, name: &str) -> Result<Option<Vec<PathBuf>>> {
-        let want = fold(name);
-        let Some(id) = self.tags()?.into_iter().find(|t| fold(&t.name) == want).map(|t| t.id) else { return Ok(None) };
+        let want = name.to_lowercase();
+        let Some(id) = self.tags()?.into_iter().find(|t| t.name.to_lowercase() == want).map(|t| t.id) else { return Ok(None) };
         let mut v: Vec<PathBuf> = self.paths_with_tag(id)?.into_iter().map(PathBuf::from).collect();
         for h in self.hashes_with_tag(id)? {
             v.extend(self.paths_for(&h)?.into_iter().map(PathBuf::from));
