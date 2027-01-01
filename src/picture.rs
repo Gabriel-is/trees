@@ -280,8 +280,10 @@ impl Edit {
 
     /// Whether text on it comes out softer than it shows while editing.
     pub fn soft_text(&self, (w, h): (u32, u32)) -> bool {
-        let (_, _, cut, _) = self.crop_pixels(self.turned((w, h)));
-        layers::soft_text(&self.layers, w.max(h) as f32, self.size_of((w, h)).0 as f32 / cut as f32)
+        let (_, _, cw, ch) = self.crop_pixels(self.turned((w, h)));
+        let (to_w, to_h) = self.size_of((w, h));
+        // The side that shrinks least shows it most.
+        layers::soft_text(&self.layers, w.max(h) as f32, (to_w as f32 / cw as f32).max(to_h as f32 / ch as f32))
     }
 
     /// The picture with the changes. A smaller copy of it gives the same
@@ -561,8 +563,9 @@ mod tests {
         }
         e.crop([0.999, 0.999, 1.0, 1.0]).unwrap();
         assert_eq!(e.apply(&small()).dimensions(), (1, 1));
-        assert!(e.resize(Some((MAX_SIDE, MAX_SIDE))).is_err());
-        assert!(e.resize(Some((0, 5))).is_err() && e.resize(Some((MAX_SIDE + 1, 5))).is_err());
+        assert!(e.resize(Some((16_000, 16_000))).is_err());
+        assert!(e.resize(Some((0, 5))).is_err() && e.resize(Some((16_001, 5))).is_err());
+        e.resize(Some((16_000, 5))).unwrap();
         e.resize(Some((7, 5))).unwrap();
         assert_eq!(e.apply(&small()).dimensions(), (7, 5));
         e.turn_right();
@@ -681,6 +684,8 @@ mod tests {
         assert!(e.soft_text((12_000, 600)));
         e.resize(Some((300, 6_000))).unwrap();
         assert!(!e.soft_text((12_000, 600)), "made smaller, it's sharp");
+        e.resize(Some((300, 12_000))).unwrap();
+        assert!(e.soft_text((12_000, 600)), "one side isn't smaller");
     }
 
     #[test]

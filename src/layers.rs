@@ -278,7 +278,7 @@ pub fn draw(layers: &[Arc<Layer>], img: &mut RgbaImage) {
 /// smaller afterwards, which hides it again.
 pub fn soft_text(layers: &[Arc<Layer>], long: f32, after: f32) -> bool {
     layers.iter().any(|l| match &l.kind {
-        Kind::Text { text, high } if !l.hidden && l.opacity > 0.0 && !text.trim().is_empty() => {
+        Kind::Text { text, high } if !l.hidden && (l.opacity > 0.0 || !l.opacity.is_finite()) && !text.trim().is_empty() => {
             let wanted = high * l.place.scale * long;
             drawn_at(text, wanted) < wanted * after.min(1.0) * 0.9
         }

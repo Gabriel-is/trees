@@ -486,6 +486,36 @@ impl PictureUi {
         }
     }
 
+    /// Takes in that it's been saved: what to tell the person.
+    fn was_saved(&mut self, s: Saved) -> Vec<String> {
+        let over = s.stamp.is_some();
+        let name = s.at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut told = vec![if over { format!("Saved {name}. The one before is in the Recycle Bin.") } else { format!("Saved a copy: {name}") }];
+        told.extend(s.note.map(String::from));
+        if s.soft {
+            told.push("The very big text in it is a little softer than it looks here.".into());
+        }
+        (self.last, self.soft) = (Some(Ok(s.at)), s.soft);
+        if over {
+            (self.saved, self.stamp) = (s.edit, s.stamp);
+        } else if !s.by_agent {
+            self.kept = Some(s.edit);
+        }
+        told
+    }
+
+    /// What agents see of it.
+    fn state(&self) -> serde_json::Value {
+        let p = self;
+        let (w, h) = p.history.now().size_of(p.pixels());
+        serde_json::json!({
+            "path": p.path, "opening": p.opening.is_some(), "error": p.error, "width": w, "height": h,
+            "color": SLIDERS.iter().map(|s| (s.id().to_string(), p.history.now().tone.get(*s).into())).filter(|(_, v): &(String, serde_json::Value)| v.as_f64() != Some(0.0)).collect::<serde_json::Map<_, _>>(),
+            "layers": drawing::listed(p.history.now()), "adding_picture": p.draw.adding.is_some(),
+            "unsaved_changes": p.changed(), "last_saved": p.last.as_ref().and_then(|l| l.as_ref().ok()), "saved_text_is_softer": p.soft && matches!(p.last, Some(Ok(_))), "save_error": p.last.as_ref().and_then(|l| l.as_ref().err()), "can_undo": p.history.can_undo(), "can_redo": p.history.can_redo(), "saving": p.saving.is_some(),
+        })
+    }
+
     /// Agents may save a copy, never over the picture itself.
     fn save_agents_copy(&mut self, kind: &str, ctx: &egui::Context) -> Option<Result<(), String>> {
         let f = Format::of(Path::new(&format!("x.{kind}")))?;
@@ -707,24 +737,11 @@ impl App {
         let Some(r) = answer(&mut p.saving, || Some(Err("something went wrong".into()))) else { return };
         match r {
             Ok(s) => {
-                let over = s.stamp.is_some();
-                p.last = Some(Ok(s.at.clone()));
-                p.soft = s.soft;
-                if over {
-                    p.saved = s.edit;
-                    p.stamp = s.stamp;
-                } else if !s.by_agent {
-                    p.kept = Some(s.edit);
-                }
-                let leaving = p.leaving.take();
                 self.thumbs.forget(&s.at);
-                let name = s.at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.toast(if over { format!("Saved {name}. The one before is in the Recycle Bin.") } else { format!("Saved a copy: {name}") });
-                if let Some(n) = s.note {
-                    self.toast(n);
-                }
-                if s.soft {
-                    self.toast("The very big text in it is a little softer than it looks here.");
+                let told = p.was_saved(s);
+                let leaving = p.leaving.take();
+                for t in told {
+                    self.toast(t);
                 }
                 // Asks again if there's still something to lose.
                 if let Some(how) = leaving {
@@ -1050,14 +1067,7 @@ impl App {
 /// What agents can do with the open picture (`app/agent.rs`).
 impl App {
     pub(super) fn picture_state(&self) -> serde_json::Value {
-        let Some(p) = &self.picture else { return serde_json::Value::Null };
-        let (w, h) = p.history.now().size_of(p.pixels());
-        serde_json::json!({
-            "path": p.path, "opening": p.opening.is_some(), "error": p.error, "width": w, "height": h,
-            "color": SLIDERS.iter().map(|s| (s.id().to_string(), p.history.now().tone.get(*s).into())).filter(|(_, v): &(String, serde_json::Value)| v.as_f64() != Some(0.0)).collect::<serde_json::Map<_, _>>(),
-            "layers": drawing::listed(p.history.now()), "adding_picture": p.draw.adding.is_some(),
-            "unsaved_changes": p.changed(), "last_saved": p.last.as_ref().and_then(|l| l.as_ref().ok()), "saved_text_is_softer": p.soft && matches!(p.last, Some(Ok(_))), "save_error": p.last.as_ref().and_then(|l| l.as_ref().err()), "can_undo": p.history.can_undo(), "can_redo": p.history.can_redo(), "saving": p.saving.is_some(),
-        })
+        self.picture.as_ref().map_or(serde_json::Value::Null, PictureUi::state)
     }
 
     /// None: no picture is open and ready.
@@ -1238,6 +1248,36 @@ mod tests {
             let at = saved.unwrap().at;
             assert!(at != path && at.parent() == Some(&d), "{at:?}");
             assert_eq!(std::fs::read_dir(&d).unwrap().count(), i + 2);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// All the way: from the file to the message and to what agents see.
+    #[test]
+    fn a_softer_save_is_said() {
+        let d = std::env::temp_dir().join(format!("trees-picture-soft-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ctx = egui::Context::default();
+        for (wide, soft) in [(12_000, true), (1_200, false)] {
+            let path = d.join(format!("{wide}.png"));
+            image::RgbaImage::from_pixel(wide, 60, image::Rgba([255; 4])).save(&path).unwrap();
+            let mut p = PictureUi::open(path, Vec::new(), &ctx);
+            for _ in 0..1000 {
+                p.poll(&ctx);
+                if p.picture.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let text = crate::layers::Kind::Text { text: "W".into(), high: 0.5 };
+            p.add_layer(crate::layers::Layer::new(1, text, [0.5, 0.0025], [0; 3])).unwrap();
+            p.save_agents_copy("png", &ctx).unwrap().unwrap();
+            let s = p.saving.take().unwrap().recv().unwrap().unwrap();
+            let told = p.was_saved(s);
+            assert_eq!(told.iter().any(|t| t.contains("softer")), soft, "{wide}: {told:?}");
+            assert_eq!(p.state()["saved_text_is_softer"], soft, "{wide}");
+            assert_eq!(told[0], format!("Saved a copy: {wide} (edited).png"));
         }
         std::fs::remove_dir_all(&d).unwrap();
     }
