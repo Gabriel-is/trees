@@ -287,7 +287,7 @@ struct Saved {
     stamp: Option<(u64, std::time::SystemTime)>,
     by_agent: bool,
     /// What didn't come along to the changed file.
-    note: Option<&'static str>,
+    notes: Vec<&'static str>,
     /// `Edit::soft_text`
     soft: bool,
 }
@@ -494,7 +494,7 @@ impl PictureUi {
         let over = s.stamp.is_some();
         let name = s.at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut told = vec![if over { format!("Saved {name}. The one before is in the Recycle Bin.") } else { format!("Saved a copy: {name}") }];
-        told.extend(s.note.map(String::from));
+        told.extend(s.notes.into_iter().map(String::from));
         if s.soft {
             told.push("The very big text in it is a little softer than it looks here.".into());
         }
@@ -546,7 +546,7 @@ impl PictureUi {
         let (opened, edit, path, was, labels, c) = (opened.clone(), self.history.now().clone(), self.path.clone(), self.stamp, self.labels.clone(), ctx.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &labels).map(|(at, note)| Saved { by_agent, stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, soft: edit.soft_text(opened.pixels.dimensions()), edit, note });
+            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &labels).map(|(at, notes)| Saved { by_agent, stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, soft: edit.soft_text(opened.pixels.dimensions()), edit, notes });
             let _ = tx.send(r.map_err(|e| format!("{e:#}")));
             c.request_repaint();
         });
@@ -555,20 +555,20 @@ impl PictureUi {
     }
 }
 
-fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>, labels: &Path) -> anyhow::Result<(PathBuf, Option<&'static str>)> {
+fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>, labels: &Path) -> anyhow::Result<(PathBuf, Vec<&'static str>)> {
     let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no folder to save in"))?;
     anyhow::ensure!(copy || format.keeps_see_through() || opened.pixels.pixels().all(|p| p[3] == 255), "its see-through parts would turn white. Save a PNG copy instead");
-    let bytes = picture::encode(opened, edit, format)?;
+    let bytes = picture::encode(opened, edit, format, !copy)?;
     if copy {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        return Ok((fileops::write_new(dir, &format!("{stem} (edited).{}", format.extension()), &bytes)?, None));
+        return Ok((fileops::write_new(dir, &format!("{stem} (edited).{}", format.extension()), &bytes)?, Vec::new()));
     }
     anyhow::ensure!(stamp(path) == was, "another program changed {} since it was opened. Save a copy instead", path.display());
     // Tags belong to what's in a file, so they're put on the new contents.
     // No store yet: nothing has a tag.
     let store = labels.is_file().then(|| Labels::open_at(labels).and_then(|l| Ok((l.hash_for(path)?, l))));
     fileops::write_over(path, &bytes)?;
-    let note = store.and_then(|s| {
+    let labels = store.and_then(|s| {
         let carry = || {
             let (old, l) = s?;
             l.carry(&old, &l.hash_for(path)?)?;
@@ -580,7 +580,9 @@ fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, 
             Err(_) => Some("Its tags couldn't be moved to the changed picture."),
         }
     });
-    Ok((path.to_path_buf(), note))
+    let details = (!opened.keeps_details(format)).then_some("Its camera details (date, place) couldn't be kept.");
+    let words = opened.words.then_some("A caption, keywords or stars written into the file itself weren't kept.");
+    Ok((path.to_path_buf(), [labels, details, words].into_iter().flatten().collect()))
 }
 
 /// Keeps a crop inside the picture, and in the shape asked for. `shape`:
@@ -1000,12 +1002,12 @@ impl App {
                 if p.saving.is_some() {
                     ui.spinner();
                 } else {
-                    if ui.add_enabled(p.changed(), egui::Button::new("Save")).on_hover_text("Ctrl+S. The one before goes to the Recycle Bin. The new one has no camera details: date taken, place.").clicked() {
+                    if ui.add_enabled(p.changed(), egui::Button::new("Save")).on_hover_text("Ctrl+S. The one before goes to the Recycle Bin. Date, camera and place stay in it.").clicked() {
                         save = Some(None);
                     }
                     ui.menu_button("Save a copy", |ui| {
                         for (label, f) in [("JPG, small", Format::Jpeg(92)), ("PNG, exact", Format::Png), ("WebP, exact", Format::WebP), ("BMP", Format::Bmp)] {
-                            if ui.button(label).clicked() {
+                            if ui.button(label).on_hover_text("Without date, camera and place, so they don't go along when you share it.").clicked() {
                                 save = Some(Some(f));
                                 ui.close_menu();
                             }
@@ -1200,6 +1202,25 @@ mod tests {
     }
 
     #[test]
+    fn only_the_picture_itself_keeps_what_its_camera_wrote() {
+        use image::ImageEncoder;
+        let d = std::env::temp_dir().join(format!("trees-picture-camera-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (path, db) = (d.join("a.png"), d.join("none.db"));
+        let mut e = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
+        e.set_exif_metadata(crate::camera::tests::from_a_phone(true)).unwrap();
+        e.write_image(&[9; 20 * 10 * 3], 20, 10, image::ExtendedColorType::Rgb8).unwrap();
+        let pic = picture::decode(&picture::read(&path).unwrap()).unwrap();
+        for (copy, kept) in [(true, false), (false, true)] {
+            let (at, told) = write(&pic, &Edit::default(), &path, Format::Png, copy, stamp(&path), &db).unwrap();
+            assert!(told.is_empty());
+            let now = std::fs::read(at).unwrap();
+            assert_eq!(now.windows(19).any(|w| w == b"2026:07:04 18:30:00"), kept, "copy: {copy}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn saving_over_keeps_tags_and_notices_other_programs() {
         let d = std::env::temp_dir().join(format!("trees-picture-tags-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -1213,7 +1234,7 @@ mod tests {
         let (pic, was) = (picture::decode(&picture::read(&path).unwrap()).unwrap(), stamp(&path));
         let mut e = Edit::default();
         e.turn_right();
-        assert_eq!(write(&pic, &e, &path, Format::Png, false, was, &db).unwrap(), (path.clone(), None));
+        assert_eq!(write(&pic, &e, &path, Format::Png, false, was, &db).unwrap(), (path.clone(), vec![]));
         let new = l.hash_for(&path).unwrap();
         assert!(new != old && l.is_favorite(&new).unwrap());
         assert_eq!(l.tags_of(&new).unwrap().len(), 1);
@@ -1293,9 +1314,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let ctx = egui::Context::default();
-        for (case, said) in [("tags", None), ("people", Some("have to be named again")), ("broken", Some("tags couldn't be moved"))] {
-            let (path, db) = (d.join(format!("{case}.png")), d.join(format!("{case}.db")));
-            image::RgbaImage::from_pixel(20, 10, image::Rgba([1, 2, 3, 255])).save(&path).unwrap();
+        for (case, said) in [("tags", None), ("people", Some("have to be named again")), ("broken", Some("tags couldn't be moved")), ("camera", Some("camera details")), ("words", Some("caption, keywords or stars"))] {
+            let in_file = match case {
+                "camera" => &b"Exif\0\0not readable"[..],
+                "words" => b"http://ns.adobe.com/xap/1.0/\0<x xmp:Rating=\"5\"/>",
+                _ => b"",
+            };
+            let ext = if in_file.is_empty() { "png" } else { "jpg" };
+            let (path, db) = (d.join(format!("{case}.{ext}")), d.join(format!("{case}.db")));
+            image::RgbImage::from_pixel(20, 10, image::Rgb([1, 2, 3])).save(&path).unwrap();
+            if !in_file.is_empty() {
+                let mut b = std::fs::read(&path).unwrap();
+                let len = (in_file.len() as u16 + 2).to_be_bytes();
+                b.splice(2..2, [&[0xFF, 0xE1], &len[..], in_file].concat());
+                std::fs::write(&path, b).unwrap();
+            }
             if case == "broken" {
                 std::fs::write(&db, "not a store ".repeat(500)).unwrap();
             } else {
@@ -1321,7 +1354,7 @@ mod tests {
             p.save(None, false, &ctx).unwrap();
             let s = p.saving.take().unwrap().recv().unwrap().unwrap();
             let told = p.was_saved(s);
-            assert_eq!(told[0], format!("Saved {case}.png. The one before is in the Recycle Bin."));
+            assert_eq!(told[0], format!("Saved {case}.{ext}. The one before is in the Recycle Bin."));
             assert_eq!(told.len(), 1 + said.iter().len(), "{told:?}");
             assert!(said.is_none_or(|t| told[1].contains(t)), "{case}: {told:?}");
         }
