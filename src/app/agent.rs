@@ -112,7 +112,7 @@ fn commands(panels: &[Panel]) -> Vec<Command> {
         Command::new("picture_straighten", Level::Change, "Turn the open picture a little.").arg("degrees", Arg::Number { min: -45.0, max: 45.0 }, "To the right; 0 is as it was.").no_undo("use picture_change with undo"),
         Command::new("picture_resize", Level::Change, "Choose the size the picture is saved with.").arg("width", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").arg("height", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").no_undo("use picture_change with undo"),
         Command::new("picture_save_copy", Level::Change, "Save the picture as a new file beside the original, which stays as it is. Read state for what came of it.").arg("path", path(), "Full path of the open picture.").arg("kind", Arg::choice(&["jpg", "png", "webp", "bmp"]), "The kind of file.").no_undo("recycle the copy"),
-        Command::new("picture_close", Level::Change, "Close the picture. The user is asked if there are changes.").no_undo("use picture_open"),
+        Command::new("picture_close", Level::Change, "Close the picture. Refused while it has changes that aren't saved.").no_undo("use picture_open"),
         Command::new("undo", Level::Change, "Take back the last file change (the user is asked), or the last layout change.").arg("what", Arg::choice(&["files", "layout"]), "Which.").no_undo("do the change again"),
         Command::new("open", Level::Change, "Open a file with its usual program. The user is asked.").arg("path", path(), "Full path.").no_undo("close the program"),
         Command::new("recycle", Level::Destructive, "Move files to the Recycle Bin.").arg("paths", paths(), "Full paths.").dry_run().undoable(),
@@ -154,7 +154,7 @@ impl AgentUi {
 
 const NOT_A_PATH: Refusal = Refusal::new("bad_path", "Give a full path, without \"..\".");
 const GONE: Refusal = Refusal::new("not_found", "There is nothing at that path.");
-const UNSAVED: Refusal = Refusal::new("unsaved_changes", "The open picture has changes. The user is being asked about them.");
+const UNSAVED: Refusal = Refusal::new("unsaved_changes", "The open picture has changes that aren't saved. Only the user can save or drop them.");
 const NO_PICTURE: Refusal = Refusal::new("no_picture", "No picture is open yet; see state.");
 const NO_SHELF: Refusal = Refusal::new("no_such_shelf", "There is no shelf with that name; see state.");
 const NO_TAB: Refusal = Refusal::new("no_such_tab", "There is no tab with that number; see state.");
@@ -652,6 +652,7 @@ impl Hands<'_> {
                 a.take_off_shelf(id, &paths, ctx);
             }
             c if c.starts_with("picture_") && a.picture_busy() => return Err(Refusal::new("user_busy", "The user is in the middle of a change or a question in the picture. Try again later.")),
+            "picture_open" | "picture_close" if a.picture_unsaved() && first.as_deref().is_none_or(|p| Some(p) != a.picture_path()) => return Err(UNSAVED),
             "picture_open" => {
                 let p = first.ok_or(NOT_A_PATH)?;
                 there(&p)?;

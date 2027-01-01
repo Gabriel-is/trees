@@ -56,7 +56,12 @@ fn moves(path: &Path, pixels: u64) -> bool {
         Some(match format {
             // Every frame is a whole picture in memory: a giant isn't tried.
             ImageFormat::Gif if pixels > 25_000_000 => true,
-            ImageFormat::Gif => GifDecoder::new(data).ok()?.into_frames().take(2).filter(|f| f.is_ok()).count() > 1,
+            ImageFormat::Gif => {
+                let mut d = GifDecoder::new(data).ok()?;
+                // A frame can claim a size of its own.
+                d.set_limits(image::Limits::default()).ok()?;
+                d.into_frames().take(2).filter(|f| f.is_ok()).count() > 1
+            }
             ImageFormat::WebP => WebPDecoder::new(data).ok()?.has_animation(),
             ImageFormat::Png => PngDecoder::new(data).ok()?.is_apng().ok()?,
             _ => false,
@@ -524,6 +529,12 @@ mod tests {
             let e = open(&d.join(name)).err().expect(name).to_string();
             assert!(e.contains("megapixels"), "{name}: {e}");
         }
+        // A small first frame, then one that claims 65535 × 65535.
+        let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        gif.extend(b",\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0");
+        gif.extend(b",\0\0\0\0\xff\xff\xff\xff\0\x02\x02D\x01\0;");
+        std::fs::write(d.join("b.gif"), gif).unwrap();
+        assert_eq!(open(&d.join("b.gif")).unwrap().pixels.dimensions(), (1, 1));
         // A long strip made tall would need far more on the way than it ends with.
         let mut e = Edit::default();
         e.resize(Some((100, 16_000))).unwrap();

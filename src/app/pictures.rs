@@ -20,6 +20,10 @@ pub(super) struct PictureUi {
     /// The other pictures here, in the order they show.
     others: Vec<PathBuf>,
     opening: Option<Receiver<Result<Loaded, String>>>,
+    /// Gone when this picture is left: then it isn't read anymore.
+    wanted: Arc<()>,
+    /// A box had the keys in the last frame (Esc takes them away first).
+    typing: bool,
     picture: Option<Loaded>,
     error: Option<String>,
     /// The file's size and date when it was opened or saved.
@@ -224,7 +228,15 @@ impl PictureUi {
         let stamp = stamp(&path);
         let (tx, rx) = channel();
         let (p, c) = (path.clone(), ctx.clone());
+        let wanted = Arc::new(());
+        let still = Arc::downgrade(&wanted);
         std::thread::spawn(move || {
+            // One at a time: holding an arrow key mustn't fill the memory.
+            static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = READING.lock().unwrap_or_else(|e| e.into_inner());
+            if still.strong_count() == 0 {
+                return;
+            }
             let r = picture::open(&p).map(|o| {
                 let (w, h) = o.pixels.dimensions();
                 let small = if w.max(h) > SHOWN_SIDE {
@@ -243,6 +255,8 @@ impl PictureUi {
             path,
             others,
             opening: Some(rx),
+            wanted,
+            typing: false,
             picture: None,
             error: None,
             history: History::default(),
@@ -425,6 +439,8 @@ impl App {
 
     /// False: the person is asked about the one that's open first.
     pub(super) fn open_picture(&mut self, path: PathBuf, ctx: &egui::Context) -> bool {
+        // That menu isn't drawn while a picture is open, so nothing could close it.
+        self.fallback = None;
         if let Some(p) = &mut self.picture {
             p.settle();
             if p.path == path && p.error.is_none() {
@@ -498,8 +514,11 @@ impl App {
 
     /// The window is being closed: true if a picture has changes to ask about.
     pub(super) fn picture_holds_window(&mut self) -> bool {
-        let Some(p) = self.picture.as_mut().filter(|p| p.unsaved() || p.draft.is_some() || p.saving.is_some()) else { return false };
+        let Some(p) = &mut self.picture else { return false };
         p.settle();
+        if !p.unsaved() && p.saving.is_none() {
+            return false;
+        }
         p.leaving = Some(Leave::Quit);
         true
     }
@@ -586,7 +605,8 @@ impl App {
             return;
         }
         // A box or a menu that's open has the keys, but for the size's own.
-        let typing = ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open());
+        let now = ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open());
+        let typing = now || std::mem::replace(&mut p.typing, now);
         let (m, keys) = ctx.input(|i| {
             let held = |k: &Key, repeat: &bool| *repeat && !matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::Z | Key::Y);
             (i.modifiers, i.events.iter().filter_map(|e| match e {
@@ -601,6 +621,8 @@ impl App {
                 (Key::Escape, _) if p.size.is_some() => p.size = None,
                 (Key::Escape, _) if typing => {}
                 (Key::Escape, _) => {
+                    // Or the question it brings up would take it as an answer.
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
                     self.leave_picture(Leave::Close, ctx);
                 }
                 (Key::Enter, _) if p.crop.is_some() => self.finish_crop(),
@@ -854,6 +876,10 @@ impl App {
     /// The person is in the middle of something in the editor.
     pub(super) fn picture_busy(&self) -> bool {
         self.picture.as_ref().is_some_and(|p| p.busy())
+    }
+
+    pub(super) fn picture_unsaved(&self) -> bool {
+        self.picture.as_ref().is_some_and(|p| p.unsaved())
     }
 
     pub(super) fn picture_path(&self) -> Option<&Path> {

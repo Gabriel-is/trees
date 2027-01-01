@@ -404,8 +404,10 @@ impl Labels {
         if self.is_favorite(from)? {
             self.set_favorite(to, true)?;
         }
-        self.writable()?;
-        self.conn.execute("INSERT OR IGNORE INTO file_events (h, event_id) SELECT ?2, event_id FROM file_events WHERE h=?1", params![from, to])?;
+        if self.conn.query_row("SELECT 1 FROM file_events WHERE h=?1", params![from], |_| Ok(())).optional()?.is_some() {
+            self.writable()?;
+            self.conn.execute("INSERT OR IGNORE INTO file_events (h, event_id) SELECT ?2, event_id FROM file_events WHERE h=?1", params![from, to])?;
+        }
         Ok(())
     }
 
