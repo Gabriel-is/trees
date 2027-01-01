@@ -22,6 +22,9 @@ Open with, search, drag and drop with Explorer) and adds:
   search is instant.
 - **Libraries**: every video, song, picture or document on the PC in one
   list, narrowed by the folders that hold most of them.
+- **Shelves**: several folders, files from anywhere, and a tag if you like, in
+  one view. Right-click → Put on shelf; nothing moves on disk. Shelves follow
+  what you rename or move in trees.
 - **Pins and groups**: drag pinned folders to reorder; save the open tabs as
   a group ("Work", "Videos") and reopen them all with one click.
 - **Claude**: right-click → Ask Claude about this opens a Claude session
@@ -99,6 +102,7 @@ thumbnails there yet); Windows is the target.
 | `src/app.rs` | window, toolbar, sidebar, tabs, keyboard, actions |
 | `src/browser.rs` | thumbnail grid, details list, preview pane, info card |
 | `src/tab.rs` | per-tab state: listing, selection, history, search, watcher |
+| `src/shelf.rs`, `src/app/shelves.rs` | shelves: several folders and tagged files as one listing |
 | `src/fileops.rs` | copy/move/recycle/delete jobs, conflicts, undo |
 | `src/shell.rs` | Windows shell: context menus, clipboard, thumbnails, Properties |
 | `src/preview.rs`, `mpv.rs`, `surface.rs`, `gl_procs.rs` | libmpv players rendering into GL textures |

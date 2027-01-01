@@ -71,6 +71,8 @@ pub enum LabelQuery {
 }
 
 pub enum LabelEvent {
+    /// The store changed (here or in scrub).
+    Changed,
     Files { title: String, paths: Vec<PathBuf> },
     Error(String),
 }
@@ -355,6 +357,10 @@ impl LabelsUi {
                 self.tags = tags;
                 self.people = people;
                 self.favs = favs;
+                // Not for the first read: nothing changed yet.
+                if self.gen > 0 {
+                    self.events.push(LabelEvent::Changed);
+                }
                 self.gen += 1;
             }
             Reply::Sel(s) => {

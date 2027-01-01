@@ -62,6 +62,7 @@ impl App {
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let th = self.theme;
         let dir = self.current_dir();
+        let into = self.target_dir().is_some();
         let has_sel = !self.tab_ref().selected.is_empty();
         let (can_back, can_fwd) = (self.tab_ref().can_go_back(), !self.tab_ref().forward.is_empty());
         let can_up = self.tab_ref().loc != Location::Computer;
@@ -84,10 +85,10 @@ impl App {
                     self.tabs.push(t);
                     self.active = self.tabs.len() - 1;
                 }
-                if item(ui, dir.is_some(), "New folder", "Ctrl+Shift+N") {
+                if item(ui, into, "New folder", "Ctrl+Shift+N") {
                     self.actions.push(Action::NewFolder);
                 }
-                if item(ui, dir.is_some(), "New text document", "") {
+                if item(ui, into, "New text document", "") {
                     self.actions.push(Action::NewTextFile);
                 }
                 ui.separator();
@@ -128,7 +129,7 @@ impl App {
                 if item(ui, has_sel, "Copy", "Ctrl+C") {
                     self.actions.push(Action::Copy);
                 }
-                if item(ui, has_clip && dir.is_some(), "Paste", "Ctrl+V") {
+                if item(ui, has_clip && into, "Paste", "Ctrl+V") {
                     self.actions.push(Action::Paste);
                 }
                 if item(ui, has_sel, "Copy path", "Ctrl+Shift+C") {
@@ -280,7 +281,7 @@ impl App {
                     self.tab().go_up(ctx);
                 }
                 if item(ui, true, "Type a path…", "Ctrl+L") {
-                    self.address_edit = self.current_dir().map(|d| d.display().to_string());
+                    self.address_edit = self.target_dir().map(|d| d.display().to_string());
                 }
                 ui.separator();
                 if item(ui, true, "This PC", "") {
@@ -310,7 +311,7 @@ impl App {
             });
             ui.menu_button("Tools", |ui| {
                 if item(ui, true, "What's using space here", "") {
-                    if let Some(d) = self.current_dir() {
+                    if let Some(d) = self.target_dir() {
                         self.actions.push(Action::Analyze(d));
                     } else if let Some(d) = self.drives.first() {
                         self.actions.push(Action::Analyze(d.mount.clone()));

@@ -272,6 +272,18 @@ impl Labels {
         v
     }
 
+    /// Every path known to carry the tag called exactly `name`, here or not,
+    /// without looking at the disk. None: no such tag.
+    pub fn paths_tagged(&self, name: &str) -> Result<Option<Vec<PathBuf>>> {
+        let want = name.to_lowercase();
+        let Some(id) = self.tags()?.into_iter().find(|t| t.name.to_lowercase() == want).map(|t| t.id) else { return Ok(None) };
+        let mut v: Vec<PathBuf> = self.paths_with_tag(id)?.into_iter().map(PathBuf::from).collect();
+        for h in self.hashes_with_tag(id)? {
+            v.extend(self.paths_for(&h)?.into_iter().map(PathBuf::from));
+        }
+        Ok(Some(v))
+    }
+
     pub fn files_with_person(&self, id: i64) -> Vec<PathBuf> {
         self.existing_files(&self.hashes_with_person(id).unwrap_or_default())
     }
@@ -669,6 +681,16 @@ mod tests {
         assert_eq!(f[0].t_ms, -1);
         assert_eq!(f[0].person, Some((1, "Gabe".into())));
         assert_eq!(l.hashes_with_person(1).unwrap(), vec!["x3s1:aa".to_string()]);
+    }
+
+    #[test]
+    fn paths_tagged_takes_the_exact_name_only() {
+        let d = tmp("exact");
+        let l = Labels::open_at(&d.join("labels.db")).unwrap();
+        let id = l.ensure_tag("Trip photos").unwrap();
+        l.set_path_tag(&d, id, true).unwrap();
+        assert!(l.paths_tagged("Trip").unwrap().is_none());
+        assert_eq!(l.paths_tagged("trip PHOTOS").unwrap().map(|v| v.len()), Some(1));
     }
 
     #[test]

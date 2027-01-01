@@ -36,6 +36,7 @@ mod query;
 mod search;
 mod settings;
 mod share;
+mod shelf;
 mod shell;
 mod space;
 mod surface;
@@ -79,6 +80,11 @@ fn main() -> eframe::Result<()> {
     let start = std::env::args_os().nth(1).filter(|a| !a.is_empty()).map(PathBuf::from).map(|p| labels::real_path(&p).unwrap_or(p));
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/trees.png")).ok();
     let mut viewport = eframe::egui::ViewportBuilder::default().with_title("trees").with_inner_size([1320.0, 840.0]).with_min_inner_size([720.0, 420.0]).with_drag_and_drop(true);
+    // TREES_WINDOW_AT=x,y: open there without taking the focus (test runs
+    // while someone is using the PC).
+    if let Some((x, y)) = std::env::var("TREES_WINDOW_AT").ok().and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)))) {
+        viewport = viewport.with_position([x, y]).with_active(false);
+    }
     if let Some(i) = icon {
         viewport = viewport.with_icon(i);
     }

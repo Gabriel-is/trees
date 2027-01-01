@@ -81,6 +81,10 @@ pub struct Progress {
     kept: Mutex<Vec<(PathBuf, String)>>,
     /// How many items were replaced for good (never offered for undo).
     pub replaced_for_good: AtomicU64,
+    /// The folders in `done` that went into one already there.
+    pub merged: Mutex<Vec<PathBuf>>,
+    /// What an undo really moved back: (from, to).
+    pub back: Mutex<Vec<(PathBuf, PathBuf)>>,
     /// What a failed undo left to do, to try again.
     pub again: Mutex<Option<Undo>>,
     ask: Mutex<Ask>,
@@ -105,6 +109,8 @@ impl Progress {
             binned: Mutex::new(HashMap::new()),
             skipped: Mutex::new(Vec::new()),
             kept: Mutex::new(Vec::new()),
+            merged: Mutex::new(Vec::new()),
+            back: Mutex::new(Vec::new()),
             replaced_for_good: AtomicU64::new(0),
             again: Mutex::new(None),
             ask: Mutex::new(Ask::default()),
@@ -307,7 +313,10 @@ pub fn start_undo(u: Undo, after: Vec<Arc<Progress>>) -> Arc<Progress> {
                 if job.cancelled() {
                     return; // before it began: nothing was touched
                 }
-                match u.clone().apply() {
+                let mut back = Vec::new();
+                let result = u.clone().apply_noting(&mut back);
+                *job.back.lock().unwrap() = back;
+                match result {
                     Ok(()) => job.done.lock().unwrap().push((PathBuf::new(), PathBuf::new())),
                     Err(e) => {
                         *job.again.lock().unwrap() = u.left();
@@ -701,6 +710,7 @@ fn merge_dir(p: &Progress, kind: OpKind, src: &Path, target: &Path) -> Result<()
     }
     // Not a step for undo: the folder was there before. Undo handles what
     // went into it item by item and never takes the whole folder away.
+    p.merged.lock().unwrap().push(src.to_path_buf());
     p.done.lock().unwrap().push((src.to_path_buf(), target.to_path_buf()));
     Ok(())
 }
@@ -1120,7 +1130,7 @@ impl Undo {
         }
     }
 
-    fn paths(&self) -> Vec<&Path> {
+    pub fn paths(&self) -> Vec<&Path> {
         match self {
             Undo::Renamed { from, to } => vec![from, to],
             Undo::Transferred { steps, .. } => steps.iter().flat_map(|s| [s.from.as_path(), s.to.as_path()]).collect(),
@@ -1173,16 +1183,23 @@ impl Undo {
 
     /// Undo as much as possible: one item that can't go back doesn't stop
     /// the rest. The error lists what couldn't.
+    #[cfg(test)]
     pub fn apply(self) -> Result<()> {
+        self.apply_noting(&mut Vec::new())
+    }
+
+    /// `back` gets what was really moved back: (from, to).
+    fn apply_noting(self, back: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
         match self {
             Undo::Renamed { from, to } => {
                 // "Photo" back to "photo" is the same file, not another one.
                 if present(&from) && !same_but_case(&to, &from) {
                     bail!("{} exists again", from.display());
                 }
-                fs::rename(to, from)?;
+                fs::rename(&to, &from)?;
+                back.push((to, from));
             }
-            Undo::Transferred { moved, steps, kept } => undo_transfer(moved, steps, &kept)?,
+            Undo::Transferred { moved, steps, kept } => undo_transfer(moved, steps, &kept, back)?,
             Undo::Created(p) => bin::delete(&p)?,
             Undo::Recycled(paths) => restore_from_trash(&paths)?,
         }
@@ -1206,7 +1223,7 @@ fn sum_up(problems: Vec<String>) -> Result<()> {
     }
 }
 
-fn undo_transfer(moved: bool, mut steps: Vec<Step>, kept: &[PathBuf]) -> Result<()> {
+fn undo_transfer(moved: bool, mut steps: Vec<Step>, kept: &[PathBuf], back: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
     // Find the old items in the Recycle Bin first: undoing a copy recycles
     // the new items under the same paths, and those must not come back.
     let open: Vec<usize> = (0..steps.len()).filter(|&i| steps[i].replaced && steps[i].pick.is_none()).collect();
@@ -1235,7 +1252,7 @@ fn undo_transfer(moved: bool, mut steps: Vec<Step>, kept: &[PathBuf]) -> Result<
         let arrived = round.iter().rev().filter(|s| s.arrived);
         if moved {
             for s in arrived {
-                put_back(&s.to, &s.from, s.replaced, &kept, &mut problems);
+                put_back(&s.to, &s.from, s.replaced, &kept, &mut problems, back);
             }
         } else {
             // Undoing a copy recycles the copies rather than deleting them.
@@ -1263,7 +1280,7 @@ fn undo_transfer(moved: bool, mut steps: Vec<Step>, kept: &[PathBuf]) -> Result<
 
 /// Undo one moved item: `now` goes back to `orig`. `vacate`: something else
 /// is waiting for the name `now` has, so it must leave.
-fn put_back(now: &Path, orig: &Path, vacate: bool, kept: &HashSet<String>, problems: &mut Vec<String>) {
+fn put_back(now: &Path, orig: &Path, vacate: bool, kept: &HashSet<String>, problems: &mut Vec<String>, back: &mut Vec<(PathBuf, PathBuf)>) {
     let name = display_name(now);
     if !present(now) {
         problems.push(format!("{name} isn't there anymore"));
@@ -1272,15 +1289,19 @@ fn put_back(now: &Path, orig: &Path, vacate: bool, kept: &HashSet<String>, probl
         if let Some(parent) = orig.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        move_back(now, orig, problems);
+        if move_back(now, orig, problems) {
+            back.push((now.to_path_buf(), orig.to_path_buf()));
+        }
     } else if real_dir(now) && real_dir(orig) {
         // Part of the folder never left: put the rest back into it.
         match fs::read_dir(now) {
             Ok(rd) => {
                 for e in rd.flatten() {
-                    put_back(&e.path(), &orig.join(e.file_name()), false, kept, problems);
+                    put_back(&e.path(), &orig.join(e.file_name()), false, kept, problems, back);
                 }
-                let _ = fs::remove_dir(now); // only if it's now empty
+                if fs::remove_dir(now).is_ok() {
+                    back.push((now.to_path_buf(), orig.to_path_buf())); // it was empty by now
+                }
             }
             Err(e) => problems.push(format!("{name}: {e}")),
         }
@@ -1292,6 +1313,7 @@ fn put_back(now: &Path, orig: &Path, vacate: bool, kept: &HashSet<String>, probl
     } else if let (true, Some(dir)) = (vacate, orig.parent()) {
         let other = unique_name(dir, &display_name(orig));
         if move_back(now, &other, problems) {
+            back.push((now.to_path_buf(), other.clone()));
             problems.push(format!("{} exists again, so the moved one went back as {}", orig.display(), display_name(&other)));
         }
     } else {

@@ -36,6 +36,8 @@ pub struct Settings {
     pub pinned: Vec<PathBuf>,
     /// Named sets of folders that open together as tabs ("Work", "Videos").
     pub groups: Vec<Group>,
+    /// Several folders and labelled files in one view each (shelf.rs).
+    pub shelves: Vec<crate::shelf::Shelf>,
     /// Download updates in the background and install them when trees closes.
     pub auto_update: bool,
     /// Offer pre-releases too (all trees releases are pre-releases for now).
@@ -215,6 +217,7 @@ impl Default for Settings {
             hover_play: true,
             pinned: Vec::new(),
             groups: Vec::new(),
+            shelves: Vec::new(),
             auto_update: true,
             update_prerelease: true,
             recent: Vec::new(),
