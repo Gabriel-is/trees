@@ -117,7 +117,7 @@ fn cache_file(root: &Path) -> PathBuf {
 }
 
 /// Bump when ScanResult changes shape; older files are ignored.
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 
 pub fn save_scan(r: &ScanResult) -> std::io::Result<()> {
     // One at a time: two of the same folder would write the same temporary file.
@@ -560,7 +560,11 @@ Shift+click reads everything again.");
                         .on_hover_text(format!("Last full read of every folder: {}. Shift+click Scan again to do one now.", ago(r.full)));
                     if r.unsure > 0 {
                         ui.label(RichText::new(format!("{} file{} may count too much", r.unsure, if r.unsure == 1 { "" } else { "s" })).color(th.warn).small())
-                            .on_hover_text("Windows marks them as taking less room than their length, but didn't say how much. Their whole length is counted.");
+                            .on_hover_text("Windows didn't say how much room they take, or whether they're counted under another name too. Their whole length is counted.");
+                    }
+                    if r.names_unasked {
+                        ui.label(RichText::new("hard links not checked").color(th.text_faint).small())
+                            .on_hover_text("Over the network, trees can't tell whether a file has more than one name (hard links). Such a file counts once for each name, so folders can look bigger than they are.");
                     }
                 });
             });
@@ -1417,7 +1421,7 @@ mod tests {
         }
         let file = |n: &str, size| Node { name: n.into(), size, files: 1, ..Default::default() };
         let tree = Node { name: "r".into(), is_dir: true, size: 920, files: 2, children: vec![file("held.bin", 900), file("b.bin", 20)], ..Default::default() };
-        let mut s = SpaceState { result: Some(Arc::new(ScanResult { root: d.clone(), tree, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, unsure: 0, index: Default::default() })), ..Default::default() };
+        let mut s = SpaceState { result: Some(Arc::new(ScanResult { root: d.clone(), tree, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, unsure: 0, names_unasked: false, index: Default::default() })), ..Default::default() };
         let j = crate::fileops::start(crate::fileops::OpKind::Recycle, vec![d.join("held.bin"), d.join("b.bin")], None);
         while !j.finished.load(Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1442,7 +1446,7 @@ mod tests {
         }
         let files = names.iter().map(|n| Node { name: n.to_string(), size: 20, files: 1, ..Default::default() }).collect();
         let tree = ["DXCache", "Maker", "Local", "AppData", "r"].iter().fold(files, |children: Vec<Node>, n| vec![Node { name: n.to_string(), is_dir: true, size: 120, files: 6, children, ..Default::default() }]).remove(0);
-        let mut s = SpaceState { result: Some(Arc::new(ScanResult { root: d.clone(), tree, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, unsure: 0, index: Default::default() })), ..Default::default() };
+        let mut s = SpaceState { result: Some(Arc::new(ScanResult { root: d.clone(), tree, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, unsure: 0, names_unasked: false, index: Default::default() })), ..Default::default() };
         s.tips = vec![Tip { id: "cache", title: String::new(), bytes: 120, estimate: false, detail: String::new(), how: String::new(), items: vec![(dir.clone(), 120, String::new())], bulk_ok: false }];
         let j = crate::fileops::start(crate::fileops::OpKind::Recycle, vec![dir.clone()], None);
         while !j.finished.load(Ordering::Acquire) {
@@ -1465,7 +1469,7 @@ mod tests {
         let a = Node { name: "a".into(), is_dir: true, size: 20, files: 2, ..Default::default() };
         let b = Node { name: "b".into(), size: 10, files: 1, ..Default::default() };
         root.children = vec![a, b];
-        s.result = Some(Arc::new(ScanResult { root: PathBuf::from("/x"), tree: root, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, unsure: 0, index: Default::default() }));
+        s.result = Some(Arc::new(ScanResult { root: PathBuf::from("/x"), tree: root, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, unsure: 0, names_unasked: false, index: Default::default() }));
         s.path = vec!["a".into()];
         s.removed(Path::new("/x/a"), true);
         let r = s.result.as_ref().unwrap();
