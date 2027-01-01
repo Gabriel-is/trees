@@ -249,9 +249,7 @@ pub fn answer(hub: &Hub, seen: &PairView, accept: bool) {
     }
     let p = slot.take().unwrap();
     if !accept && p.incoming {
-        if let Ok(mut g) = hub.guard.lock() {
-            g.pair_declined(p.addr.ip(), Instant::now());
-        }
+        hub.guard().pair_declined(p.addr.ip(), Instant::now());
     }
     if !accept && !p.incoming {
         // Take the prompt off the other screen too. If that doesn't arrive,
@@ -459,9 +457,7 @@ fn broken() -> Refusal {
 const BUSY: &str = "already pairing with another device; try again in a couple of minutes";
 
 fn strike(hub: &Hub, ip: IpAddr) {
-    if let Ok(mut g) = hub.guard.lock() {
-        g.fail(ip, Instant::now());
-    }
+    hub.guard().fail(ip, Instant::now());
 }
 
 fn same_version(args: &Value) -> Result<(), Refusal> {
@@ -481,7 +477,7 @@ pub fn on_hello(hub: &Hub, args: &Value, ip: IpAddr) -> Result<Value, Refusal> {
     same_version(args)?;
     let commit = hex32(&args["commit"]).ok_or_else(bad_request)?;
     let now = Instant::now();
-    if hub.guard.lock().is_ok_and(|g| g.pair_quiet(ip, now)) {
+    if hub.guard().pair_quiet(ip, now) {
         return Err((409, "pairing was cancelled on that computer; try again later".into()));
     }
     let mut hellos = hub.hellos.lock().map_err(|_| (500, "busy".to_string()))?;
@@ -796,10 +792,10 @@ mod tests {
     fn abandoned_hellos_lock_an_address_out() {
         let b = hub("B");
         for _ in 0..=MAX_FAILS {
-            assert!(!b.guard.lock().unwrap().blocked(ip(1), Instant::now()));
+            assert!(!b.guard().blocked(ip(1), Instant::now()));
             Dev::new().hello(&b, ip(1)).unwrap();
         }
-        assert!(b.guard.lock().unwrap().blocked(ip(1), Instant::now()));
+        assert!(b.guard().blocked(ip(1), Instant::now()));
         assert_eq!(b.hellos.lock().unwrap().waiting.len(), 1, "one waiting per address");
     }
 
@@ -859,6 +855,26 @@ mod tests {
         answer(&b, &view(&b).unwrap(), false);
         assert_eq!(Dev::new().hello(&b, ip(1)).unwrap_err().0, 409);
         assert!(Dev::new().hello(&b, ip(2)).is_ok());
+        // Still after a panic in the middle of it.
+        b.panic_in_guard();
+        assert_eq!(Dev::new().hello(&b, ip(1)).unwrap_err().0, 409);
+        assert!(Dev::new().hello(&b, ip(3)).is_ok());
+    }
+
+    #[test]
+    fn lockouts_hold_and_count_after_a_panic() {
+        let b = hub("B");
+        let now = Instant::now();
+        let locked = |n| b.guard().blocked(ip(n), now);
+        for _ in 0..MAX_FAILS {
+            strike(&b, ip(1));
+        }
+        b.panic_in_guard();
+        assert!(locked(1) && !locked(2));
+        for _ in 0..MAX_FAILS {
+            strike(&b, ip(2));
+        }
+        assert!(locked(2));
     }
 
     /// Lets the code on the screen run out.
@@ -886,7 +902,7 @@ mod tests {
             assert_eq!(Dev::new().hello(&b, ip(100 + i)).unwrap_err().0, 429, "and so did all of them together");
         }
         // Nobody new is locked out for it, and it passes with the window.
-        assert!(!b.guard.lock().unwrap().blocked(ip(100), Instant::now()));
+        assert!(!b.guard().blocked(ip(100), Instant::now()));
         let later = Instant::now() + WINDOW;
         assert!(b.hellos.lock().unwrap().room(ip(100), later).is_ok());
     }
