@@ -536,9 +536,15 @@ type Answer = (Reach, u64, u64);
 #[derive(Default)]
 struct Asked {
     last: Option<Answer>,
+    /// When it last answered or was asked.
     at: Option<Instant>,
     /// Being asked since.
     since: Option<Instant>,
+    /// Questions given up on since then.
+    lost: u32,
+    /// The number of the last question, and of the last one answered.
+    asked: u64,
+    answered: u64,
 }
 
 /// The sizes of network drives. A computer that's off answers after half a
@@ -554,27 +560,56 @@ struct Sizes {
     patience: Duration,
     /// The list is read every few seconds; drives aren't asked that often.
     again: Duration,
+    /// A question without an answer for this long is asked anew: it may never
+    /// get one, also when the computer is back. Windows gives up sooner itself.
+    lost: Duration,
+    /// The longest between two of those.
+    most: Duration,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Sizes {
     fn new(ask: impl Fn(&str) -> Answer + Send + Sync + 'static) -> Arc<Sizes> {
-        Arc::new(Sizes { ask: Box::new(ask), known: Default::default(), answer: Condvar::new(), wait: Duration::from_millis(300), patience: Duration::from_secs(10), again: Duration::from_secs(30) })
+        Arc::new(Sizes {
+            ask: Box::new(ask),
+            known: Default::default(),
+            answer: Condvar::new(),
+            wait: Duration::from_millis(300),
+            patience: Duration::from_secs(10),
+            again: Duration::from_secs(30),
+            lost: Duration::from_secs(60),
+            most: Duration::from_secs(30 * 60),
+        })
     }
 
     fn of(self: &Arc<Self>, root: &str) -> Answer {
         let mut g = self.known.lock().unwrap_or_else(|e| e.into_inner());
         let a = g.entry(root.to_string()).or_default();
         let first = a.last.is_none() && a.since.is_none();
-        if a.since.is_none() && a.at.is_none_or(|t| t.elapsed() > self.again) {
-            a.since = Some(Instant::now());
-            let (me, r) = (self.clone(), root.to_string());
-            std::thread::spawn(move || {
+        let due = match a.since {
+            None => a.at.is_none_or(|t| t.elapsed() > self.again),
+            // Each time twice as long: those that never answer keep their thread.
+            Some(_) => a.at.is_none_or(|t| t.elapsed() > (self.lost * (1 << a.lost.min(16))).min(self.most)),
+        };
+        if due {
+            let (me, r, n) = (self.clone(), root.to_string(), a.asked + 1);
+            let ask = move || {
                 let said = (me.ask)(&r);
                 let mut g = me.known.lock().unwrap_or_else(|e| e.into_inner());
-                g.insert(r, Asked { last: Some(said), at: Some(Instant::now()), since: None });
-                me.answer.notify_all();
-            });
+                let a = g.entry(r).or_default();
+                // Not if a later question was answered already.
+                if n > a.answered {
+                    *a = Asked { last: Some(said), at: Some(Instant::now()), since: None, lost: 0, asked: a.asked, answered: n };
+                    me.answer.notify_all();
+                }
+            };
+            // No thread to be had: the next time the list is read, then.
+            if std::thread::Builder::new().name("trees-drive-size".into()).spawn(ask).is_ok() {
+                a.lost += u32::from(a.since.is_some());
+                a.asked = n;
+                a.at = Some(Instant::now());
+                a.since = a.since.or(a.at);
+            }
         }
         if first {
             g = self.answer.wait_timeout_while(g, self.wait, |g| g[root].last.is_none()).unwrap_or_else(|e| e.into_inner()).0;
@@ -1359,7 +1394,7 @@ mod drive_tests {
                 (Reach::Away, 0, 0)
             }
         };
-        let s = Arc::new(Sizes { ask: Box::new(ask), known: Default::default(), answer: Condvar::new(), wait: Duration::from_millis(200), patience: Duration::from_millis(900), again: Duration::from_millis(50) });
+        let s = Arc::new(Sizes { ask: Box::new(ask), known: Default::default(), answer: Condvar::new(), wait: Duration::from_millis(200), patience: Duration::from_millis(900), again: Duration::from_millis(50), lost: Duration::from_secs(60), most: Duration::from_secs(60) });
         let list = || listed(["P", "Q", "R"].map(|l| (format!("{l}:"), format!(r"\\nas{l}\x"))).into(), &s);
         let say = || list().iter().map(|d| d.space_text()).collect::<Vec<_>>();
         let t = Instant::now();
@@ -1375,6 +1410,76 @@ mod drive_tests {
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(say()[1..], ["100 bytes free of 500 bytes", "Not answering right now"]);
         drop(hold);
+    }
+
+    /// With the times trees really uses; the clock is put forward instead of
+    /// waiting.
+    #[test]
+    fn a_drive_that_never_answers_is_asked_again() {
+        use std::sync::mpsc::{channel, Sender};
+        let (tell, asked) = channel::<Sender<Answer>>();
+        let tell = Mutex::new(tell);
+        // Each question waits for its answer from the test.
+        let s = Sizes::new(move |_| {
+            let (answer, wait) = channel();
+            let _ = tell.lock().unwrap().send(answer);
+            wait.recv().unwrap_or((Reach::Away, 0, 0))
+        });
+        let soon = Duration::from_secs(10);
+        let later = |secs| {
+            let mut g = s.known.lock().unwrap();
+            let a = g.get_mut("R").unwrap();
+            for t in [&mut a.at, &mut a.since].into_iter().flatten() {
+                *t = t.checked_sub(Duration::from_secs(secs)).unwrap();
+            }
+        };
+        let reach = || s.of("R").0;
+        let times_asked = || s.known.lock().unwrap()["R"].asked;
+        let answered = |n| {
+            let t = Instant::now();
+            while s.known.lock().unwrap()["R"].answered < n {
+                assert!(t.elapsed() < soon, "no answer");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let t = Instant::now();
+        assert_eq!(reach(), Reach::Asking);
+        assert!(t.elapsed() >= Duration::from_millis(200), "a quick drive has its size in the first list");
+        assert!(t.elapsed() < Duration::from_secs(5), "the list doesn't wait for this one");
+        let first = asked.recv_timeout(soon).unwrap();
+        later(5);
+        assert_eq!(reach(), Reach::Asking, "a sleeping disk needs some seconds");
+        later(10);
+        assert_eq!((reach(), times_asked()), (Reach::Away, 1));
+        later(50);
+        assert_eq!((reach(), times_asked()), (Reach::Away, 2), "asked anew, and still away meanwhile");
+        let second = asked.recv_timeout(soon).unwrap();
+        later(70);
+        assert_eq!((reach(), times_asked()), (Reach::Away, 2), "twice as long the second time");
+        later(60);
+        assert_eq!((reach(), times_asked()), (Reach::Away, 3));
+        let third = asked.recv_timeout(soon).unwrap();
+
+        // The computer is back.
+        third.send((Reach::Here, 500, 100)).unwrap();
+        answered(3);
+        assert_eq!(s.of("R"), (Reach::Here, 500, 100));
+        // What the earlier ones say at last is old.
+        drop(first);
+        drop(second);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(s.of("R"), (Reach::Here, 500, 100));
+        later(20);
+        assert_eq!((reach(), times_asked()), (Reach::Here, 3), "not asked that often");
+        later(20);
+        assert_eq!((reach(), times_asked()), (Reach::Here, 4));
+        // Away for long: never more than half an hour between two questions.
+        s.known.lock().unwrap().get_mut("R").unwrap().lost = 40;
+        later(29 * 60);
+        assert_eq!((reach(), times_asked()), (Reach::Away, 4));
+        later(2 * 60);
+        assert_eq!((reach(), times_asked()), (Reach::Away, 5));
     }
 
     /// Every letter Windows calls a network drive is in the list. Only says
