@@ -476,23 +476,21 @@ impl Format {
 }
 
 impl Opened {
-    /// What to tell somebody who saved over it: what's gone from the file, and
-    /// what's still in it that they may not expect.
-    pub fn after_saving(&self, edit: &Edit, format: Format) -> Vec<String> {
+    /// What to tell somebody who saved over it is gone from the file.
+    pub fn not_kept(&self, format: Format) -> Option<String> {
         let mut gone = self.left_out.clone();
-        let room = format != Format::Bmp;
-        if !room && !self.details.is_empty() && !gone.contains(&camera::DETAILS) {
+        if format == Format::Bmp && !self.details.is_empty() && !gone.contains(&camera::DETAILS) {
             gone.insert(0, camera::DETAILS);
         }
-        let mut told = Vec::new();
-        if let Some((last, rest)) = gone.split_last() {
-            let list = if rest.is_empty() { last.to_string() } else { format!("{} and {last}", rest.join(", ")) };
-            told.push(format!("Not kept: {list}."));
-        }
-        if room && camera::has_place(&self.details) && edit.layers.iter().any(|l| matches!(l.kind, layers::Kind::BlackOut { .. })) {
-            told.push("It still says where it was taken. A copy saved with Save a copy doesn't.".into());
-        }
-        told
+        let (last, rest) = gone.split_last()?;
+        let list = if rest.is_empty() { last.to_string() } else { format!("{} and {last}", rest.join(", ")) };
+        Some(format!("Not kept: {list}."))
+    }
+
+    /// Something in it was blacked out, and the file saved over still says
+    /// where it was taken. That may be the very thing they meant to hide.
+    pub fn still_says_where(&self, edit: &Edit, format: Format) -> bool {
+        format != Format::Bmp && camera::has_place(&self.details) && edit.layers.iter().any(|l| matches!(l.kind, layers::Kind::BlackOut { .. }))
     }
 }
 
@@ -712,11 +710,12 @@ mod tests {
             only_known_parts(&now);
             let (notes, all) = ("Not kept: the camera maker's own notes.", "Not kept: its camera details (date, place) and the camera maker's own notes.");
             let mut edit = Edit::default();
-            assert_eq!(pic.after_saving(&edit, format), [notes]);
-            assert_eq!(pic.after_saving(&edit, Format::Bmp), [all]);
+            assert_eq!((pic.not_kept(format).as_deref(), pic.not_kept(Format::Bmp).as_deref()), (Some(notes), Some(all)));
+            assert!(!pic.still_says_where(&edit, format), "nothing was hidden");
             edit.layers.push(Arc::new(Layer::new(1, layers::Kind::BlackOut { half: [0.1; 2] }, [0.5; 2], [0; 3])));
-            assert_eq!(pic.after_saving(&edit, format), [notes, "It still says where it was taken. A copy saved with Save a copy doesn't."]);
-            assert_eq!(pic.after_saving(&edit, Format::Bmp), [all]);
+            assert!(pic.still_says_where(&edit, format) && !pic.still_says_where(&edit, Format::Bmp));
+            let no_place = Opened { details: Vec::new(), ..opened(small()) };
+            assert!(!no_place.still_says_where(&edit, format));
             // A copy may be for others: no place, no camera.
             let copy = encode(&pic, &Edit::default(), format, false).unwrap();
             only_known_parts(&copy);
