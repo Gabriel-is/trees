@@ -641,15 +641,7 @@ pub fn finish_part(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathB
 
 /// Free space on the drive holding `dir`.
 pub fn free_space(dir: &Path) -> Option<u64> {
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let dir_s = dir.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
-    disks
-        .list()
-        .iter()
-        .filter(|d| dir_s.starts_with(&d.mount_point().to_string_lossy().to_lowercase()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| d.available_space())
+    crate::space::scan::volume_of(dir).map(|v| v.1)
 }
 
 /// Space kept free on the Downloads drive when a phone uploads.
