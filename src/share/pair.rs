@@ -820,6 +820,47 @@ mod tests {
         assert_eq!(view(&b).unwrap().peer_id, real.id);
     }
 
+    #[test]
+    fn the_limits_are_the_decided_ones() {
+        let secs = Duration::from_secs;
+        assert_eq!((PAIR_TTL, HELLO_TTL, PROOF_TTL), (secs(120), secs(10), secs(60)));
+        assert_eq!((MAX_HELLOS, MAX_CODES, MAX_CODES_PER_ADDR, MAX_PROOFS), (8, 12, 4, 32));
+    }
+
+    fn ago(s: u64) -> Instant {
+        Instant::now().checked_sub(Duration::from_secs(s)).expect("the computer has been on for minutes")
+    }
+
+    #[test]
+    fn a_hello_and_a_code_run_out() {
+        for (s, good) in [(5, true), (10, false)] {
+            let (b, d) = (hub("B"), Dev::new());
+            d.hello(&b, ip(1)).unwrap();
+            b.hellos.lock().unwrap().waiting[0].created = ago(s);
+            assert_eq!(d.reveal(&b, ip(1)).is_ok(), good, "a hello from {s} s ago");
+        }
+        for (s, good) in [(110, true), (121, false)] {
+            let (b, d) = (hub("B"), Dev::new());
+            d.hello(&b, ip(1)).unwrap();
+            d.reveal(&b, ip(1)).unwrap();
+            let seen = view(&b).unwrap();
+            b.pairing.lock().unwrap().as_mut().unwrap().created = ago(s);
+            // Pressed just after it ran out, with the code still drawn.
+            answer(&b, &seen, true);
+            assert_eq!(b.peers.lock().unwrap().list().len(), good as usize, "a code from {s} s ago");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_pairing_keeps_that_address_quiet() {
+        let (b, d) = (hub("B"), Dev::new());
+        d.hello(&b, ip(1)).unwrap();
+        d.reveal(&b, ip(1)).unwrap();
+        answer(&b, &view(&b).unwrap(), false);
+        assert_eq!(Dev::new().hello(&b, ip(1)).unwrap_err().0, 409);
+        assert!(Dev::new().hello(&b, ip(2)).is_ok());
+    }
+
     /// Lets the code on the screen run out.
     fn run_out(b: &Hub) {
         b.pairing.lock().unwrap().take().expect("a code was shown");

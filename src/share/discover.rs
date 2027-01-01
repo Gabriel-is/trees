@@ -82,6 +82,14 @@ pub fn stop() {
     }
 }
 
+/// Lists a found device; past `MAX_DEVICES` new ones are left out.
+fn keep(list: &mut Vec<Device>, dev: Device) {
+    list.retain(|d| d.fullname != dev.fullname);
+    if list.len() < MAX_DEVICES {
+        list.push(dev);
+    }
+}
+
 fn handle(ev: ServiceEvent) {
     match ev {
         ServiceEvent::ServiceResolved(info) => {
@@ -98,10 +106,7 @@ fn handle(ev: ServiceEvent) {
             let peer_id = info.get_property_val_str("id").unwrap_or("").trim().to_string();
             let dev = Device { id: id_for(&full), name, addr: SocketAddr::new(ip, info.get_port()), fullname: full, peer_id };
             if let Ok(mut list) = DEVICES.write() {
-                list.retain(|d| d.fullname != dev.fullname);
-                if list.len() < MAX_DEVICES {
-                    list.push(dev);
-                }
+                keep(&mut list, dev);
             }
         }
         ServiceEvent::ServiceRemoved(_, full) => {
@@ -156,6 +161,17 @@ pub fn unannounce() {
 mod tests {
     use super::*;
     use crate::share::Subnet;
+
+    #[test]
+    fn a_flood_of_devices_stays_a_short_list() {
+        let mut l = Vec::new();
+        for i in (0..200).chain([3]) {
+            let full = format!("d{i}");
+            keep(&mut l, Device { id: id_for(&full), name: "D".into(), addr: "192.168.1.2:1".parse().unwrap(), fullname: full, peer_id: String::new() });
+        }
+        assert_eq!(l.len(), 64);
+        assert!(l[..63].iter().all(|d| d.fullname != "d3") && l[63].fullname == "d3", "heard again: once, and still there");
+    }
 
     #[test]
     fn found_devices_are_reached_only_on_the_home_subnet() {

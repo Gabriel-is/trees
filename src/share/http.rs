@@ -38,14 +38,21 @@ pub const MAX_HEADERS: usize = 64;
 /// Unread body left after a reply that is still read and thrown away so the
 /// connection can be reused; anything bigger closes the connection.
 pub const DRAIN_MAX: u64 = 64 * 1024;
-/// The whole request head, from when the connection is ready for one.
-const HEAD_DEADLINE: Duration = Duration::from_secs(15);
+/// How long a client may keep a worker waiting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Times {
+    /// The whole request head, from when the connection is ready for one.
+    head: Duration,
+    /// An unread rest of a body thrown away.
+    drain: Duration,
+    /// Nothing more of a body comes.
+    body: Duration,
+    /// Nothing more of a reply is taken.
+    write: Duration,
+}
+const TIMES: Times = Times { head: Duration::from_secs(15), drain: Duration::from_secs(5), body: Duration::from_secs(60), write: Duration::from_secs(60) };
 /// A whole small JSON body.
 pub const SMALL_BODY_DEADLINE: Duration = Duration::from_secs(10);
-/// An unread rest of a body thrown away.
-const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
-const BODY_TIMEOUT: Duration = Duration::from_secs(60);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -263,10 +270,10 @@ impl Drop for Server {
 }
 
 pub fn serve(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>) -> std::io::Result<Arc<Server>> {
-    serve_with(addr, admit, handler, WORKERS, QUEUE)
+    serve_with(addr, admit, handler, WORKERS, QUEUE, TIMES)
 }
 
-pub fn serve_with(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>, workers: usize, queue: usize) -> std::io::Result<Arc<Server>> {
+pub fn serve_with(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>, workers: usize, queue: usize, times: Times) -> std::io::Result<Arc<Server>> {
     let listener = TcpListener::bind(addr)?;
     // The accept loop looks every `ACCEPT_EVERY` whether it should stop. (It
     // can't be woken by connecting to it once the network address is gone.)
@@ -278,7 +285,7 @@ pub fn serve_with(addr: SocketAddr, admit: Arc<Admit>, handler: Arc<Handler>, wo
     for i in 0..workers.max(1) {
         let rx = rx.clone();
         let handler = handler.clone();
-        std::thread::Builder::new().name(format!("share-http-{i}")).spawn(move || worker(&rx, &*handler))?;
+        std::thread::Builder::new().name(format!("share-http-{i}")).spawn(move || worker(&rx, &*handler, times))?;
     }
     // Turned-away connections are answered on their own thread (one, with a
     // short queue) so the accept loop never waits on a slow client.
@@ -352,7 +359,7 @@ fn busy(mut conn: TcpStream) {
     }
 }
 
-fn worker(rx: &Mutex<Receiver<Conn>>, handler: &Handler) {
+fn worker(rx: &Mutex<Receiver<Conn>>, handler: &Handler, times: Times) {
     loop {
         let conn = {
             let Ok(rx) = rx.lock() else { return };
@@ -362,7 +369,7 @@ fn worker(rx: &Mutex<Receiver<Conn>>, handler: &Handler) {
             }
         };
         // A panic in one request must not take a worker away for good.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection(&conn.stream, handler)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection(&conn.stream, handler, times)));
     }
 }
 
@@ -515,16 +522,16 @@ fn drain(reader: &mut impl Read, mut left: u64, max: u64) -> bool {
     true
 }
 
-fn connection(conn: &TcpStream, handler: &Handler) {
+fn connection(conn: &TcpStream, handler: &Handler, times: Times) {
     let Ok(remote) = conn.peer_addr() else { return };
     let Ok(local) = conn.local_addr() else { return };
     let _ = conn.set_nodelay(true);
-    let _ = conn.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = conn.set_write_timeout(Some(times.write));
     let Ok(read_half) = conn.try_clone() else { return };
-    let mut reader = BufReader::with_capacity(16 * 1024, Timed { conn: read_half, idle: HEAD_DEADLINE, until: None });
+    let mut reader = BufReader::with_capacity(16 * 1024, Timed { conn: read_half, idle: times.head, until: None });
     let mut conn = conn;
     loop {
-        reader.get_mut().within(HEAD_DEADLINE);
+        reader.get_mut().within(times.head);
         let (method, url, headers, mut close) = match read_head(&mut reader) {
             Head::Ok { method, url, headers, close } => (method, url, headers, close),
             Head::Gone => return,
@@ -552,7 +559,7 @@ fn connection(conn: &TcpStream, handler: &Handler) {
             }
         };
         let expects_continue = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Expect") && v.eq_ignore_ascii_case("100-continue"));
-        reader.get_mut().idle(BODY_TIMEOUT);
+        reader.get_mut().idle(times.body);
         let head_only = method == Method::Head;
         let mut req = Request { method, url, headers, remote, local, body_len, left: body_len.unwrap_or(0), expects_continue, reader: &mut reader, writer: conn };
         let resp = handler(&mut req);
@@ -575,7 +582,7 @@ fn connection(conn: &TcpStream, handler: &Handler) {
             linger_close(conn, &mut reader);
             return;
         }
-        reader.get_mut().within(DRAIN_DEADLINE);
+        reader.get_mut().within(times.drain);
         if left > 0 && !drain(&mut reader, left, DRAIN_MAX) {
             return;
         }
@@ -615,7 +622,7 @@ mod tests {
             }
             Response::new(401, b"no".to_vec())
         });
-        serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| true), h, workers, queue).unwrap()
+        serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| true), h, workers, queue, TIMES).unwrap()
     }
 
     /// Sends a byte every 20 ms until the other side closes or `limit`; how
@@ -637,6 +644,54 @@ mod tests {
             }
         }
         t0.elapsed()
+    }
+
+    #[test]
+    fn the_limits_are_the_decided_ones() {
+        let secs = Duration::from_secs;
+        assert_eq!((WORKERS, PER_ADDR, QUEUE, BUSY_QUEUE), (24, 10, 16, 64));
+        assert_eq!((MAX_HEAD, MAX_HEADERS, DRAIN_MAX), (16_384, 64, 65_536));
+        assert_eq!(TIMES, Times { head: secs(15), drain: secs(5), body: secs(60), write: secs(60) });
+        assert_eq!(SMALL_BODY_DEADLINE, secs(10));
+    }
+
+    /// Each of these would keep the only worker for good.
+    #[test]
+    fn a_client_that_stalls_gives_its_worker_back() {
+        let soon = Duration::from_millis(400);
+        let long = Duration::from_secs(600);
+        let all = Times { head: long, drain: long, body: long, write: long };
+        // Says more is coming and goes quiet; sends what nobody reads, a byte
+        // at a time; never takes the reply.
+        for (case, head, times) in [
+            ("body", "PUT /read HTTP/1.1\r\nContent-Length: 10\r\n\r\n", Times { body: soon, drain: soon, ..all }),
+            ("drain", "PUT /x HTTP/1.1\r\nContent-Length: 60000\r\n\r\n", Times { drain: soon, ..all }),
+            ("write", "GET /big HTTP/1.1\r\n\r\n", Times { write: soon, ..all }),
+        ] {
+            let h: Arc<Handler> = Arc::new(|req: &mut Request<'_>| match req.url() {
+                "/read" => {
+                    let _ = req.body().read_to_end(&mut Vec::new());
+                    Response::new(200, Vec::new())
+                }
+                "/big" => Response::new(200, vec![0; 64 << 20]),
+                _ => Response::new(401, Vec::new()),
+            });
+            let server = serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| true), h, 1, 4, times).unwrap();
+            let addr = server.server_addr();
+            let stall = TcpStream::connect(addr).unwrap();
+            (&stall).write_all(head.as_bytes()).unwrap();
+            let (done, over) = std::sync::mpsc::channel::<()>();
+            let dripping = (case == "drain").then(|| {
+                let mut s = stall.try_clone().unwrap();
+                std::thread::spawn(move || while over.recv_timeout(Duration::from_millis(20)).is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout) && s.write_all(b"a").is_ok() {})
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let next = send(addr, b"GET /x HTTP/1.1\r\nConnection: close\r\n\r\n");
+            assert!(next.starts_with("HTTP/1.1 401"), "{case}: the next one got {next:?}");
+            drop((done, stall));
+            dripping.map(|d| d.join().unwrap());
+            server.unblock();
+        }
     }
 
     #[test]
@@ -663,7 +718,7 @@ mod tests {
             let ok = req.body().read_to_end(&mut got).is_ok();
             Response::new(if ok { 200 } else { 408 }, Vec::new())
         });
-        let server = serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| true), h, 1, 4).unwrap();
+        let server = serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| true), h, 1, 4, TIMES).unwrap();
         let addr = server.server_addr();
         // One worker: a slow body, then a slow head, then a normal request.
         let body = std::thread::spawn(move || drip(addr, b"POST /x HTTP/1.1\r\nContent-Length: 60000\r\n\r\n", Duration::from_secs(60)));
@@ -677,7 +732,7 @@ mod tests {
         s.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
         assert!(body.join().unwrap() < Duration::from_secs(15));
-        assert!(head.join().unwrap() < HEAD_DEADLINE + Duration::from_secs(15));
+        assert!(head.join().unwrap() < TIMES.head + Duration::from_secs(15));
         server.unblock();
     }
 
@@ -697,7 +752,7 @@ mod tests {
     #[test]
     fn devices_from_elsewhere_are_closed_unread() {
         let h: Arc<Handler> = Arc::new(|_: &mut Request<'_>| panic!("never asked"));
-        let server = serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| false), h, 1, 1).unwrap();
+        let server = serve_with("127.0.0.1:0".parse().unwrap(), Arc::new(|_, _| false), h, 1, 1, TIMES).unwrap();
         assert_eq!(send(server.server_addr(), b"GET /x HTTP/1.1\r\n\r\n"), "");
         server.unblock();
     }

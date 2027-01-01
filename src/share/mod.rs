@@ -670,6 +670,10 @@ static ENABLED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// Turning sharing on without a network counts for one that comes up this soon.
 const ENABLE_WINDOW: Duration = Duration::from_secs(120);
 
+fn just_enabled(at: Option<Instant>, now: Instant) -> bool {
+    at.is_some_and(|t| now.duration_since(t) < ENABLE_WINDOW)
+}
+
 struct NetCheck {
     ip: IpAddr,
     at: Instant,
@@ -839,7 +843,7 @@ pub fn tick(s: &crate::settings::Settings, ctx: &eframe::egui::Context) -> Optio
                     return None;
                 }
             };
-            let just_enabled = ENABLED_AT.lock().unwrap().is_some_and(|t| t.elapsed() < ENABLE_WINDOW);
+            let just_enabled = just_enabled(*ENABLED_AT.lock().unwrap(), Instant::now());
             match netid::decide(&id, &s.share_networks, s.share_networks_set, just_enabled) {
                 netid::Decision::Known => {}
                 netid::Decision::Adopt => adopt = Some(id.clone()),
@@ -1001,7 +1005,7 @@ pub fn forget_all_phones() {
 pub fn create_link(path: &Path, sent_to: Option<String>) -> Result<Link, String> {
     let hub = hub();
     let mut l = hub.links.lock().map_err(|_| "busy".to_string())?;
-    l.create(path, links::DEFAULT_TTL_SECS, links::now_secs(), sent_to)
+    l.create(path, links::now_secs(), sent_to)
 }
 
 pub fn live_links() -> Vec<Link> {
@@ -1166,7 +1170,7 @@ pub fn send_flow(hub: &Hub, base: &str, dev: &Device, path: &Path) -> Result<(),
     }
     let link = {
         let mut l = hub.links.lock().map_err(|_| "busy".to_string())?;
-        l.create(path, links::DEFAULT_TTL_SECS, links::now_secs(), Some(dev.name.clone()))?
+        l.create(path, links::now_secs(), Some(dev.name.clone()))?
     };
     let body = serde_json::json!({
         "from": hub.name(),
@@ -1353,6 +1357,43 @@ mod tests {
         for _ in 0..2000 {
             assert!(key_problem(&new_key()).is_none());
         }
+    }
+
+    /// The other tests use the names, so they'd pass with any number. What's
+    /// here is decided: change it only on purpose, and here too.
+    #[test]
+    fn the_limits_are_the_decided_ones() {
+        let secs = Duration::from_secs;
+        assert_eq!((MAX_FAILS, MAX_LINK_MISSES, GUARD_CAP), (8, 40, 1024));
+        assert_eq!((WINDOW, LOCKOUT, PAIR_QUIET, ENABLE_WINDOW), (secs(600), secs(600), secs(600), secs(120)));
+        assert_eq!((MIN_KEY, MAX_NAME_CHARS, UPLOAD_RESERVE), (10, 180, 536_870_912));
+        assert_eq!((netid::MAX_NETWORKS, server::MAX_OFFERS), (20, 20));
+    }
+
+    #[test]
+    fn a_lockout_and_a_cancelled_pairing_last_their_time() {
+        let (ip, t0): (IpAddr, _) = ("192.168.1.9".parse().unwrap(), Instant::now());
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut g = Guard::default();
+        (0..8).for_each(|_| g.fail(ip, t0));
+        (0..40).for_each(|_| g.link_miss(ip, t0));
+        g.pair_declined(ip, t0);
+        assert!(g.blocked(ip, at(599)) && g.links_blocked(ip, at(599)) && g.pair_quiet(ip, at(599)));
+        assert!(!g.blocked(ip, at(600)) && !g.links_blocked(ip, at(600)) && !g.pair_quiet(ip, at(600)));
+        // Failures count together for as long.
+        for (last, locked) in [(599, true), (600, false)] {
+            let mut g = Guard::default();
+            (0..7).for_each(|_| g.fail(ip, t0));
+            g.fail(ip, at(last));
+            assert_eq!(g.blocked(ip, at(last)), locked, "{last}");
+        }
+    }
+
+    #[test]
+    fn turning_sharing_on_counts_for_two_minutes() {
+        let t0 = Instant::now();
+        assert!(just_enabled(Some(t0), t0 + Duration::from_secs(119)));
+        assert!(!just_enabled(Some(t0), t0 + Duration::from_secs(120)) && !just_enabled(None, t0));
     }
 
     #[test]

@@ -33,6 +33,14 @@ pub fn decide(id: &str, known: &[String], set: bool, just_enabled: bool) -> Deci
     }
 }
 
+/// Adds `id` as the newest; past `MAX_NETWORKS` the oldest go.
+pub fn remember(known: &mut Vec<String>, id: String) {
+    known.retain(|k| *k != id);
+    known.push(id);
+    let extra = known.len().saturating_sub(MAX_NETWORKS);
+    known.drain(..extra);
+}
+
 /// The subnet part, for showing.
 pub fn label(id: &str) -> &str {
     id.split_once(' ').map_or(id, |(_, s)| s)
@@ -162,6 +170,16 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_networks_are_remembered() {
+        let mut k = Vec::new();
+        for i in (0..25).chain([7]) {
+            remember(&mut k, i.to_string());
+        }
+        let want: Vec<String> = (5..25).filter(|i| *i != 7).chain([7]).map(|i| i.to_string()).collect();
+        assert_eq!((k.len(), k), (20, want));
+    }
 
     #[test]
     fn sharing_stays_on_the_networks_it_was_turned_on_in() {
