@@ -286,7 +286,8 @@ pub struct Tab {
     /// Paths to select once the next listing arrives (after paste, new folder).
     pub select_after_load: Vec<PathBuf>,
     pub rename_after_load: Option<PathBuf>,
-    watcher: Option<notify::RecommendedWatcher>,
+    /// Filled by a thread: starting to watch a folder waits for its drive.
+    watcher: Option<Arc<std::sync::Mutex<Option<notify::RecommendedWatcher>>>>,
     /// One of the shelf's folders answered too late: the next read waits for it.
     slow: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
@@ -533,20 +534,39 @@ impl Tab {
 
     fn watch(&mut self, dirs: &[PathBuf], ctx: &egui::Context) {
         use notify::Watcher;
-        let dirty = self.dirty.clone();
-        let c = ctx.clone();
-        let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(ev) = res {
-                if !matches!(ev.kind, notify::EventKind::Access(_)) {
-                    dirty.store(true, Ordering::Relaxed);
-                    c.request_repaint_after(std::time::Duration::from_millis(350));
-                }
+        // Windows says nothing when a watched folder is itself moved, deleted or
+        // put back, so a shelf also watches the folders its own are in.
+        let shelf = self.loc.shelf().is_some();
+        let ours: HashSet<String> = dirs.iter().filter(|_| shelf).map(|d| crate::labels::norm_path(d)).collect();
+        let mut all = dirs.to_vec();
+        for p in dirs.iter().filter(|_| shelf).filter_map(|d| d.parent()) {
+            if !all.iter().any(|a| a == p) {
+                all.push(p.to_path_buf());
             }
-        });
-        // A shelf watches all of its folders; one that's gone doesn't stop the others.
-        self.watcher = w.ok().and_then(|mut w| {
-            let n = dirs.iter().filter(|d| w.watch(d, notify::RecursiveMode::NonRecursive).is_ok()).count();
-            (n > 0).then_some(w)
+        }
+        let about_ours = move |p: &Path| {
+            let has = |p: &Path| ours.contains(&crate::labels::norm_path(p));
+            has(p) || p.parent().is_some_and(has)
+        };
+        let (dirty, c) = (self.dirty.clone(), ctx.clone());
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        self.watcher = Some(slot.clone());
+        std::thread::spawn(move || {
+            let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let Ok(ev) = res {
+                    if !matches!(ev.kind, notify::EventKind::Access(_)) && (!shelf || ev.paths.is_empty() || ev.paths.iter().any(|p| about_ours(p))) {
+                        dirty.store(true, Ordering::Relaxed);
+                        c.request_repaint_after(std::time::Duration::from_millis(350));
+                    }
+                }
+            });
+            // One that's gone doesn't stop the others.
+            if let Ok(mut w) = w {
+                for d in &all {
+                    let _ = w.watch(d, notify::RecursiveMode::NonRecursive);
+                }
+                *slot.lock().unwrap() = Some(w);
+            }
         });
     }
 
@@ -1070,6 +1090,46 @@ pub fn friendly_io(e: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shelf_sees_its_folder_go_and_come_back() {
+        let d = std::env::temp_dir().join(format!("trees-shelf-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        std::fs::write(d.join("a/x.txt"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let mut t = Tab::new(Location::Shelf(crate::shelf::Shelf { name: "S".into(), folders: vec![d.join("a")], ..Default::default() }));
+        let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let t0 = std::time::Instant::now();
+            while !done() {
+                assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let mut read = |t: &mut Tab| {
+            t.reload(&ctx);
+            wait("read", &mut || { t.poll(&ctx, Sort::default(), false, 0.0); t.loading.is_none() });
+            wait("watched", &mut || t.watcher.as_ref().is_some_and(|w| w.lock().unwrap().is_some()));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            t.dirty.store(false, Ordering::Relaxed);
+        };
+        read(&mut t);
+        assert_eq!(t.entries.len(), 1);
+        // Something else beside it is no reason to read again.
+        std::fs::write(d.join("other.txt"), "x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!t.dirty.load(Ordering::Relaxed));
+        std::fs::rename(d.join("a"), d.join("gone")).unwrap();
+        wait("saw it go", &mut || t.dirty.load(Ordering::Relaxed));
+        read(&mut t);
+        assert_eq!((t.entries.len(), t.notes.len()), (0, 1));
+        std::fs::rename(d.join("gone"), d.join("a")).unwrap();
+        wait("saw it come back", &mut || t.dirty.load(Ordering::Relaxed));
+        read(&mut t);
+        assert_eq!((t.entries.len(), t.notes.len()), (1, 0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn tab_with(names: &[&str]) -> Tab {
         let mut t = Tab::new(Location::Computer);
