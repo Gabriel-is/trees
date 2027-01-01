@@ -142,8 +142,15 @@ fn tp(p: &Path) -> String {
 
 pub fn folder_summary(path: &Path, s: &Summary) -> AgentCopy {
     let mut t = heading("Folder", Some(path));
+    if s.unknown() {
+        t.push_str(&format!("- {}\n", folderinfo::UNKNOWN));
+        return make(kind::FOLDER_SUMMARY, Some(path), t, json!({"could_read": false}));
+    }
     let at_least = if s.partial && !s.from_scan { " (at least: counted part of it)" } else { "" };
     t.push_str(&format!("- {}: {}, {} in {} folders{at_least}\n", s.kind.label(), s.size_label(), s.files_label(), group(s.dirs)));
+    if let Some(u) = s.unread_label() {
+        t.push_str(&format!("- At least: {u}\n"));
+    }
     let types: Vec<String> = s.top_by_size(5).iter().map(|x| format!("{} {}", folderinfo::kind_label(x.kind), human_size(x.bytes))).collect();
     if !types.is_empty() {
         t.push_str(&format!("- Types: {}\n", types.join(", ")));
@@ -632,6 +639,19 @@ mod tests {
         // And it survives the trip through the clipboard.
         let back: Value = serde_json::from_str(&c.json_string()).unwrap();
         assert_eq!(&back, j);
+    }
+
+    #[test]
+    fn a_folder_that_couldnt_be_read_isnt_called_empty() {
+        let c = folder_summary(Path::new("/x"), &Summary { denied: true, ..Summary::default() });
+        check_envelope(&c, kind::FOLDER_SUMMARY);
+        assert_eq!(c.json["data"], json!({"could_read": false}));
+        assert!(c.text.contains("couldn't look inside") && !c.text.contains("0 "), "{}", c.text);
+        let c = folder_summary(Path::new("/x"), &Summary { unread: 3, ..summary() });
+        assert_eq!((&c.json["data"]["could_read"], &c.json["data"]["folders_not_read"]), (&json!(true), &json!(3)));
+        assert!(c.text.contains("At least: 3 folders in it couldn't be read"), "{}", c.text);
+        let c = folder_summary(Path::new("/x"), &summary());
+        assert!(!c.text.contains("At least"), "{}", c.text);
     }
 
     #[test]

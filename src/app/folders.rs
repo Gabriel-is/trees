@@ -77,7 +77,7 @@ impl App {
             let (tx, rx) = std::sync::mpsc::channel();
             let (d, wake) = (dir.to_path_buf(), self.repaint.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(std::fs::metadata(d).and_then(|m| m.modified()).ok());
+                let _ = tx.send(std::fs::metadata(d).and_then(|m| m.modified()).ok()); // on a thread
                 wake.request_repaint();
             });
             self.fui.cur_mtime_rx = Some((dir.to_path_buf(), rx));
@@ -461,8 +461,8 @@ impl App {
         });
         ui.add_space(10.0);
         // All its numbers are 0 then, and would look like an empty folder.
-        if s.denied {
-            ui.label(RichText::new("trees couldn't look inside, so what's in it isn't known.").color(th.text_weak));
+        if s.unknown() {
+            ui.label(RichText::new(folderinfo::UNKNOWN).color(th.text_weak));
             return;
         }
 
@@ -472,11 +472,11 @@ impl App {
             ui.label(RichText::new(s.size_label()).size(24.0).color(th.text));
             ui.label(RichText::new(format!("{}  ·  {} folders  ·  {} items here", s.files_label(), folderinfo::group(s.dirs), folderinfo::group(s.items()))).color(th.text_weak).small());
             let note = if s.from_scan {
-                Some("Totals from the last space scan.")
+                Some("Totals from the last space scan.".into())
             } else if s.partial {
-                Some("A big tree: this counts the first part. What's using space gives the exact total.")
+                Some("A big tree: this counts the first part. What's using space gives the exact total.".into())
             } else {
-                None
+                s.unread_label()
             };
             if let Some(n) = note {
                 ui.label(RichText::new(n).color(th.text_faint).small());

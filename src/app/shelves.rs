@@ -54,7 +54,7 @@ impl Put {
     pub(super) fn sort(paths: Vec<PathBuf>) -> Put {
         let mut put = Put { folders: Vec::new(), files: Vec::new(), lost: 0 };
         for p in paths {
-            match std::fs::metadata(&p) {
+            match std::fs::metadata(&p) { // on a thread
                 Ok(m) if m.is_dir() => put.folders.push(p),
                 Ok(_) => put.files.push(p),
                 Err(_) => put.lost += 1,
