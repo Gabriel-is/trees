@@ -16,6 +16,7 @@ bincode = "1"            # saved disk scans (space view opens instantly)
 ureq = "2"               # update checks (HTTPS via rustls)
 sha2 = "0.10"            # checks downloaded updates
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+ab_glyph = "0.2"         # letters drawn onto pictures (already used by egui)
 trash = "5"              # Recycle Bin on Windows, freedesktop trash on Linux
 notify = "8"             # refresh a folder when its contents change
 dirs = "6"               # Desktop, Documents, Downloads... and the config folder

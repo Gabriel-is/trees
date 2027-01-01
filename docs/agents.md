@@ -33,7 +33,7 @@ trees has to be running. In a plain terminal, add `| more` to see the output.
 
 The question shows every file it's about (for undo, what is undone). While it's up, and until an agent's last copy, move or delete has ended, agents can't change any other files. If the files change anyway before you answer, you're asked again; trees can't check that on another computer, or past the first 5,000 items. Each trees window keeps to this on its own, so use one window with agents for now. No answer in 5 minutes means no. After a no, that agent can't ask for anything else for half a minute.
 
-Other copies and moves run without asking. So do changes to a picture you have open, and saving it as a copy; an agent can't save over the picture itself. If a file's name is taken, trees asks you, as always, and says an agent started it.
+Other copies and moves run without asking. So do changes to a picture you have open, drawing on it or putting another picture on it, and saving it as a copy; an agent can't save over the picture itself. If a file's name is taken, trees asks you, as always, and says an agent started it.
 
 ## What agents never get
 

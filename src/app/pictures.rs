@@ -2,6 +2,8 @@
 //! the whole window while it's open, so that no key meant for it reaches the
 //! files behind it.
 
+pub(super) mod drawing;
+
 use std::sync::mpsc::TryRecvError;
 
 use super::*;
@@ -62,6 +64,7 @@ pub(super) struct PictureUi {
     /// Light and color are left out while the button is down.
     before: bool,
     color_open: bool,
+    draw: drawing::Draw,
     texture: Option<(Drawn, egui::TextureHandle)>,
     placed: Option<Placed>,
     drawing: Option<Receiver<(Drawn, Placed, egui::ColorImage)>>,
@@ -174,10 +177,10 @@ impl PictureUi {
                 p.pan = (m - area.center()) * (1.0 - new / old) + p.pan * (new / old);
                 p.zoom = (new > fit * 1.001).then_some(new);
             }
-            if resp.dragged() {
+            if resp.dragged() && !p.draws(&resp) {
                 p.pan += resp.drag_delta();
             }
-            if resp.double_clicked() {
+            if resp.double_clicked() && !p.draw.open {
                 (p.zoom, p.pan) = (if p.zoom.is_some() { None } else { Some(1.0) }, egui::Vec2::ZERO);
             }
         }
@@ -187,7 +190,11 @@ impl PictureUi {
         let rect = egui::Rect::from_center_size(area.center() + p.pan, size);
         let painter = ui.painter_at(area);
         painter.image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-        let Some(crop) = p.crop else { return };
+        let Some(crop) = p.crop else {
+            let view = drawing::View { rect, edit: shape, whole: p.pixels() };
+            p.draw_on(ui, &resp, &painter, &view, th);
+            return;
+        };
         let to_screen = |[l, t, r, b]: [f32; 4]| egui::Rect::from_min_max(rect.min + vec2(l * size.x, t * size.y), rect.min + vec2(r * size.x, b * size.y));
         let part = |q: egui::Pos2| [((q.x - rect.min.x) / size.x).clamp(0.0, 1.0), ((q.y - rect.min.y) / size.y).clamp(0.0, 1.0)];
         let c = to_screen(crop);
@@ -358,6 +365,7 @@ impl PictureUi {
             draft: None,
             held: false,
             holding: false,
+            draw: Default::default(),
             drafted: None,
             clicked: None,
             before: false,
@@ -407,7 +415,7 @@ impl PictureUi {
 
     /// In the middle of something by hand.
     fn busy(&self) -> bool {
-        self.holding || self.crop.is_some() || self.draft.is_some() || self.size.is_some() || self.leaving.is_some()
+        self.holding || self.draw.making.is_some() || self.draw.adding.is_some() || self.crop.is_some() || self.draft.is_some() || self.size.is_some() || self.leaving.is_some()
     }
 
     /// What's on screen: with the crop tool open, all of the picture.
@@ -607,6 +615,13 @@ impl App {
         }
     }
 
+    /// Starts with the drawing tools open (captures).
+    pub(super) fn draw_picture(&mut self) {
+        if let Some(p) = &mut self.picture {
+            p.draw.open = true;
+        }
+    }
+
     /// True: it's closed, or there was none. Else the person is asked.
     fn leave_picture(&mut self, how: Leave, ctx: &egui::Context) -> bool {
         if let Some(p) = &mut self.picture {
@@ -673,6 +688,10 @@ impl App {
     fn poll_picture(&mut self, ctx: &egui::Context) {
         let Some(p) = &mut self.picture else { return };
         p.poll(ctx);
+        if let Some(t) = p.poll_drawing() {
+            self.toast(t);
+        }
+        let Some(p) = &mut self.picture else { return };
         let Some(r) = answer(&mut p.saving, || Some(Err("something went wrong".into()))) else { return };
         match r {
             Ok(s) => {
@@ -721,6 +740,15 @@ impl App {
             let frame = egui::Frame::new().fill(th.panel).inner_margin(egui::Margin::same(12));
             egui::SidePanel::right("picture-color").resizable(false).exact_width(wide).frame(frame).show(ctx, |ui| p.color_panel(ui, &th));
         }
+        if let Some(p) = self.picture.as_mut().filter(|p| p.draw.open && p.crop.is_none() && p.picture.is_some()) {
+            let wide = 270.0_f32.min(ctx.screen_rect().width() * 0.45);
+            let frame = egui::Frame::new().fill(th.panel).inner_margin(egui::Margin::same(12));
+            egui::SidePanel::right("picture-draw").resizable(false).exact_width(wide).frame(frame).show(ctx, |ui| p.draw_panel(ui, &th));
+            let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+            if let Some(f) = dropped.filter(|f| !asking && p.draw.adding.is_none() && Self::opens_here(f)) {
+                p.add_picture(f, ctx);
+            }
+        }
         if let Some(p) = &mut self.picture {
             p.holding = std::mem::take(&mut p.held);
             if !p.holding {
@@ -765,6 +793,7 @@ impl App {
                 (Key::Escape, _) if p.crop.is_some() => p.crop = None,
                 (Key::Escape, _) if p.size.is_some() => p.size = None,
                 (Key::Escape, _) if typing => {}
+                (Key::Escape, _) if p.draw.making.take().is_some() || p.draw.picked.take().is_some() => {}
                 (Key::Escape, _) => {
                     // Or the question it brings up would take it as an answer.
                     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
@@ -772,7 +801,10 @@ impl App {
                 }
                 (Key::Enter, _) if p.crop.is_some() => self.finish_crop(),
                 (Key::S, true) => self.save_picture(None, ctx),
-                _ if typing || p.crop.is_some() || p.draft.is_some() => {}
+                _ if typing || p.crop.is_some() || p.draft.is_some() || p.draw.making.is_some() => {}
+                (Key::Delete | Key::Backspace, false) => {
+                    p.remove_picked();
+                }
                 (Key::Z, true) if m.shift => {
                     p.history.redo();
                 }
@@ -866,12 +898,12 @@ impl App {
                     }
                 });
                 let mut deg = p.draft.as_ref().unwrap_or(p.history.now()).straightened_by();
-                ui.spacing_mut().slider_width = 110.0;
+                ui.spacing_mut().slider_width = 80.0;
                 // A slider doesn't wrap by itself: it would be cut off.
-                if ui.available_size_before_wrap().x < 270.0 {
+                if ui.available_size_before_wrap().x < 200.0 {
                     ui.end_row();
                 }
-                let r = ui.add(egui::Slider::new(&mut deg, -45.0..=45.0).suffix("°").fixed_decimals(1).text("Straighten"));
+                let r = ui.add(egui::Slider::new(&mut deg, -45.0..=45.0).suffix("°").fixed_decimals(1).text("Tilt")).on_hover_text("Straighten it. Click the number to type one.");
                 if r.changed() {
                     let mut e = p.drafting(r.id);
                     e.straighten(deg);
@@ -880,6 +912,11 @@ impl App {
                 p.held |= r.dragged() || r.has_focus();
                 if ui.add(egui::Button::new("Color").selected(p.color_open)).clicked() {
                     p.color_open = !p.color_open;
+                    p.close_drawing();
+                }
+                if ui.add(egui::Button::new("Draw").selected(p.draw.open)).on_hover_text("Pen, shapes, text, pictures, black out").clicked() {
+                    p.color_open = false;
+                    if p.draw.open { p.close_drawing() } else { p.draw.open = true }
                 }
                 if p.size.is_none() {
                     if ui.button("Resize").clicked() {
@@ -1002,6 +1039,7 @@ impl App {
         serde_json::json!({
             "path": p.path, "opening": p.opening.is_some(), "error": p.error, "width": w, "height": h,
             "color": SLIDERS.iter().map(|s| (s.id().to_string(), p.history.now().tone.get(*s).into())).filter(|(_, v): &(String, serde_json::Value)| v.as_f64() != Some(0.0)).collect::<serde_json::Map<_, _>>(),
+            "layers": drawing::listed(p.history.now()), "adding_picture": p.draw.adding.is_some(),
             "unsaved_changes": p.changed(), "last_saved": p.last.as_ref().and_then(|l| l.as_ref().ok()), "save_error": p.last.as_ref().and_then(|l| l.as_ref().err()), "can_undo": p.history.can_undo(), "can_redo": p.history.can_redo(), "saving": p.saving.is_some(),
         })
     }
@@ -1016,6 +1054,15 @@ impl App {
             p.history.change(e);
         }
         Some(r)
+    }
+
+    pub(super) fn draw_wanted(&mut self, w: drawing::Wanted) -> Option<Result<u64, &'static str>> {
+        self.picture.as_mut().filter(|p| p.picture.is_some()).map(|p| p.draw_wanted(w))
+    }
+
+    /// False: no picture is open and ready.
+    pub(super) fn add_picture_layer(&mut self, path: PathBuf, ctx: &egui::Context) -> bool {
+        self.picture.as_mut().filter(|p| p.picture.is_some()).map(|p| p.add_picture(path, ctx)).is_some()
     }
 
     /// What Auto would do to the open picture.
