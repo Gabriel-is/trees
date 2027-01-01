@@ -1418,6 +1418,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// What went from inside a cache that's in use is in the job's list of
+    /// finished files and in its report on that cache: it counts once.
+    #[test]
+    fn a_part_emptied_cache_counts_once() {
+        let d = std::env::temp_dir().join(format!("trees-partly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let dir = d.join("AppData/Local/Maker/DXCache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["a", "b", "c", "e", "held1", "held2"];
+        for n in names {
+            std::fs::write(dir.join(n), [0u8; 20]).unwrap();
+        }
+        let files = names.iter().map(|n| Node { name: n.to_string(), size: 20, files: 1, ..Default::default() }).collect();
+        let tree = ["DXCache", "Maker", "Local", "AppData", "r"].iter().fold(files, |children: Vec<Node>, n| vec![Node { name: n.to_string(), is_dir: true, size: 120, files: 6, children, ..Default::default() }]).remove(0);
+        let mut s = SpaceState { result: Some(Arc::new(ScanResult { root: d.clone(), tree, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, index: Default::default() })), ..Default::default() };
+        s.tips = vec![Tip { id: "cache", title: String::new(), bytes: 120, estimate: false, detail: String::new(), how: String::new(), items: vec![(dir.clone(), 120, String::new())], bulk_ok: false }];
+        let j = crate::fileops::start(crate::fileops::OpKind::Recycle, vec![dir.clone()], None);
+        while !j.finished.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let e = j.emptied.lock().unwrap().clone();
+        assert_eq!(e, [crate::fileops::Emptied { folder: dir.clone(), went: 80, stayed: 40, files_stayed: 2 }]);
+        assert!(s.job_done(&j, &mut Default::default()));
+        assert_eq!((s.binned, s.freed), (80, 0));
+        assert_eq!(s.partly[&dir], 80);
+        let t = s.live_tips();
+        assert_eq!((t.len(), t[0].bytes, t[0].items[0].1), (1, 40, 40));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn removing_a_recycled_folder_updates_the_tree() {
         let mut s = SpaceState::default();
