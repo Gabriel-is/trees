@@ -1242,6 +1242,13 @@ pub fn folder_facets<'a>(files: impl Iterator<Item = (&'a Path, u64)>, n: usize)
 }
 
 pub fn friendly_io(e: &std::io::Error) -> String {
+    // Rust calls the first and the last of these "not found" too.
+    #[cfg(windows)]
+    match e.raw_os_error() {
+        Some(53 | 59 | 64 | 121 | 1231 | 1232) => return "The computer it's on isn't answering. It may be off, asleep or on another network.".into(),
+        Some(67) => return "That computer doesn't share a folder by this name.".into(),
+        _ => {}
+    }
     match e.kind() {
         std::io::ErrorKind::PermissionDenied => "You don't have permission to open this folder.".into(),
         std::io::ErrorKind::NotFound => "This folder doesn't exist (anymore).".into(),
@@ -1252,6 +1259,17 @@ pub fn friendly_io(e: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_computer_thats_off_isnt_a_missing_folder() {
+        let says = |c| friendly_io(&std::io::Error::from_raw_os_error(c));
+        for c in [53, 59, 64, 121, 1231, 1232] {
+            assert!(says(c).contains("isn't answering"), "{c}: {}", says(c));
+        }
+        assert!(says(67).contains("doesn't share"));
+        assert!(says(2).contains("doesn't exist") && says(3).contains("doesn't exist") && says(5).contains("permission"));
+    }
 
     #[test]
     fn a_folder_above_a_shelf_folder_can_be_renamed_once_let_go() {

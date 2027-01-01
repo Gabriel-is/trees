@@ -460,6 +460,11 @@ impl App {
             });
         });
         ui.add_space(10.0);
+        // All its numbers are 0 then, and would look like an empty folder.
+        if s.denied {
+            ui.label(RichText::new("trees couldn't look inside, so what's in it isn't known.").color(th.text_weak));
+            return;
+        }
 
         // Size, files and folders.
         let overview = agentcopy::folder_summary(&dir, &s);

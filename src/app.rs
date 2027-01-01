@@ -647,6 +647,13 @@ impl App {
         )
     }
 
+    /// Asks the disk only when nothing here tells: Windows takes 20 s and more
+    /// to say that another computer isn't there, and the window would wait.
+    /// A tab reads its folder on a thread, and shows what went wrong.
+    fn is_folder(&self, p: &Path) -> bool {
+        folder_by_itself(p) || self.settings.pinned.iter().chain(&self.settings.recent).any(|f| f == p) || listed_folder(&self.tab_ref().entries, p) || p.is_dir()
+    }
+
     /// Open trees' own menu for `paths` at the mouse.
     fn open_trees_menu(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
         let first_dir = paths.first().is_some_and(|p| match self.tab_ref().entries.iter().find(|e| e.path == *p) {
@@ -1005,7 +1012,7 @@ impl App {
                     self.toast(format!("{} isn't answering right now (is the other computer off or asleep?).", d.label));
                     return;
                 }
-                if p.is_dir() {
+                if self.is_folder(&p) {
                     self.tab().view = TabView::Files;
                     self.tab().go(Location::Folder(p.clone()), ctx);
                     self.settings.remember_recent(&p);
@@ -1856,7 +1863,7 @@ impl App {
                 if go {
                     let cur = self.target_dir().unwrap_or_default();
                     let p = entries::resolve_typed_path(&typed, &cur);
-                    if p.is_dir() {
+                    if self.is_folder(&p) {
                         self.actions.push(Action::Open(p));
                     } else if p.is_file() {
                         self.actions.push(Action::Reveal(p));
@@ -2922,8 +2929,38 @@ fn close_step(q: Quit, wants: bool, working: bool) -> (Quit, CloseAct) {
     }
 }
 
+/// A drive or a shared folder (`\\server\share`): there's nothing else it could be.
+fn folder_by_itself(p: &Path) -> bool {
+    p.has_root() && p.parent().is_none()
+}
+
+/// The listing on screen has it as a folder. A search lists a link to a
+/// folder as a link, so that one isn't known.
+fn listed_folder(entries: &[Entry], p: &Path) -> bool {
+    entries.iter().any(|e| e.is_dir && !e.is_link && e.path == p)
+}
+
 #[cfg(test)]
 mod close_tests {
+    /// None of these are there, so the disk would say no.
+    #[cfg(windows)]
+    #[test]
+    fn folders_are_known_without_asking_the_disk() {
+        for (p, yes) in [(r"Q:\", true), (r"\\nobody\share", true), (r"\\nobody\share\", true), (r"\\nobody\share\a", false), (r"Q:\a", false), ("Q:", false), ("", false)] {
+            assert_eq!(super::folder_by_itself(Path::new(p)), yes, "{p}");
+        }
+        let d = std::env::temp_dir().join(format!("trees-known-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("dir")).unwrap();
+        std::fs::create_dir_all(d.join("link")).unwrap();
+        std::fs::write(d.join("file"), "x").unwrap();
+        let mut l = crate::entries::list_dir(&d).unwrap();
+        l.iter_mut().find(|e| e.name == "link").unwrap().is_link = true;
+        std::fs::remove_dir_all(&d).unwrap();
+        for (n, yes) in [("dir", true), ("file", false), ("link", false), ("new", false)] {
+            assert_eq!(super::listed_folder(&l, &d.join(n)), yes, "{n}");
+        }
+    }
+
     use super::*;
 
     #[test]
