@@ -180,12 +180,12 @@ pub struct ScanJob {
     pub current: Mutex<String>,
     pub cancel: AtomicBool,
     pub done: AtomicBool,
-    pub result: Mutex<Option<ScanResult>>,
+    pub result: Mutex<Option<Arc<ScanResult>>>,
     pub started: std::time::Instant,
     /// Folders reused from the previous scan.
     pub reused: AtomicU64,
     /// The scan to update; None reads everything.
-    prev: Option<Arc<ScanResult>>,
+    prev: std::sync::OnceLock<ScanResult>,
     /// (capacity, free) of a whole drive being scanned, for the progress bar.
     pub volume: std::sync::OnceLock<Option<(u64, u64)>>,
 }
@@ -748,20 +748,24 @@ pub fn is_volume_root(path: &Path) -> bool {
 /// same folder), folders that haven't changed since are reused instead of
 /// read again, unless the last full walk is over FULL_EVERY old.
 pub fn start(root: PathBuf, prev: Option<Arc<ScanResult>>) -> Arc<ScanJob> {
-    let mut job = test_job(root.clone());
-    job.prev = prev.filter(|p| p.root == root && now_s() - p.full < FULL_EVERY && !p.index.is_empty());
-    let job = Arc::new(job);
+    let prev = prev.filter(|p| p.root == root && now_s() - p.full < FULL_EVERY && !p.index.is_empty());
+    let job = Arc::new(test_job(root));
     let j = job.clone();
     std::thread::Builder::new()
         .name("trees-scan".into())
         .spawn(move || {
-            let r = run(&j);
-            // Saved here: the window's thread would have to copy it first.
-            if let Some(r) = &r {
-                let _ = super::view::save_scan(r);
+            // A copy made here, not kept shared: recycling something while this
+            // runs changes the one on screen, and would have to copy it there.
+            if let Some(p) = prev {
+                let _ = j.prev.set(ScanResult::clone(&p));
             }
-            *j.result.lock().unwrap() = r;
+            let r = run(&j).map(Arc::new);
+            *j.result.lock().unwrap() = r.clone();
             j.done.store(true, Ordering::Release);
+            // After it can be shown: a whole drive's takes a while to write.
+            if let Some(r) = r {
+                let _ = super::view::save_scan(&r);
+            }
         })
         .expect("spawn scan");
     job
@@ -786,12 +790,12 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
         acc: Mutex::new(Acc::default()),
         now: started,
         inodes: Mutex::new(HashSet::new()),
-        prev: job.prev.as_ref().map(|p| &p.index),
+        prev: job.prev.get().map(|p| &p.index),
         index: Mutex::new(HashMap::new()),
         #[cfg(unix)]
         root_dev,
     };
-    let prev_tree = job.prev.as_ref().map(|p| &p.tree);
+    let prev_tree = job.prev.get().map(|p| &p.tree);
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
     let path_l = cat::norm(&root.to_string_lossy());
     let in_repo = root.ancestors().any(|a| a.join(".git").exists());
@@ -830,7 +834,7 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
     }
     let analysis = finish(acc);
     let reused = job.reused.load(Ordering::Relaxed);
-    let full = if reused == 0 { started } else { job.prev.as_ref().map(|p| p.full).unwrap_or(started) };
+    let full = if reused == 0 { started } else { job.prev.get().map(|p| p.full).unwrap_or(started) };
     Some(ScanResult {
         root: root.clone(),
         tree,
@@ -893,7 +897,7 @@ pub fn test_job(root: PathBuf) -> ScanJob {
         result: Mutex::new(None),
         started: std::time::Instant::now(),
         reused: AtomicU64::new(0),
-        prev: None,
+        prev: Default::default(),
         volume: Default::default(),
     }
 }
@@ -956,7 +960,9 @@ mod tests {
 
     fn job_from(root: &Path, prev: Option<ScanResult>) -> ScanJob {
         let mut j = test_job(root.to_path_buf());
-        j.prev = prev.map(Arc::new);
+        if let Some(p) = prev {
+            let _ = j.prev.set(p);
+        }
         j
     }
 

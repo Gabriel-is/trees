@@ -45,6 +45,10 @@ pub struct SpaceState {
     pub recycle: Option<(u64, usize)>,
     /// Every drive has its own bin, so counting can mean waking them all.
     pub recycle_rx: Option<Receiver<Option<(u64, usize)>>>,
+    /// What the "Over time" page shows, read on a thread (the files only grow).
+    pub past_rx: Option<Receiver<(Vec<Snapshot>, Vec<DriveSample>)>>,
+    /// The Recycle Bin being emptied.
+    pub emptying: Option<Receiver<Result<(), String>>>,
     /// A folder's smaller files being listed: (title, files).
     pub small: Option<Receiver<(String, Vec<entries::Entry>)>>,
     pub snapshots: Vec<Snapshot>,
@@ -87,9 +91,10 @@ impl Loading {
 }
 
 /// The files the map lumps together as "N smaller files": those in `dir` that
-/// aren't shown by name. Biggest first.
+/// aren't shown by name. Biggest first. Online-only ones take no space here, so
+/// the scan didn't count them.
 pub fn smaller_files(dir: &Path, named: &HashSet<String>) -> Vec<entries::Entry> {
-    let mut v: Vec<_> = entries::list_dir(dir).unwrap_or_default().into_iter().filter(|e| !e.is_dir && !named.contains(&e.name)).collect();
+    let mut v: Vec<_> = entries::list_dir(dir).unwrap_or_default().into_iter().filter(|e| !e.is_dir && !e.cloud && !named.contains(&e.name)).collect();
     v.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
     v
 }
@@ -176,12 +181,22 @@ impl SpaceState {
 
     /// Put a scan on screen (and remember it when it's new).
     fn show(&mut self, r: Arc<ScanResult>, fresh: bool, ctx: &egui::Context) {
-        let cfg = crate::settings::config_dir();
-        if fresh {
-            history::record_scan(&cfg, &r);
+        let (tx, rx) = channel();
+        let (c, copy) = (ctx.clone(), r.clone());
+        std::thread::spawn(move || {
+            let cfg = crate::settings::config_dir();
+            if fresh {
+                history::record_scan(&cfg, &copy);
+            }
+            let root = copy.root.clone();
+            drop(copy);
+            let _ = tx.send((history::snapshots_for(&cfg, &root), history::drive_samples(&cfg)));
+            c.request_repaint();
+        });
+        self.past_rx = Some(rx);
+        if self.result.as_ref().is_none_or(|old| old.root != r.root) {
+            self.snapshots.clear(); // another folder's
         }
-        self.snapshots = history::snapshots_for(&cfg, &r.root);
-        self.samples = history::drive_samples(&cfg);
         let (tx, rx) = channel();
         let c = ctx.clone();
         std::thread::spawn(move || {
@@ -197,7 +212,21 @@ impl SpaceState {
         self.gone.clear();
         self.freed = 0;
         self.stale = false;
-        self.result = Some(r);
+        if let Some(old) = self.result.replace(r) {
+            // Millions of nodes take a while to free.
+            std::thread::spawn(move || drop(old));
+        }
+    }
+
+    /// Empty the Recycle Bin on a thread: it waits for every drive.
+    pub fn empty_bin(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::fileops::empty_recycle_bin().map_err(|e| format!("{e:#}")));
+            c.request_repaint();
+        });
+        self.emptying = Some(rx);
     }
 
     /// Update the scan: only folders that changed since the one on screen are
@@ -243,6 +272,10 @@ impl SpaceState {
                 None => self.rescan(),
             }
         }
+        if let Some(Ok((snapshots, samples))) = self.past_rx.as_ref().map(|rx| rx.try_recv()) {
+            self.past_rx = None;
+            (self.snapshots, self.samples) = (snapshots, samples);
+        }
         match self.recycle_rx.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(b)) => {
                 self.recycle_rx = None;
@@ -262,7 +295,7 @@ impl SpaceState {
         let r = j.result.lock().unwrap().take();
         self.job = None;
         match r {
-            Some(r) => self.show(Arc::new(r), true, ctx),
+            Some(r) => self.show(r, true, ctx),
             None if self.result.is_none() => self.note = Some("Scan stopped.".into()),
             None => {}
         }

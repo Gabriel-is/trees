@@ -197,7 +197,7 @@ impl App {
                 self.tm.job = None;
                 match j.result.lock().unwrap().take() {
                     Some(r) => {
-                        self.space.cache.insert(r.root.clone(), Arc::new(r));
+                        self.space.cache.insert(r.root.clone(), r);
                         self.tm.mixes.clear();
                     }
                     None => self.tm.failed = true,
@@ -207,6 +207,10 @@ impl App {
             }
         }
         let have = covering(&self.space, &root).is_some();
+        if have {
+            // Another scan has it: a saved one read late mustn't bring back what's gone since.
+            self.tm.loading = None;
+        }
         if !have && self.tm.job.is_none() && !self.tm.failed {
             // A saved scan of exactly this folder; else scan it.
             if self.tm.loading.as_ref().is_none_or(|l| l.root != root) {
@@ -216,6 +220,8 @@ impl App {
                 None => {} // still reading
                 Some(Some(r)) => {
                     self.tm.loading = None;
+                    // One that couldn't read the folder would be loaded again and again.
+                    self.tm.failed = r.tree.denied;
                     self.space.cache.insert(r.root.clone(), Arc::new(r));
                 }
                 Some(None) => {
@@ -279,6 +285,10 @@ impl App {
                     if ui.button("Stop").clicked() {
                         j.cancel.store(true, Ordering::Relaxed);
                     }
+                } else if !self.tm.failed {
+                    ui.spinner();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("Opening {title}…")).size(16.0).color(th.text));
                 } else {
                     ui.label(RichText::new("Couldn't measure this folder.").size(16.0).color(th.text));
                     if ui.button("Try again").clicked() {

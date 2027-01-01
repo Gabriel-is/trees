@@ -744,6 +744,17 @@ impl App {
             }
         }
         self.space.poll(ctx);
+        if let Some(Ok(r)) = self.space.emptying.as_ref().map(|rx| rx.try_recv()) {
+            self.space.emptying = None;
+            match r {
+                Ok(()) => {
+                    self.toast("Recycle Bin emptied");
+                    self.space.recycle = None;
+                    self.space.recycle_rx = None;
+                }
+                Err(e) => self.toast(e),
+            }
+        }
         if let Some(Ok((title, files))) = self.space.small.as_ref().map(|rx| rx.try_recv()) {
             self.space.small = None;
             if files.is_empty() {
@@ -752,8 +763,12 @@ impl App {
                 let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
                 t.show_list(title, files);
                 t.refilter(self.settings.show_hidden);
-                self.tabs.push(t);
-                self.active = self.tabs.len() - 1;
+                if t.visible.is_empty() {
+                    self.toast("They're all hidden files. Turn on Show hidden items (the eye) to list them.");
+                } else {
+                    self.tabs.push(t);
+                    self.active = self.tabs.len() - 1;
+                }
             }
         }
         self.toasts.retain(|t| t.until > now);
@@ -2346,14 +2361,7 @@ impl App {
                         self.tm.forget(&p, &mut self.space);
                         self.apply(Action::Recycle(p), ctx);
                     }
-                    Some(Confirm::EmptyBin) => match fileops::empty_recycle_bin() {
-                        Ok(()) => {
-                            self.toast("Recycle Bin emptied");
-                            self.space.recycle = None;
-                            self.space.recycle_rx = None;
-                        }
-                        Err(e) => self.toast(format!("{e:#}")),
-                    },
+                    Some(Confirm::EmptyBin) => self.space.empty_bin(ctx),
                     None => {}
                 }
             } else if close {
