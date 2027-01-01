@@ -106,8 +106,8 @@ unsafe fn reset_gl(gl: &glow::Context) {
 
 /// End of a frame: put GL back the way egui's painter wants it (in case a
 /// player left something bound), then wait for the display's next refresh.
-/// Call last in `update`, on the GL thread.
-pub fn end_frame(gl: Option<&glow::Context>) {
+/// Call last in `update`, on the GL thread. `video`: a preview is playing or about to.
+pub fn end_frame(gl: Option<&glow::Context>, video: bool) {
     if let Some(gl) = gl {
         unsafe {
             if gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) != 0 {
@@ -115,7 +115,18 @@ pub fn end_frame(gl: Option<&glow::Context>) {
             }
         }
     }
-    pace();
+    pace(video);
+}
+
+/// How many screen refreshes one frame lasts. A hover preview redraws the
+/// window all the time. On a 240 Hz screen that's a frame every 4 ms, which
+/// the window can't always keep, so the gaps come out uneven; a screen with
+/// variable refresh (G-Sync, FreeSync) may follow them and flicker. There,
+/// draw every second (360 Hz: third) refresh, evenly, while a video plays.
+/// Slower screens keep every refresh. The steps are at 236, 354... Hz, away
+/// from real refresh rates: the measured one wobbles a little.
+fn refreshes_per_frame(hz: f64, video: bool) -> i64 {
+    if video { ((hz / 118.0) as i64).max(1) } else { 1 }
 }
 
 /// Frame pacing without GL vsync (see main.rs), ported from scrub: let each
@@ -124,7 +135,9 @@ pub fn end_frame(gl: Option<&glow::Context>) {
 /// "about" the refresh rate drifts against the display: every so often two
 /// frames land in one refresh and none in the next, which shows as a stutter.
 /// (DwmFlush waits two refreshes too often.) TREES_NO_PACE=1: uncapped.
-pub fn pace() {
+pub fn pace(video: bool) {
+    #[cfg(not(windows))]
+    let _ = video;
     #[cfg(windows)]
     {
         use std::time::Duration;
@@ -166,16 +179,17 @@ pub fn pace() {
                 DWM.with(|d| d.set((now, r.1, r.2)));
                 r
             };
-            // A frame that already took a whole refresh goes out at once.
-            let late = ok && last > 0 && period > 0 && now - last >= period;
+            let every = if ok && period > 0 { refreshes_per_frame(freq as f64 / period as f64, video) } else { 1 };
+            // A frame that already took its whole turn goes out at once.
+            let late = ok && last > 0 && period > 0 && now - last >= every * period;
             let target = if late {
                 now
             } else if ok && period > freq / 500 && period < freq / 20 && vblank > 0 {
                 let base = vblank + freq / 1000; // 1 ms after the vblank
                 let k = if now >= base { (now - base) / period + 1 } else { 0 };
                 let mut t = base + k * period;
-                while last > 0 && t - last < period / 2 {
-                    t += period; // never two frames in one refresh
+                while last > 0 && t - last < every * period - period / 2 {
+                    t += period; // never two frames in one turn
                 }
                 t
             } else {
@@ -208,5 +222,19 @@ pub fn pace() {
             }
             st.set((qpc(), freq, timer));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refreshes_per_frame;
+
+    #[test]
+    fn a_playing_preview_draws_at_an_even_rate_the_window_can_keep() {
+        for (hz, want) in [(59.94, 1), (75.0, 1), (120.0, 1), (143.9, 1), (165.0, 1), (179.998, 1), (180.002, 1), (239.76, 2), (240.01, 2), (299.99, 2), (300.01, 2), (359.9, 3), (360.1, 3), (480.0, 4)] {
+            assert_eq!(refreshes_per_frame(hz, true), want, "{hz} Hz");
+        }
+        // Nothing playing: every refresh, so scrolling stays as smooth as the screen.
+        assert_eq!(refreshes_per_frame(239.76, false), 1);
     }
 }

@@ -1277,15 +1277,11 @@ impl App {
                     const W: f32 = 320.0;
                     ui.set_min_width(W);
                     ui.set_max_width(W);
-                    ui.visuals_mut().button_frame = false;
+                    menu_row_style(ui);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.spacing_mut().button_padding = vec2(10.0, 4.0);
                     let row = |ui: &mut egui::Ui, label: &str, shortcut: &str, color: Color32, enabled: bool| -> bool {
-                        let b = egui::Button::new(RichText::new(label).color(if enabled { color } else { th.text_faint }))
-                            .shortcut_text(RichText::new(shortcut).color(th.text_faint))
-                            .frame(false)
-                            .min_size(vec2(W, 26.0));
-                        ui.add_enabled(enabled, b).clicked()
+                        menu_row(ui, &th, W, label, shortcut, if enabled { color } else { th.text_faint }, enabled).clicked()
                     };
                     let sep = |ui: &mut egui::Ui| {
                         ui.add_space(2.0);
@@ -1327,7 +1323,8 @@ impl App {
                                     }
                                 }
                                 Row::Item(Item::SendTo) => {
-                                    let resp = ui.menu_button(Item::SendTo.label(), |ui| {
+                                    let b = egui::Button::new(Item::SendTo.label()).shortcut_text(RichText::new("›").color(th.text_faint)).min_size(vec2(W, 26.0));
+                                    let resp = egui::menu::menu_custom_button(ui, b, |ui| {
                                         if !share_on {
                                             ui.add_enabled(false, egui::Button::new("Turn on Tools → Share on home network"));
                                         } else if devices.is_empty() {
@@ -1413,6 +1410,17 @@ impl App {
 }
 
 // ------------------------------------------------------------ helpers
+
+/// Menu rows: no fill at rest, a fill under the mouse. (Not `frame(false)`,
+/// which paints neither.)
+fn menu_row_style(ui: &mut egui::Ui) {
+    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+}
+
+fn menu_row(ui: &mut egui::Ui, th: &crate::theme::Theme, w: f32, label: &str, shortcut: &str, color: Color32, enabled: bool) -> egui::Response {
+    let b = egui::Button::new(RichText::new(label).color(color)).shortcut_text(RichText::new(shortcut).color(th.text_faint)).min_size(vec2(w, 26.0));
+    ui.add_enabled(enabled, b)
+}
 
 /// The largest rect of aspect `ar` (w/h) centered in `r`.
 /// The same files, in any order.
@@ -1620,5 +1628,37 @@ mod tests {
         assert_eq!(group_digits(0), "0");
         assert_eq!(group_digits(1234567), "1,234,567");
         assert_eq!(group_digits(123), "123");
+    }
+
+    #[test]
+    fn a_menu_row_lights_up_under_the_mouse_in_every_theme() {
+        for th in crate::theme::Theme::all() {
+            let ctx = egui::Context::default();
+            th.apply(&ctx);
+            // What's painted behind a row's text.
+            let fill = |mouse: Pos2, enabled: bool| {
+                let mut shapes = Vec::new();
+                for _ in 0..3 {
+                    let input = egui::RawInput { events: vec![egui::Event::PointerMoved(mouse)], ..Default::default() };
+                    let out = ctx.run(input, |ctx| {
+                        egui::Area::new(egui::Id::new("m")).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
+                            menu_row_style(ui);
+                            menu_row(ui, &th, 320.0, "Copy path", "Ctrl+Shift+C", th.text, enabled);
+                        });
+                    });
+                    shapes = out.shapes;
+                }
+                shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => Some((r.fill, r.rect.width())),
+                    _ => None,
+                })
+            };
+            assert_eq!(fill(pos2(700.0, 500.0), true), None, "{}: at rest", th.name);
+            let (lit, w) = fill(pos2(200.0, 12.0), true).unwrap_or_else(|| panic!("{}: no highlight", th.name));
+            assert!(w >= 318.0, "{}: the whole row, not {w}", th.name);
+            let far: i32 = lit.to_array().iter().zip(th.card.to_array()).map(|(a, b)| (*a as i32 - b as i32).abs()).sum();
+            assert!(far >= 20, "{}: {lit:?} on {:?} is too faint", th.name, th.card);
+            assert_eq!(fill(pos2(200.0, 12.0), false), None, "{}: a greyed row", th.name);
+        }
     }
 }

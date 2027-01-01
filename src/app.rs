@@ -2676,7 +2676,9 @@ impl eframe::App for App {
             }
         }
         self.folders.end_frame();
-        crate::surface::end_frame(frame.gl().map(|g| &**g));
+        // From the moment the mouse rests on a video, so the rate doesn't change when it starts.
+        let video = (self.hover.is_some() && self.hover_target.is_some()) || self.pane_player.as_ref().is_some_and(|p| p.path.is_some() && !p.paused);
+        crate::surface::end_frame(frame.gl().map(|g| &**g), video);
     }
 
     /// After a drag out to another app, Windows' drag loop swallowed the
