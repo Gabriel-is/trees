@@ -17,7 +17,7 @@ use crate::tab::{Fingerprint, Listing};
 /// asleep) doesn't hold up the others; it's added when it does.
 pub const PATIENCE: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shelf {
     /// Tells shelves apart when one is renamed (see [`number`]).
