@@ -25,6 +25,9 @@ Open with, search, drag and drop with Explorer) and adds:
 - **Shelves**: several folders, files from anywhere, and a tag if you like, in
   one view. Right-click → Put on shelf; nothing moves on disk. Shelves follow
   what you rename or move in trees.
+- **Pictures**: open one to look at it, crop, turn, flip, straighten or resize
+  it, and save it as JPG, PNG, WebP or BMP. Nothing changes on disk until you
+  save, and the picture from before goes to the Recycle Bin.
 - **Pins and groups**: drag pinned folders to reorder; save the open tabs as
   a group ("Work", "Videos") and reopen them all with one click.
 - **Claude**: right-click → Ask Claude about this opens a Claude session
@@ -103,6 +106,7 @@ thumbnails there yet); Windows is the target.
 | `src/browser.rs` | thumbnail grid, details list, preview pane, info card |
 | `src/tab.rs` | per-tab state: listing, selection, history, search, watcher |
 | `src/shelf.rs`, `src/app/shelves.rs` | shelves: several folders and tagged files as one listing |
+| `src/picture.rs`, `src/app/pictures.rs` | pictures: the changes and how they're saved; the editor's screen |
 | `src/fileops.rs` | copy/move/recycle/delete jobs, conflicts, undo |
 | `src/shell.rs` | Windows shell: context menus, clipboard, thumbnails, Properties |
 | `src/preview.rs`, `mpv.rs`, `surface.rs`, `gl_procs.rs` | libmpv players rendering into GL textures |

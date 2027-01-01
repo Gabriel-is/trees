@@ -391,6 +391,26 @@ impl Labels {
         Ok(())
     }
 
+    /// Tags, events and the favourite mark of one content, also on another: a
+    /// file that was changed in place keeps them. Faces don't come along:
+    /// where they are in the picture may have changed.
+    pub fn carry(&self, from: &str, to: &str) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        for t in self.tags_of(from)? {
+            self.set_tag(to, t.id, true)?;
+        }
+        if self.is_favorite(from)? {
+            self.set_favorite(to, true)?;
+        }
+        if self.conn.query_row("SELECT 1 FROM file_events WHERE h=?1", params![from], |_| Ok(())).optional()?.is_some() {
+            self.writable()?;
+            self.conn.execute("INSERT OR IGNORE INTO file_events (h, event_id) SELECT ?2, event_id FROM file_events WHERE h=?1", params![from, to])?;
+        }
+        Ok(())
+    }
+
     pub fn hashes_with_tag(&self, tag_id: i64) -> Result<Vec<String>> {
         let mut st = self.conn.prepare("SELECT h FROM file_tags WHERE tag_id=?1")?;
         let rows = st.query_map(params![tag_id], |r| r.get(0))?;

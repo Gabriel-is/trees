@@ -31,6 +31,7 @@ mod mcp;
 mod mpv;
 #[cfg(test)]
 mod perfbench;
+mod picture;
 mod preview;
 mod query;
 mod search;
