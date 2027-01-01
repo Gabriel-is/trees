@@ -6,10 +6,10 @@ use crate::shelf::{self, Shelf};
 
 /// Files moved by trees, for the shelves to follow.
 pub(super) struct Follow {
-    pub pairs: Vec<(PathBuf, PathBuf)>,
+    pub moves: Vec<shelf::Moved>,
     /// Its number in the undo list; 0: none.
     pub undo: u64,
-    /// That change was undone; `pairs` are its way back.
+    /// That change was undone; `moves` are what went back.
     pub back: bool,
 }
 
@@ -29,12 +29,15 @@ pub(super) struct Follows {
 
 impl Follow {
     /// Looks at the disk.
-    fn look(self, shelves: &[Shelf], log: &[shelf::Change]) -> Found {
-        let back = if self.back && self.undo != 0 { shelf::returned(log, self.undo) } else { Vec::new() };
+    fn look(self, shelves: &[Shelf], log: &[shelf::Change], later: &std::collections::HashSet<String>) -> Found {
+        let back = if self.back && self.undo != 0 {
+            let pairs: Vec<_> = self.moves.iter().map(|m| (m.from.clone(), m.to.clone())).collect();
+            shelf::returned(log, self.undo, &pairs)
+        } else { Vec::new() };
         // What was put on a shelf after the move goes back with the rest.
         let mut now = shelves.to_vec();
         shelf::unfollow(&mut now, &back, &mut log.to_vec());
-        Found { undo: self.undo, undone: self.back, back, went: shelf::went(&now, &self.pairs) }
+        Found { undo: self.undo, undone: self.back, back, went: shelf::went(&now, &self.moves, later) }
     }
 }
 
@@ -97,9 +100,9 @@ impl App {
 
     /// For one rename, so that the new name is there when the tab reads again.
     pub(super) fn shelves_follow_now(&mut self, from: PathBuf, to: PathBuf, undo: u64, ctx: &egui::Context) {
-        let f = Follow { pairs: vec![(from, to)], undo, back: false };
+        let f = Follow { moves: vec![shelf::Moved { from, to, merged: false }], undo, back: false };
         if self.follows.waiting.is_empty() && self.follows.looking.is_none() {
-            let found = f.look(&self.settings.shelves, &self.follows.log);
+            let found = f.look(&self.settings.shelves, &self.follows.log, &Default::default());
             self.followed(found, ctx);
         } else {
             self.shelves_follow(f);
@@ -118,12 +121,29 @@ impl App {
         }
         if let Some(f) = self.follows.waiting.pop_front() {
             let (tx, rx) = channel();
+            let later = self.follows.waiting.iter().flat_map(|f| f.moves.iter().map(|m| crate::labels::norm_path(&m.from))).collect();
             let (shelves, log, c) = (self.settings.shelves.clone(), self.follows.log.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(f.look(&shelves, &log));
+                let _ = tx.send(f.look(&shelves, &log, &later));
                 c.request_repaint();
             });
             self.follows.looking = Some(rx);
+        }
+    }
+
+    /// Before the settings are saved for the last time; not for long.
+    pub(super) fn finish_follows(&mut self) {
+        let ctx = (*self.repaint).clone();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(rx) = self.follows.looking.take() {
+                let Ok(found) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) else { return };
+                self.followed(found, &ctx);
+            }
+            if self.follows.waiting.is_empty() {
+                return;
+            }
+            self.poll_follows(&ctx);
         }
     }
 
@@ -147,22 +167,18 @@ impl App {
     /// Before these move: shelves stop watching what's below them, or Windows
     /// would refuse.
     pub(super) fn let_go_below(&mut self, paths: &[PathBuf]) {
-        if cfg!(windows) {
-            self.tabs.iter_mut().filter(|t| t.loc.shelf().is_some() && t.watches_below(paths)).for_each(Tab::let_go);
+        if cfg!(windows) && self.tabs.iter().any(|t| t.loc.shelf().is_some()) {
+            let keys = paths.iter().map(|p| crate::labels::norm_path(p)).collect();
+            self.tabs.iter_mut().filter(|t| t.loc.shelf().is_some() && t.watches_below(&keys)).for_each(|t| t.let_go(paths));
         }
     }
 
     /// Only the shelf on screen is watched, and it's read again when it comes
     /// back on screen: a watched folder's parents can't be renamed by anyone.
-    pub(super) fn mind_watchers(&mut self) {
-        let moving = self.jobs.iter().any(|j| j.kind != OpKind::Copy);
+    pub(super) fn mind_watchers(&mut self, ctx: &egui::Context) {
+        let moving = self.jobs.iter().any(|j| j.kind != OpKind::Copy && !j.finished.load(std::sync::atomic::Ordering::Acquire));
         for (i, t) in self.tabs.iter_mut().enumerate().filter(|(_, t)| t.loc.shelf().is_some()) {
-            if i != self.active && t.is_watching() && t.loading.is_none() {
-                t.stop_watching();
-            } else if i == self.active && t.unwatched && !moving && t.search.is_none() {
-                t.unwatched = false;
-                t.mark_dirty();
-            }
+            t.set_may_watch(i == self.active && !moving, ctx);
         }
     }
 

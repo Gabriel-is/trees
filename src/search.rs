@@ -636,6 +636,9 @@ fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Option<Ve
         }
         if let Some(extra) = extra.filter(|_| found < cap && !cancel.load(Ordering::Relaxed)) {
             let more: Vec<Entry> = extra().iter().flat_map(|c| c.items.iter().filter(|it| m.accepts(&c.dir, &c.dir, it)).map(|it| to_entry(&c.dir, it))).take(cap - found).collect();
+            if found + more.len() >= cap {
+                capped.store(true, Ordering::Relaxed);
+            }
             if !more.is_empty() && tx.send(more).is_err() {
                 return;
             }

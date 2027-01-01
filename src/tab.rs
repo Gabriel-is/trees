@@ -79,12 +79,42 @@ impl Location {
     }
 }
 
+/// Returns once the watcher has let go of the folders.
+fn release(w: &mut notify::RecommendedWatcher, dirs: &[PathBuf]) {
+    use notify::Watcher;
+    for d in dirs {
+        let _ = w.unwatch(d);
+    }
+    let _ = w.configure(notify::Config::default()); // answered after the ones before it
+}
+
 /// What tells a tab that its folders changed: a watcher for each drive.
 struct Watching {
     dirs: Vec<PathBuf>,
-    on: std::sync::Mutex<Vec<notify::RecommendedWatcher>>,
+    on: std::sync::Mutex<Watchers>,
+    /// Those of the reading before, each until its drive's new one is ready.
+    before: std::sync::Mutex<Watchers>,
     /// Drives still being set up.
-    left: std::sync::atomic::AtomicUsize,
+    setting_up: std::sync::Mutex<Vec<String>>,
+    /// Not wanted any more.
+    stop: AtomicBool,
+}
+
+type Watchers = Vec<(String, notify::RecommendedWatcher)>;
+
+impl Watching {
+    fn stop(&self) -> Watchers {
+        self.stop.store(true, Ordering::SeqCst);
+        // A thread that's setting one up puts it in `on` under this lock, or sees the stop.
+        let mut v = std::mem::take(&mut *self.on.lock().unwrap());
+        v.append(&mut self.before.lock().unwrap());
+        v
+    }
+
+    #[cfg(test)]
+    fn ready(&self) -> bool {
+        self.setting_up.lock().unwrap().is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +317,8 @@ pub struct Tab {
     pub missing: Vec<PathBuf>,
     /// Not watched for now (see `let_go`).
     pub unwatched: bool,
+    /// Shelves: only the one on screen is watched, and not during a move.
+    pub may_watch: bool,
     pub loading: Option<Receiver<std::io::Result<Listing>>>,
     /// The sort the last `poll` asked for: a reload sorts on its worker with it.
     pub sort_hint: Sort,
@@ -454,6 +486,7 @@ impl Tab {
             notes: Vec::new(),
             missing: Vec::new(),
             unwatched: false,
+            may_watch: true,
             loading: None,
             sort_hint: Sort::default(),
             fingerprint: None,
@@ -541,7 +574,7 @@ impl Tab {
         let (c, dirty, slow) = (ctx.clone(), self.dirty.clone(), self.slow.clone());
         // Once a folder was slow, wait for it while the last list stays up:
         // its files mustn't go and come back at every change.
-        let long = slow.load(Ordering::Relaxed);
+        let long = slow.load(Ordering::Relaxed) && !self.entries.is_empty();
         let patience = if long { std::time::Duration::from_secs(60) } else { crate::shelf::PATIENCE };
         let (sort, prev) = (self.sort_hint, self.fingerprint.clone());
         let late = {
@@ -574,7 +607,11 @@ impl Tab {
     /// folders until now goes on until the new ones are ready.
     fn watch(&mut self, dirs: &[PathBuf], files: &[PathBuf], ctx: &egui::Context) {
         use crate::labels::norm_path;
-        self.unwatched = false;
+        let before = self.watcher.take().map(|w| (w.dirs.clone(), w.stop()));
+        self.unwatched = self.loc.shelf().is_some() && !self.may_watch;
+        if self.unwatched {
+            return;
+        }
         // Windows says nothing when a watched folder is itself moved, deleted or
         // put back, so a shelf also watches the folders its own are in.
         let shelf = self.loc.shelf().is_some();
@@ -611,57 +648,88 @@ impl Tab {
                 None => drives.push((k, vec![d.clone()])),
             }
         }
-        let new = Arc::new(Watching { on: std::sync::Mutex::new(Vec::new()), left: std::sync::atomic::AtomicUsize::new(drives.len()), dirs: all });
-        let old = self.watcher.replace(new.clone()).filter(|o| o.dirs == new.dirs);
-        for (_, dirs) in drives {
-            let (new, old, on_event, changed) = (new.clone(), old.clone(), on_event.clone(), changed.clone());
+        let before = before.filter(|b| b.0 == all).map(|b| b.1).unwrap_or_default();
+        let had = !before.is_empty();
+        let new = Arc::new(Watching {
+            dirs: all,
+            on: Default::default(),
+            before: std::sync::Mutex::new(before),
+            setting_up: std::sync::Mutex::new(drives.iter().map(|d| d.0.clone()).collect()),
+            stop: AtomicBool::new(false),
+        });
+        self.watcher = Some(new.clone());
+        for (drive, dirs) in drives {
+            let (new, on_event, changed) = (new.clone(), on_event.clone(), changed.clone());
             std::thread::spawn(move || {
                 use notify::Watcher;
                 let began = std::time::Instant::now();
+                let stopped = || new.stop.load(Ordering::SeqCst);
                 let mut any = false;
                 // One that's gone doesn't stop the others.
                 if let Ok(mut w) = notify::recommended_watcher(move |res| on_event(res)) {
-                    for d in &dirs {
+                    for d in dirs.iter().take_while(|_| !stopped()) {
                         any |= w.watch(d, notify::RecursiveMode::NonRecursive).is_ok();
                     }
-                    new.on.lock().unwrap().push(w);
+                    let mut on = new.on.lock().unwrap();
+                    if stopped() {
+                        drop(on);
+                        release(&mut w, &dirs);
+                    } else {
+                        on.push((drive.clone(), w));
+                        new.before.lock().unwrap().retain(|b| b.0 != drive);
+                    }
                 }
-                new.left.fetch_sub(1, Ordering::AcqRel);
+                new.setting_up.lock().unwrap().retain(|d| *d != drive);
                 // Slow, and nothing watched meanwhile: look again for what was missed.
-                if any && old.is_none() && began.elapsed() > std::time::Duration::from_secs(1) {
+                if any && !had && !stopped() && began.elapsed() > std::time::Duration::from_secs(1) {
                     changed();
                 }
             });
         }
     }
 
-    /// Stop watching. Windows won't move or rename a folder while something
-    /// below it is watched. Returns once it's let go.
-    pub fn let_go(&mut self) {
-        use notify::Watcher;
+    /// Stop watching, before `paths` move: Windows won't move or rename a
+    /// folder while something below it is watched. Returns once their drives'
+    /// watchers let go, or after a moment.
+    pub fn let_go(&mut self, paths: &[PathBuf]) {
         let Some(w) = self.watcher.take() else { return };
         self.unwatched = true;
-        for on in w.on.lock().unwrap().iter_mut() {
-            for d in &w.dirs {
-                let _ = on.unwatch(d);
+        self.may_watch = false; // until the app says so again
+        let drives: HashSet<String> = paths.iter().map(|p| crate::shelf::drive_of(p)).collect();
+        let on: Watchers = w.stop().into_iter().filter(|o| drives.contains(&o.0)).collect();
+        let (tx, rx) = channel();
+        // Not here: a server that's gone may never answer.
+        std::thread::spawn(move || {
+            for (_, mut o) in on {
+                release(&mut o, &w.dirs);
             }
-            // Answered after the ones before it.
-            let _ = on.configure(notify::Config::default());
+            while w.setting_up.lock().unwrap().iter().any(|d| drives.contains(d)) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
+    }
+
+    /// Something below one of `paths` (see `norm_path`) is being watched.
+    pub fn watches_below(&self, paths: &HashSet<String>) -> bool {
+        self.watcher.as_ref().is_some_and(|w| w.dirs.iter().any(|d| d.ancestors().skip(1).any(|a| paths.contains(&crate::labels::norm_path(a)))))
+    }
+
+    /// For a shelf: whether it may be watched now. Once it may again, it's
+    /// read again for what was missed.
+    pub fn set_may_watch(&mut self, may: bool, ctx: &egui::Context) {
+        self.may_watch = may;
+        if !may && self.watcher.is_some() {
+            if let Some(w) = self.watcher.take() {
+                w.stop();
+            }
+            self.unwatched = true;
+        } else if may && self.unwatched && self.search.is_none() {
+            let Some(s) = self.loc.shelf().cloned() else { return };
+            self.watch(&s.folders, &s.files, ctx);
+            self.mark_dirty();
         }
-    }
-
-    /// Something below one of `paths` is being watched.
-    pub fn watches_below(&self, paths: &[PathBuf]) -> bool {
-        self.watcher.as_ref().is_some_and(|w| w.dirs.iter().any(|d| d.ancestors().skip(1).any(|a| paths.iter().any(|p| crate::labels::norm_path(p) == crate::labels::norm_path(a)))))
-    }
-
-    /// Like `let_go`, without waiting for it.
-    pub fn stop_watching(&mut self) {
-        self.unwatched = self.watcher.take().is_some();
-    }
-
-    pub fn is_watching(&self) -> bool {
-        self.watcher.is_some()
     }
 
     /// Read again soon, after the listing under way.
@@ -912,6 +980,7 @@ impl Tab {
         self.changes.clear();
         self.notes.clear();
         self.missing.clear();
+        self.slow = Default::default();
         self.lib_folder = None;
         self.scroll_to = Some(0);
         if let (Some(from), Some(here)) = (came_from, self.loc.folder()) {
@@ -1201,14 +1270,25 @@ mod tests {
             let mut t = Tab::new(Location::Shelf(s.clone()));
             t.reload(&ctx);
             let began = std::time::Instant::now();
-            while t.watcher.as_ref().is_some_and(|w| w.left.load(Ordering::Acquire) > 0) && began.elapsed().as_secs() < 10 {
+            while t.watcher.as_ref().is_some_and(|w| !w.ready()) && began.elapsed().as_secs() < 10 {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            assert!(t.watches_below(&[d.join("up")]) && !t.watches_below(&[d.join("up/in/x")]));
-            t.let_go();
-            assert!(t.unwatched && !t.is_watching());
+            let key = |p: &str| HashSet::from([crate::labels::norm_path(&d.join(p))]);
+            assert!(t.watches_below(&key("up")) && !t.watches_below(&key("up/in/x")));
+            t.let_go(&[d.join("up")]);
+            assert!(t.unwatched && t.watcher.is_none());
             std::fs::rename(d.join("up"), d.join("moved")).unwrap_or_else(|e| panic!("round {i}: {e}"));
             std::fs::rename(d.join("moved"), d.join("up")).unwrap();
+            // Let go while it's still being set up, too.
+            t.set_may_watch(true, &ctx);
+            assert!(t.watcher.is_some() && !t.unwatched && t.dirty.load(Ordering::Relaxed));
+            t.let_go(&[d.join("up")]);
+            std::fs::rename(d.join("up"), d.join("moved")).unwrap_or_else(|e| panic!("early, round {i}: {e}"));
+            std::fs::rename(d.join("moved"), d.join("up")).unwrap();
+            // Off screen: not watched, whatever reloads it.
+            t.set_may_watch(false, &ctx);
+            t.reload(&ctx);
+            assert!(t.watcher.is_none() && t.unwatched);
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1242,7 +1322,7 @@ mod tests {
         let read = |t: &mut Tab| {
             t.reload(&ctx);
             wait("read", &mut || { t.poll(&ctx, Sort::default(), false, 0.0); t.loading.is_none() });
-            wait("watched", &mut || t.watcher.as_ref().is_some_and(|w| w.left.load(Ordering::Acquire) == 0));
+            wait("watched", &mut || t.watcher.as_ref().is_some_and(|w| w.ready()));
             std::thread::sleep(std::time::Duration::from_millis(300));
             t.dirty.store(false, Ordering::Relaxed);
         };

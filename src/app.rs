@@ -263,8 +263,8 @@ pub struct App {
     shelf_edit: Option<(u64, String)>,
     /// Being put on shelves: which are folders and which files is asked on a thread.
     shelf_puts: Vec<(u64, Receiver<shelves::Put>)>,
-    /// Undos under way, and what each takes back where (shelves follow).
-    undo_moves: Vec<(Arc<Progress>, shelves::Follow)>,
+    /// Undos under way, and their numbers in the list (shelves follow).
+    undo_moves: Vec<(Arc<Progress>, u64)>,
     follows: shelves::Follows,
     /// When to start the search typed so far (search-as-you-type, debounced).
     pub search_due: Option<f64>,
@@ -564,12 +564,9 @@ impl App {
     /// `id`: its number in the list; none for another try.
     fn start_undo(&mut self, u: Undo, id: Option<u64>) -> Arc<Progress> {
         let running = self.jobs.iter().filter(|j| j.kind == OpKind::Undo).cloned().collect();
-        let back = u.way_back();
-        self.let_go_below(&back.iter().map(|b| b.0.clone()).collect::<Vec<_>>());
+        self.let_go_below(&u.paths().into_iter().map(Path::to_path_buf).collect::<Vec<_>>());
         let j = fileops::start_undo(u, running);
-        if !back.is_empty() {
-            self.undo_moves.push((j.clone(), shelves::Follow { pairs: back, undo: id.unwrap_or(0), back: true }));
-        }
+        self.undo_moves.push((j.clone(), id.unwrap_or(0)));
         self.jobs.push(j.clone());
         // No button for a change that's being undone already.
         let undo = &self.undo;
@@ -696,6 +693,7 @@ impl App {
         self.poll_shelf_puts(ctx);
         self.poll_update(ctx);
         let (sort, hidden, now) = (self.settings.sort, self.settings.show_hidden, self.now);
+        self.mind_watchers(ctx);
         for t in &mut self.tabs {
             t.poll(ctx, sort, hidden, now);
         }
@@ -740,12 +738,17 @@ impl App {
                 self.toast(if j.kind == OpKind::Move { "Moved; the old items were replaced permanently" } else { "Copied; the old items were replaced permanently" });
             }
             if j.kind == OpKind::Move {
-                let pairs = j.done.lock().unwrap().iter().filter(|(_, t)| !t.as_os_str().is_empty()).cloned().collect();
-                self.shelves_follow(shelves::Follow { pairs, undo: undo_id, back: false });
+                let merged: std::collections::HashSet<PathBuf> = j.merged.lock().unwrap().iter().cloned().collect();
+                let went = j.done.lock().unwrap().iter().filter(|(_, t)| !t.as_os_str().is_empty()).cloned().collect::<Vec<_>>();
+                let moves = went.into_iter().map(|(from, to)| crate::shelf::Moved { merged: merged.contains(&from), from, to }).collect();
+                self.shelves_follow(shelves::Follow { moves, undo: undo_id, back: false });
             }
             if let Some(i) = self.undo_moves.iter().position(|(u, _)| Arc::ptr_eq(u, &j)) {
-                let (_, f) = self.undo_moves.swap_remove(i);
-                self.shelves_follow(f);
+                let (_, undo) = self.undo_moves.swap_remove(i);
+                let moves: Vec<_> = j.back.lock().unwrap().iter().map(|(from, to)| crate::shelf::Moved { from: from.clone(), to: to.clone(), merged: false }).collect();
+                if !moves.is_empty() {
+                    self.shelves_follow(shelves::Follow { moves, undo, back: true });
+                }
             }
             if matches!(j.kind, OpKind::Copy | OpKind::Move) && !done.is_empty() {
                 let dir = done[0].parent().map(Path::to_path_buf);
@@ -799,7 +802,6 @@ impl App {
             }
         }
         self.poll_follows(ctx);
-        self.mind_watchers();
         self.space.poll(ctx);
         if let Some(Ok(r)) = self.space.emptying.as_ref().map(|rx| rx.try_recv()) {
             self.space.emptying = None;
@@ -2790,6 +2792,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.finish_follows();
         if !self.settings.keep_saved_tabs {
             self.settings.pinned_tabs = self.tabs[..self.tab_pins.min(self.tabs.len())].iter().filter_map(|t| t.loc.saved()).collect();
         }
