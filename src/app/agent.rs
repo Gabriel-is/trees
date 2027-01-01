@@ -98,6 +98,9 @@ fn commands(panels: &[Panel]) -> Vec<Command> {
         Command::new("copy_to", Level::Change, "Copy files into a folder. The user decides when a name is taken.").arg("paths", paths(), "Full paths.").arg("folder", path(), "Where to.").undoable(),
         Command::new("move_to", Level::Change, "Move files into a folder. The user decides when a name is taken.").arg("paths", paths(), "Full paths.").arg("folder", path(), "Where to.").undoable(),
         Command::new("tag", Level::Change, "Put a tag on files, or take it off.").arg("paths", paths(), "Full paths.").arg("tag", Arg::Text { max: 100 }, "The name of a tag there is; see state.").arg("on", Arg::Bool, "On or off.").no_undo("call it again with on the other way"),
+        Command::new("open_shelf", Level::Change, "Show a shelf in the active tab: several folders, and files put there, in one view.").arg("shelf", Arg::Text { max: 100 }, "Its name; see state.").no_undo("use go with back"),
+        Command::new("put_on_shelf", Level::Change, "Put folders (their contents show) or files on a shelf. Nothing moves on disk.").arg("paths", paths(), "Full paths.").arg("shelf", Arg::Text { max: 100 }, "Its name. A new shelf is made if there is none.").no_undo("use take_off_shelf"),
+        Command::new("take_off_shelf", Level::Change, "Take folders or files off a shelf. They stay where they are on disk.").arg("paths", paths(), "Full paths.").arg("shelf", Arg::Text { max: 100 }, "Its name; see state.").no_undo("use put_on_shelf"),
         Command::new("undo", Level::Change, "Take back the last file change (the user is asked), or the last layout change.").arg("what", Arg::choice(&["files", "layout"]), "Which.").no_undo("do the change again"),
         Command::new("open", Level::Change, "Open a file with its usual program. The user is asked.").arg("path", path(), "Full path.").no_undo("close the program"),
         Command::new("recycle", Level::Destructive, "Move files to the Recycle Bin.").arg("paths", paths(), "Full paths.").dry_run().undoable(),
@@ -139,6 +142,7 @@ impl AgentUi {
 
 const NOT_A_PATH: Refusal = Refusal::new("bad_path", "Give a full path, without \"..\".");
 const GONE: Refusal = Refusal::new("not_found", "There is nothing at that path.");
+const NO_SHELF: Refusal = Refusal::new("no_such_shelf", "There is no shelf with that name; see state.");
 const NO_TAB: Refusal = Refusal::new("no_such_tab", "There is no tab with that number; see state.");
 const QUESTION_OPEN: Refusal = Refusal::new("question_open", "The user is answering a question about files. Try again after that.");
 const FAILED: Refusal = Refusal::new("failed", "That didn't work. The user can see why in the app.");
@@ -395,7 +399,10 @@ impl Host for Hands<'_> {
     fn state(&mut self) -> Value {
         let a = &*self.0;
         let t = a.tab_ref();
-        let place = |t: &Tab| t.loc.folder().map(|p| p.display().to_string()).unwrap_or_else(|| "This PC".into());
+        let place = |t: &Tab| match &t.loc {
+            Location::Shelf(s) => format!("Shelf: {}", s.name),
+            l => l.folder().map(|p| p.display().to_string()).unwrap_or_else(|| "This PC".into()),
+        };
         json!({
             "tabs": a.tabs.iter().map(|t| json!({"title": t.title(), "folder": place(t)})).collect::<Vec<_>>(),
             "active_tab": a.active,
@@ -411,6 +418,7 @@ impl Host for Hands<'_> {
             "drives": a.drives.iter().map(|d| d.mount.display().to_string()).collect::<Vec<_>>(),
             "pinned": a.settings.pinned,
             "tags": a.labels.tags.iter().map(|t| t.0.name.as_str()).collect::<Vec<_>>(),
+            "shelves": a.settings.shelves.iter().map(|s| json!({"name": s.name, "folders": s.folders, "save_to": s.target()})).collect::<Vec<_>>(),
             "running_jobs": a.jobs.len(),
             "can_undo": a.undo.last().map(|u| u.1.label()),
         })
@@ -465,6 +473,9 @@ impl Hands<'_> {
                 Some((_, u)) => Verdict::Ask(Some(format!("{}.", u.label()))),
                 None => Verdict::Refuse(Refusal::new("nothing_to_undo", "There is nothing to undo.")),
             };
+        }
+        if c.command == "open_shelf" && self.0.shelf_named(c.text("shelf").unwrap_or_default()).is_some_and(|s| s.folders.iter().any(|f| elsewhere(f))) {
+            return Verdict::Ask(Some("A folder on this shelf is on another computer. Opening it sends your Windows sign-in there.".into()));
         }
         judge(c)
     }
@@ -603,6 +614,26 @@ impl Hands<'_> {
                 let id = a.labels.tags.iter().find(|t| crate::labels::fold(&t.0.name) == name).map(|t| t.0.id).ok_or(Refusal::new("no_such_tag", "There is no tag with that name; see state."))?;
                 a.labels.set_tag_on(&paths, id, c.flag("on").unwrap_or(true)).map_err(|e| FAILED.detail(e))?;
             }
+            "open_shelf" => {
+                let id = a.shelf_named(c.text("shelf").unwrap_or_default()).ok_or(NO_SHELF)?.id;
+                a.open_shelf(id, false, ctx);
+            }
+            "put_on_shelf" => {
+                paths.iter().try_for_each(there)?;
+                let name = c.text("shelf").unwrap_or_default().trim();
+                if name.is_empty() {
+                    return Err(Refusal::new("no_name", "A shelf needs a name."));
+                }
+                let id = match a.shelf_named(name) {
+                    Some(s) => s.id,
+                    None => a.new_shelf(name),
+                };
+                a.put_on_shelf(id, &paths, ctx).map_err(|e| FAILED.detail(e))?;
+            }
+            "take_off_shelf" => {
+                let id = a.shelf_named(c.text("shelf").unwrap_or_default()).ok_or(NO_SHELF)?.id;
+                a.take_off_shelf(id, paths, ctx).map_err(|e| FAILED.detail(e))?;
+            }
             "undo" if c.text("what") == Some("layout") => {
                 a.agent.layout.value = a.agent.before.pop().ok_or(Refusal::new("nothing_to_undo", "There is nothing to undo."))?;
                 a.use_layout();
@@ -652,6 +683,7 @@ pub fn log_name(a: &Action) -> Option<&'static str> {
         Action::NewFolder => "new_folder",
         Action::NewTextFile => "new_text_file",
         Action::TagFiles { .. } | Action::Untag { .. } => "tag",
+        Action::PutOnShelf { .. } | Action::TakeOffShelf { .. } => "shelf",
         _ => return None,
     })
 }

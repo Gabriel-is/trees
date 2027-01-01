@@ -360,6 +360,19 @@ impl Labels {
         Ok(id)
     }
 
+    /// False when there's no such tag, or the new name is another tag's.
+    pub fn rename_tag(&self, from: &str, to: &str) -> Result<bool> {
+        self.writable()?;
+        let to = to.trim();
+        anyhow::ensure!(!to.is_empty(), "empty tag name");
+        let n = self.conn.execute(
+            "UPDATE tags SET name=?2 WHERE name=?1 AND NOT EXISTS (SELECT 1 FROM tags o WHERE o.name=?2 AND o.id<>tags.id)",
+            params![from, to],
+        )?;
+        self.touch();
+        Ok(n > 0)
+    }
+
     pub fn tags_of(&self, h: &str) -> Result<Vec<Tag>> {
         let mut st = self.conn.prepare(
             "SELECT t.id, t.name, t.color FROM file_tags f JOIN tags t ON t.id=f.tag_id WHERE f.h=?1 ORDER BY t.name COLLATE NOCASE",
@@ -669,6 +682,20 @@ mod tests {
         assert_eq!(f[0].t_ms, -1);
         assert_eq!(f[0].person, Some((1, "Gabe".into())));
         assert_eq!(l.hashes_with_person(1).unwrap(), vec!["x3s1:aa".to_string()]);
+    }
+
+    #[test]
+    fn a_tag_is_renamed_but_never_onto_another() {
+        let d = tmp("rename");
+        let l = Labels::open_at(&d.join("labels.db")).unwrap();
+        let id = l.ensure_tag("Shelf").unwrap();
+        l.ensure_tag("Trip").unwrap();
+        assert!(!l.rename_tag("Shelf", "trip").unwrap());
+        assert!(!l.rename_tag("nope", "x").unwrap());
+        assert!(l.rename_tag("Shelf", "Work").unwrap());
+        assert!(l.rename_tag("Work", "WORK").unwrap());
+        assert_eq!(l.find_tag("work").map(|t| (t.id, t.name)), Some((id, "WORK".to_string())));
+        assert!(l.find_tag("Shelf").is_none());
     }
 
     #[test]

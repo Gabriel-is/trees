@@ -285,7 +285,7 @@ pub fn refresh_dir(dir: &Path, entries: &[Entry]) {
     let items = || -> Vec<Item> {
         entries
             .iter()
-            .map(|e| Item { name: e.name.clone().into_boxed_str(), size: e.size, modified: e.modified, is_dir: e.is_dir, hidden: e.hidden, readonly: e.readonly, is_link: e.is_link, cloud: e.cloud })
+            .map(item_of)
             .collect()
     };
     for w in walks {
@@ -295,6 +295,10 @@ pub fn refresh_dir(dir: &Path, entries: &[Entry]) {
             visit_new(&w, e.path.clone(), &known);
         }
     }
+}
+
+fn item_of(e: &Entry) -> Item {
+    Item { name: e.name.clone().into_boxed_str(), size: e.size, modified: e.modified, is_dir: e.is_dir, hidden: e.hidden, readonly: e.readonly, is_link: e.is_link, cloud: e.cloud }
 }
 
 /// Folders a name search never needs to enter.
@@ -383,6 +387,23 @@ fn folder_walk(dir: &Path) -> Using {
         }
     }
     let w = Walk::start(vec![dir.to_path_buf()]);
+    if let Some(old) = c.folder.replace(w.clone()) {
+        old.supersede();
+    }
+    Using::new(w)
+}
+
+/// The walk for a shelf's folders: the drives' list if it has them all, else
+/// one of their own. Never in the place of the drives' list.
+fn shelf_walk(roots: &[PathBuf]) -> Using {
+    let mut c = CACHE.lock().unwrap();
+    if let Some(w) = c.pc.as_ref().filter(|w| !w.stale() && roots.iter().all(|r| w.covers(r))) {
+        return Using::new(w.clone());
+    }
+    if let Some(w) = c.folder.as_ref().filter(|w| w.roots == roots && (!w.done.load(Ordering::Acquire) || !w.stale())) {
+        return Using::new(w.clone());
+    }
+    let w = Walk::start(roots.to_vec());
     if let Some(old) = c.folder.replace(w.clone()) {
         old.supersede();
     }
@@ -515,12 +536,30 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
     run(m, walk, scope, MAX_RESULTS, tx, cancel, ctx)
 }
 
+/// Search below each of a shelf's folders, and among the files put on it by hand.
+pub fn start_shelf(m: Matcher, roots: Vec<PathBuf>, by_hand: &[Entry], tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+    let extra = by_hand
+        .iter()
+        // Below one of the folders, the walk finds it.
+        .filter(|e| !roots.iter().any(|r| e.path.starts_with(r)))
+        .filter_map(|e| Some(Chunk { dir: e.path.parent()?.to_path_buf(), items: vec![item_of(e)] }))
+        .collect();
+    let walk = shelf_walk(&roots);
+    run_in(m, walk, None, roots, extra, MAX_RESULTS, tx, cancel, ctx)
+}
+
 /// Chunks filtered per round: a finished walk of every drive holds millions of
 /// items, and the cap has to bite before they're all turned into entries.
 const CHUNKS_PER_ROUND: usize = 2048;
 
 /// Match `walk` (running or done) against `m`, at most `cap` results.
-fn run(mut m: Matcher, hold: Using, scope: Option<PathBuf>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+fn run(m: Matcher, hold: Using, scope: Option<PathBuf>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+    run_in(m, hold, scope, Vec::new(), Vec::new(), cap, tx, cancel, ctx)
+}
+
+/// `run`, only below `within` (when there are any), plus the `extra` items.
+#[allow(clippy::too_many_arguments)]
+fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Vec<PathBuf>, extra: Vec<Chunk>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
     let done = Arc::new(AtomicBool::new(false));
     let took_ms = Arc::new(AtomicU64::new(0));
     let capped = Arc::new(AtomicBool::new(false));
@@ -536,8 +575,19 @@ fn run(mut m: Matcher, hold: Using, scope: Option<PathBuf>, cap: usize, tx: Send
         if let Some(s) = &scope {
             revalidate(walk, s);
         }
+        for r in &within {
+            revalidate(walk, r);
+        }
         let mut seen = 0;
         let mut found = 0usize;
+        let first: Vec<Entry> = extra.iter().flat_map(|c| c.items.iter().filter(|it| m.accepts(&c.dir, &c.dir, it)).map(|it| to_entry(&c.dir, it))).take(cap).collect();
+        if !first.is_empty() {
+            found = first.len();
+            if tx.send(first).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -551,7 +601,7 @@ fn run(mut m: Matcher, hold: Using, scope: Option<PathBuf>, cap: usize, tx: Send
             seen += new.len();
             let mut batch: Vec<Entry> = new
                 .par_iter()
-                .filter(|c| scope.as_ref().is_none_or(|s| c.dir.starts_with(s)))
+                .filter(|c| scope.as_ref().is_none_or(|s| c.dir.starts_with(s)) && (within.is_empty() || within.iter().any(|r| c.dir.starts_with(r))))
                 .flat_map_iter(|c| {
                     let rel = match &scope {
                         Some(s) => c.dir.strip_prefix(s).unwrap_or(&c.dir),
@@ -677,6 +727,29 @@ mod tests {
         let (r, _) = collect(Some(d.join("a/b")), &[], "needle");
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].path, d.join("a/b/c/Needle one.txt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_shelf_search_covers_its_folders_and_hand_put_files_only() {
+        let d = std::env::temp_dir().join(format!("trees-search-shelf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for s in ["a/deep", "b", "c"] {
+            std::fs::create_dir_all(d.join(s)).unwrap();
+        }
+        for f in ["a/deep/needle1.txt", "b/needle2.txt", "c/needle3.txt", "c/needle4.txt", "c/hay.txt"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let by_hand: Vec<Entry> = ["c/needle3.txt", "c/hay.txt", "b/needle2.txt"].iter().map(|f| Entry::from_path(&d.join(f)).unwrap()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = start_shelf(Matcher::new("needle"), vec![d.join("a"), d.join("b")], &by_hand, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let t = Instant::now();
+        while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut names: Vec<String> = rx.try_iter().flatten().map(|e| e.name).collect();
+        names.sort();
+        assert_eq!(names, ["needle1.txt", "needle2.txt", "needle3.txt"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

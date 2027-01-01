@@ -27,6 +27,7 @@ mod menubar;
 mod menuprefs;
 mod searchbox;
 mod sharing;
+mod shelves;
 mod tags;
 mod treemap;
 pub use tags::LabelQuery;
@@ -115,6 +116,9 @@ pub enum Action {
     AskClaude(Vec<PathBuf>),
     /// Open a tab listing these files (all copies of a duplicate...).
     ShowFiles { title: String, paths: Vec<PathBuf> },
+    /// Folders join the shelf; files are labelled onto it. None: a new shelf.
+    PutOnShelf { shelf: Option<u64>, paths: Vec<PathBuf> },
+    TakeOffShelf { shelf: u64, paths: Vec<PathBuf> },
     /// A sidebar tag, person or Favourites: list their files.
     ShowLabel(LabelQuery),
     /// Open the tag picker for these (at `pos`, else the mouse).
@@ -251,6 +255,8 @@ pub struct App {
     pub update_seen: crate::update::Phase,
     /// A group being renamed: (index, text).
     pub group_edit: Option<(usize, String)>,
+    /// The shelf being named: (id, text).
+    shelf_edit: Option<(u64, String)>,
     /// When to start the search typed so far (search-as-you-type, debounced).
     pub search_due: Option<f64>,
     pub image_preview: Option<(PathBuf, Option<egui::TextureHandle>)>,
@@ -308,6 +314,7 @@ impl App {
         // From here on, telling a .ts video from TypeScript never reads the disk on this thread.
         crate::tsniff::mark_ui_thread();
         let mut settings = Settings::load();
+        crate::shelf::number(&mut settings.shelves);
         let mut theme = Theme::named(&settings.theme, settings.dark);
         crate::theme::install_fonts(&cc.egui_ctx);
         // An Easter egg theme worn last time (TREES_OPEN_VIEW=egg:<id> for captures).
@@ -429,6 +436,7 @@ impl App {
             update_checked: false,
             update_seen: crate::update::Phase::Idle,
             group_edit: None,
+            shelf_edit: None,
             search_due: None,
             image_preview: None,
             text_preview: None,
@@ -636,6 +644,12 @@ impl App {
         self.apply(Action::ShowFiles { title, paths }, ctx);
     }
 
+    /// Where pasted, dropped and new files go: the folder, or a shelf's save folder.
+    fn target_dir(&self) -> Option<PathBuf> {
+        let t = self.tab_ref().loc.target().map(Path::to_path_buf);
+        t
+    }
+
     fn current_dir(&self) -> Option<PathBuf> {
         self.tab_ref().loc.folder().map(Path::to_path_buf)
     }
@@ -647,6 +661,8 @@ impl App {
             match ev {
                 tags::LabelEvent::Files { title, paths } => self.show_label_files(title, paths, ctx),
                 tags::LabelEvent::Error(e) => self.toast(e),
+                tags::LabelEvent::Changed => self.labels_changed(ctx),
+                tags::LabelEvent::TagRenamed { from, to } => self.shelf_tag_renamed(&from, &to, ctx),
             }
         }
         self.poll_update(ctx);
@@ -695,7 +711,7 @@ impl App {
             if matches!(j.kind, OpKind::Copy | OpKind::Move) && !done.is_empty() {
                 let dir = done[0].parent().map(Path::to_path_buf);
                 let t = self.tab();
-                if t.loc.folder() == dir.as_deref() {
+                if dir.as_deref().is_some_and(|d| t.loc.shows(d)) {
                     t.select_after_load = done.clone();
                     t.reload(ctx);
                 }
@@ -940,10 +956,10 @@ impl App {
                 }
             }
             Action::BackgroundMenu { extended } => {
-                if self.current_dir().is_none() {
+                if self.target_dir().is_none() {
                     return;
                 }
-                if right_click_opens_native(self.settings.menu.native_first, extended) {
+                if self.current_dir().is_some() && right_click_opens_native(self.settings.menu.native_first, extended) {
                     self.fallback = None;
                     self.menu_pending = Some((Action::BackgroundNative { extended }, MENU_WAIT_FRAMES));
                     ctx.request_repaint();
@@ -1055,7 +1071,10 @@ impl App {
                 self.toast(format!("{} {n} item{}", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
             }
             Action::Paste => {
-                let Some(dir) = self.current_dir() else { return };
+                let Some(dir) = self.target_dir() else {
+                    self.no_target();
+                    return;
+                };
                 let (paths, cut) = match shell::clipboard_get(self.hwnd).or_else(|| self.clip.clone()) {
                     Some(c) => c,
                     None => return,
@@ -1084,7 +1103,10 @@ impl App {
                 }
             }
             Action::NewFolder | Action::NewTextFile => {
-                let Some(dir) = self.current_dir() else { return };
+                let Some(dir) = self.target_dir() else {
+                    self.no_target();
+                    return;
+                };
                 let r = if matches!(a, Action::NewFolder) { fileops::new_folder(&dir) } else { fileops::new_text_file(&dir) };
                 match r {
                     Ok(p) => {
@@ -1225,6 +1247,8 @@ impl App {
                     self.est_window = Some(paths);
                 }
             }
+            Action::PutOnShelf { shelf, paths } => self.put_on_shelf_asked(shelf, &paths, ctx),
+            Action::TakeOffShelf { shelf, paths } => self.take_off_shelf_asked(shelf, paths, ctx),
             Action::ShowFiles { title, paths } => {
                 let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
                 t.show_list(title, paths.iter().filter_map(|p| entries::Entry::from_path(p).ok()).collect());
@@ -1754,6 +1778,9 @@ impl App {
         if let (Location::Folder(p), false) = (&loc, all_drives) {
             crumbs.extend(entries::crumbs(p).into_iter().map(|(l, p)| (l, Location::Folder(p))));
         }
+        if let Some(s) = loc.shelf().filter(|_| !all_drives) {
+            crumbs.push((s.name.clone(), loc.clone()));
+        }
         if let Some(s) = &self.tab_ref().search {
             crumbs.push((format!("Search results for \"{}\"", s.query), loc.clone()));
         }
@@ -1904,6 +1931,7 @@ impl App {
                 self.save_soon();
             }
             self.groups_section(ui, &th);
+            self.shelves_section(ui, &th);
             self.labels_section(ui, &th);
             ui.add_space(8.0);
             section(ui, &th, "Libraries");
@@ -2680,7 +2708,7 @@ impl eframe::App for App {
         // drag, not a request to copy them next to themselves.
         let own = self.dragged_out.as_ref().is_some_and(|(out, at)| at.elapsed().as_secs_f32() < 3.0 && dropped.iter().all(|p| out.contains(p)));
         if !dropped.is_empty() && !own {
-            if let Some(dir) = self.current_dir() {
+            if let Some(dir) = self.target_dir() {
                 self.jobs.push(fileops::start(OpKind::Copy, dropped, Some(dir)));
             }
         }

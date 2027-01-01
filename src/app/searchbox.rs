@@ -87,7 +87,7 @@ impl App {
         if q.is_empty() {
             return;
         }
-        let every_drive = self.sui.everywhere || self.tab_ref().loc.folder().is_none();
+        let every_drive = self.sui.everywhere || self.tab_ref().loc == Location::Computer;
         if every_drive && roots.is_empty() && self.drives_rx.is_some() {
             // Just started: the drives aren't listed yet (one folder needs none).
             self.search_due = Some(self.now + 0.1);
@@ -139,7 +139,7 @@ impl App {
         let loc = self.tab_ref().loc.clone();
         self.sui.follow(self.active, &loc, own_scope);
         let pc = self.tab_ref().loc == Location::Computer && !listing;
-        let in_folder = self.tab_ref().loc.folder().is_some() && !listing;
+        let in_folder = (self.tab_ref().loc.folder().is_some() || self.tab_ref().loc.shelf().is_some()) && !listing;
         let everywhere = self.sui.everywhere || pc;
         let hint = if listing {
             format!("Filter {}", truncate(&self.tab_ref().title(), 18))

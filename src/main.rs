@@ -36,6 +36,7 @@ mod query;
 mod search;
 mod settings;
 mod share;
+mod shelf;
 mod shell;
 mod space;
 mod surface;

@@ -10,18 +10,46 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::entries::{self, Entry, Sort};
+use crate::shelf::Shelf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Location {
     Folder(PathBuf),
     /// "This PC": drives and the standard folders.
     Computer,
+    /// Several folders and labelled files in one view.
+    Shelf(Shelf),
 }
 
 impl Location {
     pub fn folder(&self) -> Option<&Path> {
         match self {
             Location::Folder(p) => Some(p),
+            Location::Computer | Location::Shelf(_) => None,
+        }
+    }
+
+    pub fn shelf(&self) -> Option<&Shelf> {
+        match self {
+            Location::Shelf(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// What's directly in `dir` shows here.
+    pub fn shows(&self, dir: &Path) -> bool {
+        match self {
+            Location::Folder(p) => p == dir,
+            Location::Shelf(s) => s.holds(dir),
+            Location::Computer => false,
+        }
+    }
+
+    /// Where pasted, dropped and new files go.
+    pub fn target(&self) -> Option<&Path> {
+        match self {
+            Location::Folder(p) => Some(p),
+            Location::Shelf(s) => s.target(),
             Location::Computer => None,
         }
     }
@@ -29,6 +57,7 @@ impl Location {
     pub fn title(&self) -> String {
         match self {
             Location::Computer => "This PC".into(),
+            Location::Shelf(s) => s.name.clone(),
             Location::Folder(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()),
         }
     }
@@ -228,6 +257,10 @@ pub struct Tab {
     /// Indices into `entries` that are shown (hidden files and filter applied).
     pub visible: Vec<usize>,
     pub error: Option<String>,
+    /// A shelf's folders that couldn't be read, and why.
+    pub notes: Vec<String>,
+    /// Files put on the shelf by hand (a search looks at them too).
+    by_hand: Vec<Entry>,
     pub loading: Option<Receiver<std::io::Result<Listing>>>,
     /// The sort the last `poll` asked for: a reload sorts on its worker with it.
     pub sort_hint: Sort,
@@ -254,6 +287,8 @@ pub struct Tab {
     pub select_after_load: Vec<PathBuf>,
     pub rename_after_load: Option<PathBuf>,
     watcher: Option<notify::RecommendedWatcher>,
+    /// One of the shelf's folders answered too late: the next read waits for it.
+    slow: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
     pub dirty_since: Option<f64>,
     /// Rubber-band selection start (screen position).
@@ -300,6 +335,10 @@ pub struct Listing {
     pub fingerprint: Arc<Fingerprint>,
     /// (added, removed, modified) against the previous listing of this folder.
     pub diff: Option<(usize, usize, usize)>,
+    /// A shelf's folders that couldn't be read, and why.
+    pub notes: Vec<String>,
+    /// The ones of `entries` put on the shelf by hand.
+    pub by_hand: Vec<Entry>,
 }
 
 /// What a folder held: (hash of path, modified) per entry, sorted by hash.
@@ -365,7 +404,7 @@ pub fn read_listing(dir: &Path, sort: Sort, prev: Option<&Fingerprint>) -> std::
     entries::sort_entries(&mut entries, sort);
     let fingerprint = Arc::new(Fingerprint::of(dir, &entries));
     let diff = prev.filter(|p| p.dir == dir).map(|p| p.diff(&fingerprint));
-    Ok(Listing { entries, sort, fingerprint, diff })
+    Ok(Listing { entries, sort, fingerprint, diff, notes: Vec::new(), by_hand: Vec::new() })
 }
 
 /// Freeing 100k entries takes milliseconds: big listings are dropped on a
@@ -386,6 +425,8 @@ impl Tab {
             entries: Vec::new(),
             visible: Vec::new(),
             error: None,
+            notes: Vec::new(),
+            by_hand: Vec::new(),
             loading: None,
             sort_hint: Sort::default(),
             fingerprint: None,
@@ -402,6 +443,7 @@ impl Tab {
             select_after_load: Vec::new(),
             rename_after_load: None,
             watcher: None,
+            slow: Arc::new(AtomicBool::new(false)),
             dirty: Arc::new(AtomicBool::new(false)),
             dirty_since: None,
             band: None,
@@ -432,6 +474,11 @@ impl Tab {
     /// shares don't freeze the window), and watch it for changes.
     pub fn reload(&mut self, ctx: &egui::Context) {
         self.search = None;
+        if let Location::Shelf(s) = &self.loc {
+            let s = s.clone();
+            self.reload_shelf(s, ctx);
+            return;
+        }
         let Some(dir) = self.loc.folder().map(Path::to_path_buf) else {
             self.loading = None;
             drop_off_thread(std::mem::take(&mut self.entries));
@@ -459,10 +506,32 @@ impl Tab {
             }
         });
         self.loading = Some(rx);
-        self.watch(&dir, ctx);
+        self.watch(&[dir], ctx);
     }
 
-    fn watch(&mut self, dir: &Path, ctx: &egui::Context) {
+    fn reload_shelf(&mut self, s: Shelf, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let (c, dirty, slow) = (ctx.clone(), self.dirty.clone(), self.slow.clone());
+        // Once only: a folder that always takes long mustn't read again and again.
+        let patience = if slow.swap(false, Ordering::Relaxed) { std::time::Duration::from_secs(60) } else { crate::shelf::PATIENCE };
+        let (sort, prev) = (self.sort_hint, self.fingerprint.clone());
+        let late = {
+            let c = ctx.clone();
+            move || {
+                slow.store(true, Ordering::Relaxed);
+                dirty.store(true, Ordering::Relaxed);
+                c.request_repaint();
+            }
+        };
+        self.watch(&s.folders, ctx);
+        std::thread::spawn(move || {
+            let _ = tx.send(Ok(crate::shelf::read(&s, sort, prev.as_deref(), patience, late)));
+            c.request_repaint();
+        });
+        self.loading = Some(rx);
+    }
+
+    fn watch(&mut self, dirs: &[PathBuf], ctx: &egui::Context) {
         use notify::Watcher;
         let dirty = self.dirty.clone();
         let c = ctx.clone();
@@ -474,7 +543,11 @@ impl Tab {
                 }
             }
         });
-        self.watcher = w.ok().and_then(|mut w| w.watch(dir, notify::RecursiveMode::NonRecursive).ok().map(|_| w));
+        // A shelf watches all of its folders; one that's gone doesn't stop the others.
+        self.watcher = w.ok().and_then(|mut w| {
+            let n = dirs.iter().filter(|d| w.watch(d, notify::RecursiveMode::NonRecursive).is_ok()).count();
+            (n > 0).then_some(w)
+        });
     }
 
     /// Pick up a finished listing, and reload after the folder changed
@@ -504,6 +577,8 @@ impl Tab {
                         drop_off_thread(std::mem::replace(&mut self.entries, v));
                         self.fingerprint = Some(l.fingerprint);
                         self.error = None;
+                        self.notes = l.notes;
+                        self.by_hand = l.by_hand;
                     }
                     Err(e) => {
                         drop_off_thread(std::mem::take(&mut self.entries));
@@ -675,12 +750,35 @@ impl Tab {
         }
     }
 
+    /// A shelf was changed (or deleted: None): everywhere this tab has it.
+    /// True when it's what the tab shows.
+    pub fn shelf_changed(&mut self, id: u64, now: Option<&Shelf>) -> bool {
+        let is = |l: &Location| l.shelf().is_some_and(|s| s.id == id);
+        for list in [&mut self.back, &mut self.forward] {
+            match now {
+                Some(s) => list.iter_mut().filter(|l| is(l)).for_each(|l| *l = Location::Shelf(s.clone())),
+                None => list.retain(|l| !is(l)),
+            }
+        }
+        let here = is(&self.loc);
+        if here {
+            self.loc = now.map_or(Location::Computer, |s| Location::Shelf(s.clone()));
+            if let (Some(s), Some(f)) = (now, &self.lib_folder) {
+                if !s.holds(f) {
+                    self.lib_folder = None;
+                }
+            }
+        }
+        here
+    }
+
     pub fn go_up(&mut self, ctx: &egui::Context) {
         match &self.loc {
             Location::Folder(p) => match p.parent() {
                 Some(parent) => self.go(Location::Folder(parent.to_path_buf()), ctx),
                 None => self.go(Location::Computer, ctx),
             },
+            Location::Shelf(_) => self.go(Location::Computer, ctx),
             Location::Computer => {}
         }
     }
@@ -695,6 +793,9 @@ impl Tab {
         self.fingerprint = None;
         self.visible.clear();
         self.changes.clear();
+        self.notes.clear();
+        self.by_hand.clear();
+        self.lib_folder = None;
         self.scroll_to = Some(0);
         if let (Some(from), Some(here)) = (came_from, self.loc.folder()) {
             if from.parent() == Some(here) {
@@ -869,16 +970,20 @@ impl Tab {
     pub fn start_search(&mut self, query: String, m: crate::search::Matcher, everywhere: bool, ctx: &egui::Context, roots: &[PathBuf]) {
         let here = self.loc.folder().map(Path::to_path_buf);
         let scope = if everywhere { None } else { here.clone() };
-        if scope.is_none() && roots.is_empty() {
+        if scope.is_none() && roots.is_empty() && (everywhere || self.loc.shelf().is_none()) {
             return;
         }
-        let scope_all = scope.is_none();
+        let shelf = self.loc.shelf().filter(|_| !everywhere).cloned();
+        let scope_all = scope.is_none() && shelf.is_none();
         // Results always show in the file list: a search typed while the
         // space screen or the tree map is up mustn't stay hidden under it.
         self.view = TabView::Files;
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let p = crate::search::start_with(m, scope, roots, tx, cancel.clone(), ctx.clone());
+        let p = match &shelf {
+            Some(s) => crate::search::start_shelf(m, s.search_roots(), &self.by_hand, tx, cancel.clone(), ctx.clone()),
+            None => crate::search::start_with(m, scope, roots, tx, cancel.clone(), ctx.clone()),
+        };
         // A folder still being read mustn't land on top of the results.
         self.loading = None;
         drop_off_thread(std::mem::take(&mut self.entries));

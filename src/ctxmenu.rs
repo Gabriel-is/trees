@@ -17,6 +17,7 @@ pub enum Item {
     OpenWith,
     AskClaude,
     Tags,
+    Shelf,
     TreeMap,
     Subtree,
     Analyze,
@@ -53,13 +54,14 @@ pub enum Group {
 
 impl Item {
     /// The default order.
-    pub const ALL: [Item; 23] = [
+    pub const ALL: [Item; 24] = [
         Item::Open,
         Item::OpenNewTab,
         Item::OpenInScrub,
         Item::OpenWith,
         Item::AskClaude,
         Item::Tags,
+        Item::Shelf,
         Item::TreeMap,
         Item::Subtree,
         Item::Analyze,
@@ -87,6 +89,7 @@ impl Item {
             Item::OpenWith => "open_with",
             Item::AskClaude => "ask_claude",
             Item::Tags => "tags",
+            Item::Shelf => "shelf",
             Item::TreeMap => "tree_map",
             Item::Subtree => "subtree",
             Item::Analyze => "analyze",
@@ -119,6 +122,7 @@ impl Item {
             Item::OpenWith => "Open with…",
             Item::AskClaude => "Ask Claude about this",
             Item::Tags => "Tags…",
+            Item::Shelf => "Put on shelf",
             Item::TreeMap => "Tree map",
             Item::Subtree => "Open whole subtree",
             Item::Analyze => "Analyze (what's using space)",
@@ -158,7 +162,7 @@ impl Item {
     pub fn group(self) -> Group {
         match self {
             Item::Open | Item::OpenNewTab | Item::OpenInScrub | Item::OpenWith => Group::Open,
-            Item::AskClaude | Item::Tags | Item::TreeMap | Item::Subtree | Item::Analyze | Item::Compress => Group::Trees,
+            Item::AskClaude | Item::Tags | Item::Shelf | Item::TreeMap | Item::Subtree | Item::Analyze | Item::Compress => Group::Trees,
             Item::ShareLink | Item::SendTo => Group::Share,
             Item::Terminal | Item::Pin => Group::Folder,
             Item::Cut | Item::Copy | Item::CopyPath => Group::Clipboard,
@@ -178,7 +182,7 @@ impl Item {
             return false;
         }
         match self {
-            Item::Open | Item::AskClaude | Item::Tags | Item::Compress | Item::Cut | Item::Copy | Item::CopyPath | Item::Rename | Item::Recycle | Item::DeleteForever | Item::Info => true,
+            Item::Open | Item::AskClaude | Item::Tags | Item::Shelf | Item::Compress | Item::Cut | Item::Copy | Item::CopyPath | Item::Rename | Item::Recycle | Item::DeleteForever | Item::Info => true,
             Item::OpenNewTab | Item::Terminal | Item::Pin => c.first_dir,
             Item::OpenInScrub => c.first_video && c.scrub,
             Item::OpenWith => c.windows && c.n == 1 && !c.first_dir,

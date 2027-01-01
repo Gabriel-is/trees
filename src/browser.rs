@@ -51,7 +51,10 @@ impl App {
             } else if !tab.filter.is_empty() {
                 ("No matches", format!("Nothing here matches \"{}\".", tab.filter))
             } else {
-                ("This folder is empty", String::new())
+                match &tab.loc {
+                    Location::Shelf(_) => ("Nothing on this shelf", if tab.notes.is_empty() { "Right-click a file or folder and choose Put on shelf, or drag it here in the sidebar.".to_string() } else { tab.notes.join("\n") }),
+                    _ => ("This folder is empty", String::new()),
+                }
             };
             let r = ui.interact(ui.max_rect(), egui::Id::new("empty-bg"), Sense::click());
             if r.secondary_clicked() {
@@ -69,6 +72,8 @@ impl App {
         }
         if self.tab_ref().search.as_ref().is_some_and(|s| s.listing) {
             self.library_bar(ui);
+        } else if self.tab_ref().loc.shelf().is_some() && self.tab_ref().search.is_none() {
+            self.shelf_bar(ui);
         }
         match self.settings.view {
             ViewMode::Grid => self.grid_view(ui, ctx),
@@ -444,6 +449,12 @@ impl App {
             p.rect_filled(lr, CornerRadius::same(4), th.card);
             p.text(lr.center(), Align2::CENTER_CENTER, "↗", FontId::proportional(11.0), th.accent);
         }
+        if let Some(from) = self.shelf_source(&e.path) {
+            let g = ui.painter().layout_no_wrap(truncate(&from, 18), FontId::proportional(11.0), Color32::WHITE);
+            let lr = Rect::from_min_size(tr.min + vec2(4.0, 4.0), g.size() + vec2(10.0, 3.0));
+            p.rect_filled(lr, CornerRadius::same(4), Color32::from_black_alpha(170));
+            p.galley(lr.min + vec2(5.0, 1.5), g, Color32::WHITE);
+        }
         // Name, or the rename box.
         let nr = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + thumb_h + 4.0), vec2(r.width() - 8.0, NAME_H - 4.0));
         let renaming = self.tab_ref().rename.as_ref().is_some_and(|x| x.path == e.path);
@@ -743,6 +754,16 @@ impl App {
                             } else {
                                 let name = display_name(&e, self.settings.show_extensions);
                                 let tr = Rect::from_min_max(cr.min + vec2(26.0, 0.0), cr.max);
+                                let mut tr = tr;
+                                if let Some(from) = self.shelf_source(&e.path) {
+                                    // On the right of the column, if the name leaves room.
+                                    let g = ui.painter().layout_no_wrap(truncate(&from, 18), FontId::proportional(11.5), th.text_faint);
+                                    let at = tr.right() - g.size().x - 10.0;
+                                    if at > tr.left() + 120.0 {
+                                        cp.galley(pos2(at, tr.center().y - g.size().y / 2.0), g, th.text_faint);
+                                        tr.max.x = at - 4.0;
+                                    }
+                                }
                                 fit_text(&cp, tr, &name, Align2::LEFT_CENTER, 13.0, col);
                             }
                         }
@@ -1249,6 +1270,10 @@ impl App {
         let mut close = false;
         let mut out: Vec<Action> = Vec::new();
         let dir = self.tab_ref().loc.folder().map(Path::to_path_buf);
+        // On a shelf: its save folder.
+        let into = self.tab_ref().loc.target().map(Path::to_path_buf);
+        let on_shelf = self.tab_ref().loc.shelf().cloned();
+        let shelves: Vec<(u64, String)> = self.settings.shelves.iter().map(|s| (s.id, s.name.clone())).collect();
         let first = paths.first().cloned();
         let c = Ctx {
             n: paths.len(),
@@ -1298,9 +1323,9 @@ impl App {
                                 close = true;
                             }
                         };
-                        pick(ui, "Paste", "Ctrl+V", has_clip.then_some(Action::Paste));
-                        pick(ui, "New folder", "Ctrl+Shift+N", dir.as_ref().map(|_| Action::NewFolder));
-                        pick(ui, "New text document", "", dir.as_ref().map(|_| Action::NewTextFile));
+                        pick(ui, "Paste", "Ctrl+V", into.as_ref().filter(|_| has_clip).map(|_| Action::Paste));
+                        pick(ui, "New folder", "Ctrl+Shift+N", into.as_ref().map(|_| Action::NewFolder));
+                        pick(ui, "New text document", "", into.as_ref().map(|_| Action::NewTextFile));
                         sep(ui);
                         pick(ui, "Open terminal here", "", dir.clone().map(Action::Terminal));
                         pick(ui, "What's using space here", "", dir.clone().map(Action::Analyze));
@@ -1340,6 +1365,31 @@ impl App {
                                     });
                                     let _ = resp;
                                 }
+                                Row::Item(Item::Shelf) => {
+                                    // Off this one, for what was put here by hand.
+                                    if let Some(s) = on_shelf.as_ref().filter(|s| paths.iter().any(|p| !p.parent().is_some_and(|d| s.holds(d)))) {
+                                        if row(ui, &format!("Take off {}", truncate(&s.name, 24)), "", th.text, true) {
+                                            out.push(Action::TakeOffShelf { shelf: s.id, paths: paths.to_vec() });
+                                            close = true;
+                                        }
+                                    }
+                                    let b = egui::Button::new(Item::Shelf.label()).shortcut_text(RichText::new("›").color(th.text_faint)).min_size(vec2(W, 26.0));
+                                    egui::menu::menu_custom_button(ui, b, |ui| {
+                                        egui::ScrollArea::vertical().max_height((max_h * 0.6).max(120.0)).show(ui, |ui| {
+                                            for (id, name) in shelves.iter().filter(|(id, _)| on_shelf.as_ref().is_none_or(|s| s.id != *id)) {
+                                                if ui.button(truncate(name, 32)).clicked() {
+                                                    out.push(Action::PutOnShelf { shelf: Some(*id), paths: paths.to_vec() });
+                                                    close = true;
+                                                }
+                                            }
+                                            if ui.button("New shelf").clicked() {
+                                                out.push(Action::PutOnShelf { shelf: None, paths: paths.to_vec() });
+                                                close = true;
+                                            }
+                                        });
+                                        sub_rect = Some(ui.min_rect().expand(8.0));
+                                    });
+                                }
                                 Row::Item(i) => {
                                     let label = match i {
                                         Item::Pin if pinned_here => "Unpin from sidebar",
@@ -1368,7 +1418,7 @@ impl App {
                                             Item::Analyze => Action::Analyze(f),
                                             Item::Compress => Action::Compress(paths.to_vec()),
                                             Item::ShareLink => Action::ShareLink(f),
-                                            Item::SendTo => continue,
+                                            Item::SendTo | Item::Shelf => continue,
                                             Item::Terminal => Action::Terminal(f),
                                             Item::Pin if pinned_here => Action::Unpin(f),
                                             Item::Pin => Action::Pin(f),
