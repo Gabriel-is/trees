@@ -256,7 +256,6 @@ pub struct App {
     /// Updater bookkeeping: when to look again, whether a check ran this run,
     /// and the last phase shown (so manual results toast once).
     pub update_next: f64,
-    pub update_checked: bool,
     pub update_seen: crate::update::Phase,
     /// A group being renamed: (index, text).
     pub group_edit: Option<(usize, String)>,
@@ -445,7 +444,6 @@ impl App {
             address_edit: None,
             focus_search: false,
             update_next: 5.0,
-            update_checked: false,
             update_seen: crate::update::Phase::Idle,
             group_edit: None,
             shelf_edit: None,
@@ -707,6 +705,9 @@ impl App {
             }
         }
         self.poll_shelf_puts(ctx);
+        while let Some(e) = crate::saver::failed() {
+            self.toast(e);
+        }
         self.poll_update(ctx);
         let (sort, hidden, now) = (self.settings.sort, self.settings.show_hidden, self.now);
         self.mind_watchers(ctx);
@@ -886,10 +887,7 @@ impl App {
         use crate::update::{self, Phase};
         if self.now >= self.update_next {
             self.update_next = self.now + 60.0;
-            if update::check_due(update::unix_now(), update::load_saved().last_check, self.update_checked) {
-                self.update_checked = true;
-                update::start_check(self.settings.update_prerelease, self.settings.auto_update, false, ctx.clone());
-            }
+            update::check_if_due(self.settings.update_prerelease, self.settings.auto_update, ctx.clone());
         }
         let st = update::state();
         if st.phase != self.update_seen {
@@ -2876,6 +2874,8 @@ impl eframe::App for App {
         self.settings.save();
         self.feedback.save();
         crate::share::shutdown();
+        self.agent.layout.finish();
+        crate::saver::finish();
         // A ready update installs now (a helper waits for trees to exit).
         crate::update::on_exit(self.settings.auto_update);
         // Players' GL objects go with the context; drop mpv cleanly.
