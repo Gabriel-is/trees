@@ -265,8 +265,10 @@ struct Ctx<'a> {
     job: &'a ScanJob,
     acc: Mutex<Acc>,
     now: i64,
-    /// Hard links seen (Unix): counted once.
-    inodes: Mutex<HashSet<(u64, u64)>>,
+    /// Files with more names (hard links) seen so far: counted once.
+    shared: Mutex<HashSet<(u64, u64)>>,
+    /// Whether to look for them.
+    names: bool,
     prev: Option<&'a HashMap<PathBuf, DirRec>>,
     index: Mutex<HashMap<PathBuf, DirRec>>,
     unsure: AtomicU64,
@@ -290,23 +292,9 @@ fn secs(t: std::io::Result<SystemTime>) -> Option<i64> {
     t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64)
 }
 
-/// Bytes a file really takes on disk. Unix: allocated blocks (sparse files
-/// and hard links stop over-counting). Windows: its length, or less for a
-/// file that's sparse or compressed. None: it is, but Windows didn't say.
-#[cfg(unix)]
-fn disk_bytes(ctx: &Ctx, _path: &Path, md: &fs::Metadata) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    if md.nlink() > 1 && !ctx.inodes.lock().unwrap().insert((md.dev(), md.ino())) {
-        return Some(0);
-    }
-    Some(md.blocks() * 512)
-}
-#[cfg(not(unix))]
-fn disk_bytes(_ctx: &Ctx, path: &Path, md: &fs::Metadata) -> Option<u64> {
-    raw_bytes(path, md)
-}
-
-/// `disk_bytes` without the hard-link bookkeeping, to check a remembered size.
+/// Bytes a file really takes on disk. Unix: allocated blocks. Windows: its
+/// length, or less for a file that's sparse or compressed. None: it is, but
+/// Windows didn't say.
 #[cfg(unix)]
 fn raw_bytes(_path: &Path, md: &fs::Metadata) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
@@ -342,6 +330,57 @@ fn raw_bytes(path: &Path, md: &fs::Metadata) -> Option<u64> {
 #[cfg(not(any(unix, windows)))]
 fn raw_bytes(_path: &Path, md: &fs::Metadata) -> Option<u64> {
     Some(md.len())
+}
+
+/// What a file is on its disk, if it has more than one name there (hard
+/// links). Windows tells it only for an open file: opened without the right
+/// to read, which never gets in anyone's way.
+#[cfg(windows)]
+fn shared_id(path: &Path, md: &fs::Metadata) -> Option<(u64, u64)> {
+    if md.len() < NAMES_FROM {
+        return None;
+    }
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    let f = fs::OpenOptions::new().access_mode(0).custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0).open(path).ok()?;
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle and the struct outlive the call.
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.ok()?;
+    (i.nNumberOfLinks > 1).then(|| (i.dwVolumeSerialNumber as u64, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64))
+}
+#[cfg(unix)]
+fn shared_id(_path: &Path, md: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    (md.nlink() > 1).then(|| (md.dev(), md.ino()))
+}
+#[cfg(not(any(unix, windows)))]
+fn shared_id(_path: &Path, _md: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// Asking takes a while for many files. On a Windows disk with 1.5 million,
+/// the sixth from this size on had 98% of what was counted again.
+#[cfg(windows)]
+const NAMES_FROM: u64 = 64 << 10;
+
+/// Not over the network: each question would go there and back.
+fn tells_names(root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let Ok(whole) = std::path::absolute(root) else { return false };
+        let Some(Component::Prefix(p)) = whole.components().next() else { return false };
+        let (Prefix::Disk(d) | Prefix::VerbatimDisk(d)) = p.kind() else { return false };
+        const DRIVE_REMOTE: u32 = 4;
+        // SAFETY: a null-terminated string that outlives the call.
+        unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&windows::core::HSTRING::from(format!("{}:\\", d as char))) != DRIVE_REMOTE }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        true
+    }
 }
 
 /// A whole path as Windows takes it at any length, on a drive or a shared folder.
@@ -676,7 +715,15 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
         if crate::fileops::is_cloud_only(&md) {
             continue; // cloud-only files take no space here
         }
-        let took = disk_bytes(ctx, &p, &md);
+        let mut took = raw_bytes(&p, &md);
+        if let Some(id) = if ctx.names { shared_id(&p, &md) } else { None } {
+            // Which name counts is open, and the others may go: the next scan
+            // needs all of them again.
+            rec.mtime = 0;
+            if !ctx.shared.lock().unwrap().insert(id) {
+                took = Some(0);
+            }
+        }
         let size = took.unwrap_or(md.len());
         if took.is_none() {
             ctx.unsure.fetch_add(1, Ordering::Relaxed);
@@ -865,7 +912,8 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
         job,
         acc: Mutex::new(Acc::default()),
         now: started,
-        inodes: Mutex::new(HashSet::new()),
+        shared: Mutex::new(HashSet::new()),
+        names: tells_names(root),
         prev: job.prev.get().map(|p| &p.index),
         index: Mutex::new(HashMap::new()),
         unsure: AtomicU64::new(0),
@@ -987,6 +1035,48 @@ mod tests {
     fn write(p: &Path, n: usize) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, vec![1u8; n]).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_two_names_counts_once() {
+        let d = std::env::temp_dir().join(format!("trees-names-{}", std::process::id()));
+        for gone in ["a/one.bin", "b/two.bin"] {
+            let _ = fs::remove_dir_all(&d);
+            for f in ["a", "b", "c"] {
+                fs::create_dir_all(d.join(f)).unwrap();
+            }
+            let bytes = |n: usize| (0..n).map(|i| (i * 7 % 251) as u8).collect::<Vec<_>>();
+            fs::write(d.join("a/one.bin"), bytes(1 << 20)).unwrap();
+            fs::hard_link(d.join("a/one.bin"), d.join("b/two.bin")).unwrap();
+            fs::write(d.join("c/alike.bin"), bytes(1 << 20)).unwrap();
+            let a = run(&job_from(&d, None)).unwrap();
+            assert_eq!((a.tree.size, a.tree.files), (2 << 20, 3));
+            assert_eq!(a.analysis.cats.values().map(|c| c.0).sum::<u64>(), 2 << 20);
+            // Nothing changed: the same again.
+            let b = run(&job_from(&d, Some(a))).unwrap();
+            assert_eq!((b.tree.size, b.reused), (2 << 20, 2), "only what has no such file is taken over");
+            // One name goes, the file stays.
+            fs::remove_file(d.join(gone)).unwrap();
+            let c = run(&job_from(&d, Some(b))).unwrap();
+            assert_eq!((c.tree.size, c.tree.files), (2 << 20, 2), "{gone}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn small_files_and_shared_folders_arent_asked_for_names() {
+        let d = std::env::temp_dir().join(format!("trees-names-small-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        for (n, shared) in [(65_535, false), (65_536, true)] {
+            fs::write(d.join("a"), vec![1; n]).unwrap();
+            let _ = fs::remove_file(d.join("b"));
+            fs::hard_link(d.join("a"), d.join("b")).unwrap();
+            assert_eq!(shared_id(&d.join("a"), &fs::metadata(d.join("a")).unwrap()).is_some(), shared, "{n}");
+        }
+        assert!(tells_names(&d) && !tells_names(Path::new(r"\\server\share\x")));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

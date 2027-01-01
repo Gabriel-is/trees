@@ -117,7 +117,7 @@ fn cache_file(root: &Path) -> PathBuf {
 }
 
 /// Bump when ScanResult changes shape; older files are ignored.
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 
 pub fn save_scan(r: &ScanResult) -> std::io::Result<()> {
     // One at a time: two of the same folder would write the same temporary file.
@@ -552,7 +552,7 @@ Shift+click reads everything again.");
                         copied = Some(agentcopy::copy(ui.ctx(), &agentcopy::space_summary(r), w));
                     }
                     let how = if r.reused > 0 {
-                        format!("updated {} in {:.1} s: {} of {} folders changed", ago(r.started), r.seconds, r.read, r.read + r.reused)
+                        format!("updated {} in {:.1} s: {} of {} folders read again", ago(r.started), r.seconds, r.read, r.read + r.reused)
                     } else {
                         format!("scanned {} in {:.1} s", ago(r.started), r.seconds)
                     };
