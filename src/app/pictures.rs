@@ -80,6 +80,8 @@ pub(super) struct PictureUi {
     saving: Option<Receiver<Result<Saved, String>>>,
     /// What the last save did, for agents.
     last: Option<Result<PathBuf, String>>,
+    /// Its text came out softer than it showed.
+    soft: bool,
     /// What the person already has in a copy.
     kept: Option<Edit>,
     leaving: Option<Leave>,
@@ -284,6 +286,8 @@ struct Saved {
     by_agent: bool,
     /// What didn't come along to the changed file.
     note: Option<&'static str>,
+    /// `Edit::soft_text`
+    soft: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -382,6 +386,7 @@ impl PictureUi {
             pan: egui::Vec2::ZERO,
             saving: None,
             last: None,
+            soft: false,
             kept: None,
             leaving: None,
         }
@@ -508,7 +513,7 @@ impl PictureUi {
         let (opened, edit, path, was, c) = (opened.clone(), self.history.now().clone(), self.path.clone(), self.stamp, ctx.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &crate::labels::db_path()).map(|(at, note)| Saved { by_agent, stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, edit, note });
+            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &crate::labels::db_path()).map(|(at, note)| Saved { by_agent, stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, soft: edit.soft_text(opened.pixels.dimensions()), edit, note });
             let _ = tx.send(r.map_err(|e| format!("{e:#}")));
             c.request_repaint();
         });
@@ -704,6 +709,7 @@ impl App {
             Ok(s) => {
                 let over = s.stamp.is_some();
                 p.last = Some(Ok(s.at.clone()));
+                p.soft = s.soft;
                 if over {
                     p.saved = s.edit;
                     p.stamp = s.stamp;
@@ -716,6 +722,9 @@ impl App {
                 self.toast(if over { format!("Saved {name}. The one before is in the Recycle Bin.") } else { format!("Saved a copy: {name}") });
                 if let Some(n) = s.note {
                     self.toast(n);
+                }
+                if s.soft {
+                    self.toast("The very big text in it is a little softer than it looks here.");
                 }
                 // Asks again if there's still something to lose.
                 if let Some(how) = leaving {
@@ -1047,7 +1056,7 @@ impl App {
             "path": p.path, "opening": p.opening.is_some(), "error": p.error, "width": w, "height": h,
             "color": SLIDERS.iter().map(|s| (s.id().to_string(), p.history.now().tone.get(*s).into())).filter(|(_, v): &(String, serde_json::Value)| v.as_f64() != Some(0.0)).collect::<serde_json::Map<_, _>>(),
             "layers": drawing::listed(p.history.now()), "adding_picture": p.draw.adding.is_some(),
-            "unsaved_changes": p.changed(), "last_saved": p.last.as_ref().and_then(|l| l.as_ref().ok()), "save_error": p.last.as_ref().and_then(|l| l.as_ref().err()), "can_undo": p.history.can_undo(), "can_redo": p.history.can_redo(), "saving": p.saving.is_some(),
+            "unsaved_changes": p.changed(), "last_saved": p.last.as_ref().and_then(|l| l.as_ref().ok()), "saved_text_is_softer": p.soft && matches!(p.last, Some(Ok(_))), "save_error": p.last.as_ref().and_then(|l| l.as_ref().err()), "can_undo": p.history.can_undo(), "can_redo": p.history.can_redo(), "saving": p.saving.is_some(),
         })
     }
 
