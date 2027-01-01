@@ -1000,6 +1000,11 @@ impl App {
                     self.toast(format!("{} isn't there right now (drive unplugged or server asleep?).", p.display()));
                     return;
                 }
+                // Looking for a folder on a drive that's off would hold the window up too.
+                if let Some(d) = self.drives.iter().find(|d| d.reach == shell::Reach::Away && p.starts_with(&d.mount)) {
+                    self.toast(format!("{} isn't answering right now (is the other computer off or asleep?).", d.label));
+                    return;
+                }
                 if p.is_dir() {
                     self.tab().view = TabView::Files;
                     self.tab().go(Location::Folder(p.clone()), ctx);
