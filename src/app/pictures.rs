@@ -287,7 +287,7 @@ struct Saved {
     stamp: Option<(u64, std::time::SystemTime)>,
     by_agent: bool,
     /// What didn't come along to the changed file.
-    notes: Vec<&'static str>,
+    notes: Vec<String>,
     /// `Edit::soft_text`
     soft: bool,
 }
@@ -494,7 +494,7 @@ impl PictureUi {
         let over = s.stamp.is_some();
         let name = s.at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut told = vec![if over { format!("Saved {name}. The one before is in the Recycle Bin.") } else { format!("Saved a copy: {name}") }];
-        told.extend(s.notes.into_iter().map(String::from));
+        told.extend(s.notes);
         if s.soft {
             told.push("The very big text in it is a little softer than it looks here.".into());
         }
@@ -555,7 +555,7 @@ impl PictureUi {
     }
 }
 
-fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>, labels: &Path) -> anyhow::Result<(PathBuf, Vec<&'static str>)> {
+fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>, labels: &Path) -> anyhow::Result<(PathBuf, Vec<String>)> {
     let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no folder to save in"))?;
     anyhow::ensure!(copy || format.keeps_see_through() || opened.pixels.pixels().all(|p| p[3] == 255), "its see-through parts would turn white. Save a PNG copy instead");
     let bytes = picture::encode(opened, edit, format, !copy)?;
@@ -580,9 +580,9 @@ fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, 
             Err(_) => Some("Its tags couldn't be moved to the changed picture."),
         }
     });
-    let details = (!opened.keeps_details(format)).then_some("Its camera details (date, place) couldn't be kept.");
-    let words = opened.words.then_some("A caption, keywords or stars written into the file itself weren't kept.");
-    Ok((path.to_path_buf(), [labels, details, words].into_iter().flatten().collect()))
+    let mut told: Vec<String> = labels.map(String::from).into_iter().collect();
+    told.extend(opened.after_saving(edit, format));
+    Ok((path.to_path_buf(), told))
 }
 
 /// Keeps a crop inside the picture, and in the shape asked for. `shape`:
@@ -1213,7 +1213,7 @@ mod tests {
         let pic = picture::decode(&picture::read(&path).unwrap()).unwrap();
         for (copy, kept) in [(true, false), (false, true)] {
             let (at, told) = write(&pic, &Edit::default(), &path, Format::Png, copy, stamp(&path), &db).unwrap();
-            assert!(told.is_empty());
+            assert_eq!(told.len(), !copy as usize, "the maker's notes: {told:?}");
             let now = std::fs::read(at).unwrap();
             assert_eq!(now.windows(19).any(|w| w == b"2026:07:04 18:30:00"), kept, "copy: {copy}");
         }

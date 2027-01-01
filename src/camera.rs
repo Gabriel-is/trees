@@ -133,12 +133,49 @@ pub fn keep(exif: &[u8]) -> Option<Vec<u8>> {
     (out.len() <= MOST).then_some(out)
 }
 
-/// Whether someone wrote words or stars into the picture's XMP, which isn't
-/// taken over. Cameras write "no stars" themselves.
-pub fn has_words(xmp: &[u8]) -> bool {
-    let x = String::from_utf8_lossy(xmp);
-    let stars = x.split("xmp:Rating").skip(1).any(|r| r.trim_start_matches(['=', '"', '\'', '>', ' ']).starts_with(['1', '2', '3', '4', '5']));
-    stars || x.contains("<dc:subject") || x.contains("<dc:description")
+/// Whether a kept block says where the picture was taken.
+pub fn has_place(kept: &[u8]) -> bool {
+    Tiff::open(kept).and_then(|t| t.below(t.u32(4)? as usize, PLACE_AT)).is_some()
+}
+
+pub const DETAILS: &str = "its camera details (date, place)";
+
+/// What a picture's file holds that isn't taken over when it's saved over.
+pub fn left_out(file: &[u8], exif: Option<&[u8]>, xmp: Option<&[u8]>) -> Vec<&'static str> {
+    const MAKERS_NOTES: u16 = 0x927C;
+    let notes = |t: Tiff| t.below(t.below(t.u32(4)? as usize, TAKEN_AT)?, MAKERS_NOTES);
+    let x = String::from_utf8_lossy(xmp.unwrap_or_default());
+    let set = |name: &str| x.split(name).skip(1).any(|r| r.trim_start_matches(['=', '"', '\'', '>', ' ']).starts_with(['1', '2', '3', '4', '5']));
+    // Cameras write "no stars" themselves.
+    let words = set("xmp:Rating") || x.contains("<dc:subject") || x.contains("<dc:description") || png_words(file);
+    [
+        (exif.is_some_and(|e| keep(e).is_none()), DETAILS),
+        (exif.and_then(Tiff::open).and_then(notes).is_some(), "the camera maker's own notes"),
+        (words, "a caption, keywords or stars written into it"),
+        (set("MotionPhoto") || set("MicroVideo"), "its motion clip"),
+        (x.contains("hdrgm:") || x.contains("HDRGainMap"), "its extra HDR brightness"),
+    ]
+    .into_iter()
+    .filter_map(|(is, what)| is.then_some(what))
+    .collect()
+}
+
+/// Text in a PNG that somebody may miss. Most programs sign theirs, and those
+/// don't count.
+fn png_words(file: &[u8]) -> bool {
+    let Some(mut rest) = file.strip_prefix(b"\x89PNG\r\n\x1a\n") else { return false };
+    while let Some((len, kind)) = rest.get(..4).zip(rest.get(4..8)) {
+        let len = u32::from_be_bytes(len.try_into().unwrap()) as usize;
+        let Some(body) = len.checked_add(8).and_then(|end| rest.get(8..end)) else { return false };
+        if [b"tEXt", b"zTXt", b"iTXt"].iter().any(|k| kind == *k) {
+            let name = body.split(|b| *b == 0).next().unwrap_or_default();
+            if ["title", "author", "description", "comment", "copyright", "parameters", "prompt", "workflow"].iter().any(|n| name.eq_ignore_ascii_case(n.as_bytes())) {
+                return true;
+            }
+        }
+        rest = rest.get(len + 12..).unwrap_or_default();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -226,17 +263,48 @@ pub mod tests {
     }
 
     #[test]
-    fn only_words_and_stars_someone_gave_count() {
-        for (xmp, is) in [
-            (r#"<x xmp:Rating="0" xmp:CreateDate="2026"/>"#, false),
-            ("<xmp:Rating>0</xmp:Rating>", false),
-            (r#"<x xmp:Rating="4"/>"#, true),
-            ("<xmp:Rating>5</xmp:Rating>", true),
-            ("<dc:subject><rdf:Bag><rdf:li>trip", true),
-            ("<dc:description><rdf:Alt>", true),
-            ("", false),
+    fn what_is_left_out_is_named() {
+        let of = |xmp: &str| left_out(b"", None, Some(xmp.as_bytes()));
+        let (words, clip, hdr) = ("a caption, keywords or stars written into it", "its motion clip", "its extra HDR brightness");
+        for (xmp, want) in [
+            ("", vec![]),
+            (r#"<x xmp:Rating="0" xmp:CreateDate="2026"/>"#, vec![]),
+            ("<xmp:Rating>0</xmp:Rating>", vec![]),
+            (r#"<x xmp:Rating="4"/>"#, vec![words]),
+            ("<xmp:Rating>5</xmp:Rating>", vec![words]),
+            ("<dc:subject><rdf:Bag><rdf:li>trip", vec![words]),
+            ("<dc:description><rdf:Alt>", vec![words]),
+            (r#"<x GCamera:MotionPhoto="0"/>"#, vec![]),
+            (r#"<x GCamera:MotionPhoto="1"/>"#, vec![clip]),
+            (r#"<x GCamera:MicroVideo="1" hdrgm:Version="1.0"/>"#, vec![clip, hdr]),
+            ("<apdi:AuxiliaryImageType>urn:com:apple:photo:2020:aux:HDRGainMap", vec![hdr]),
         ] {
-            assert_eq!(has_words(xmp.as_bytes()), is, "{xmp}");
+            assert_eq!(of(xmp), want, "{xmp}");
         }
+        let phone = from_a_phone(true);
+        assert_eq!(left_out(b"", Some(&phone), None), ["the camera maker's own notes"]);
+        assert_eq!(left_out(b"", Some(&keep(&phone).unwrap()), None), [""; 0]);
+        assert_eq!(left_out(b"", Some(b"broken"), None), [DETAILS]);
+        assert!(has_place(&keep(&phone).unwrap()) && !has_place(b""));
+    }
+
+    #[test]
+    fn text_in_a_png_is_noticed() {
+        let png = |name: &[u8]| {
+            let mut f = b"\x89PNG\r\n\x1a\n".to_vec();
+            for (kind, body) in [(b"IHDR", &[0; 13][..]), (b"tEXt", &[name, b"\0words"].concat())] {
+                f.extend((body.len() as u32).to_be_bytes());
+                f.extend(kind);
+                f.extend(body);
+                f.extend([0; 4]);
+            }
+            f
+        };
+        for (name, is) in [("Comment", true), ("parameters", true), ("Software", false)] {
+            let f = png(name.as_bytes());
+            assert_eq!(png_words(&f), is, "{name}");
+            (0..f.len()).for_each(|n| { png_words(&f[..n]); });
+        }
+        assert!(!png_words(b"\x89PNG\r\n\x1a\n\xff\xff\xff\xfftEXt"));
     }
 }
