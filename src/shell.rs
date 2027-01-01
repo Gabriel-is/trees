@@ -436,10 +436,68 @@ pub struct Drive {
     pub total: u64,
     pub free: u64,
     pub removable: bool,
+    /// The shared folder a network drive leads to (`\\server\share`).
+    pub share: Option<String>,
+    /// Another network drive above it in the list on the same disk: its name.
+    /// Their space is one space, so it's shown there only.
+    pub same_as: Option<String>,
 }
 
-/// Drives worth showing: fixed and removable disks with a size; on Linux
-/// only real mounts (not /boot, snaps or system bind mounts).
+impl Drive {
+    /// How full it is, 0 to 1. None while a network drive hasn't said, and
+    /// when that's shown at another drive already.
+    pub fn used(&self) -> Option<f32> {
+        (self.total > 0 && self.same_as.is_none()).then(|| 1.0 - self.free as f32 / self.total as f32)
+    }
+
+    /// For lists of drives: a disk's space is given once.
+    pub fn space_text(&self) -> String {
+        match &self.same_as {
+            Some(other) => format!("Same disk as {other}"),
+            None => self.free_text(),
+        }
+    }
+
+    /// For one drive by itself.
+    pub fn free_text(&self) -> String {
+        if self.total == 0 {
+            return "Network drive, size not known".into();
+        }
+        format!("{} free of {}", crate::entries::human_size(self.free), crate::entries::human_size(self.total))
+    }
+}
+
+/// Where a search of the whole PC looks: not on network drives, where it
+/// would read every folder over the network.
+pub fn search_roots(drives: &[Drive]) -> Vec<PathBuf> {
+    drives.iter().filter(|d| d.share.is_none()).map(|d| d.mount.clone()).collect()
+}
+
+/// A network drive's name: the shared folder's, as `\\server\share` ends in.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn share_label(letter: &str, share: &str) -> String {
+    match share.trim_end_matches('\\').rsplit('\\').next() {
+        Some(name) if !name.is_empty() => format!("{name} ({letter})"),
+        _ => format!("Network drive ({letter})"),
+    }
+}
+
+/// Two shared folders of one computer are often on one disk, which then gets
+/// counted twice. Windows doesn't say so: it shows in the same size and the
+/// same free space (a little apart if something was written in between).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn mark_same_disk(v: &mut [Drive]) {
+    let server = |d: &Drive| d.share.as_ref().and_then(|s| s.trim_start_matches('\\').split('\\').next().map(str::to_lowercase)).filter(|s| !s.is_empty());
+    for i in 1..v.len() {
+        let (above, rest) = v.split_at_mut(i);
+        let d = &mut rest[0];
+        let twin = above.iter().find(|o| o.same_as.is_none() && d.total > 0 && o.total == d.total && o.free.abs_diff(d.free) <= d.total / 1000 && server(o).is_some() && server(o) == server(d));
+        d.same_as = twin.map(|o| o.label.clone());
+    }
+}
+
+/// Drives worth showing: fixed and removable disks with a size, and network
+/// drives; on Linux only real mounts (not /boot, snaps or system bind mounts).
 pub fn drives() -> Vec<Drive> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut v: Vec<Drive> = disks
@@ -461,9 +519,11 @@ pub fn drives() -> Vec<Drive> {
             } else {
                 m.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(ms)
             };
-            Drive { mount: m, label, total: d.total_space(), free: d.available_space(), removable: d.is_removable() }
+            Drive { mount: m, label, total: d.total_space(), free: d.available_space(), removable: d.is_removable(), share: None, same_as: None }
         })
         .collect();
+    #[cfg(windows)]
+    v.extend(win::network_drives());
     v.sort_by(|a, b| a.mount.cmp(&b.mount));
     v.dedup_by(|a, b| a.mount == b.mount);
     v
@@ -471,6 +531,75 @@ pub fn drives() -> Vec<Drive> {
 
 #[cfg(windows)]
 mod win {
+    /// Drive letters that lead to another computer. Only their size needs the
+    /// other computer, and one that's off answers after half a minute or
+    /// never: it's asked on a thread, and the list doesn't wait for it long.
+    pub fn network_drives() -> Vec<super::Drive> {
+        use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+        const DRIVE_REMOTE: u32 = 4;
+        let letters = unsafe { GetLogicalDrives() };
+        let mut v = Vec::new();
+        for i in (0..26u8).filter(|i| letters & (1 << i) != 0) {
+            let letter = format!("{}:", (b'A' + i) as char);
+            let root = format!("{letter}\\");
+            if unsafe { GetDriveTypeW(&HSTRING::from(&root)) } != DRIVE_REMOTE {
+                continue;
+            }
+            let mut buf = [0u16; 1024];
+            let mut n = buf.len() as u32;
+            let r = unsafe { WNetGetConnectionW(&HSTRING::from(&letter), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut n) };
+            let share = if r.is_ok() { String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]) } else { String::new() };
+            let (total, free) = sizes::of(&root);
+            v.push(super::Drive { label: super::share_label(&letter, &share), mount: PathBuf::from(root), total, free, removable: false, share: Some(share), same_as: None });
+        }
+        super::mark_same_disk(&mut v);
+        v
+    }
+
+    mod sizes {
+        use std::collections::HashMap;
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        #[derive(Default)]
+        struct Size {
+            known: (u64, u64),
+            asking: bool,
+            at: Option<Instant>,
+        }
+
+        static KNOWN: Mutex<Option<HashMap<String, Size>>> = Mutex::new(None);
+        static ANSWER: Condvar = Condvar::new();
+        /// The list is read every few seconds; the other computer isn't asked that often.
+        const AGAIN: Duration = Duration::from_secs(30);
+
+        /// Size and free space; zeros until the other computer has answered.
+        pub fn of(root: &str) -> (u64, u64) {
+            let mut g = KNOWN.lock().unwrap();
+            let s = g.get_or_insert_default().entry(root.to_string()).or_default();
+            let first = s.at.is_none();
+            if !s.asking && s.at.is_none_or(|t| t.elapsed() > AGAIN) {
+                s.asking = true;
+                let r = root.to_string();
+                std::thread::spawn(move || {
+                    let (mut total, mut free) = (0, 0);
+                    let ok = unsafe { GetDiskFreeSpaceExW(&HSTRING::from(&r), Some(&mut free), Some(&mut total), None) }.is_ok();
+                    let mut g = KNOWN.lock().unwrap();
+                    *g.get_or_insert_default().entry(r).or_default() = Size { known: if ok { (total, free) } else { (0, 0) }, asking: false, at: Some(Instant::now()) };
+                    ANSWER.notify_all();
+                });
+            }
+            if first {
+                g = ANSWER.wait_timeout_while(g, Duration::from_millis(300), |g| g.as_ref().is_some_and(|m| m[root].asking)).unwrap().0;
+            }
+            g.as_ref().map_or((0, 0), |m| m[root].known)
+        }
+    }
+
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
@@ -1129,5 +1258,46 @@ mod menu_tests {
         assert_eq!(seen.iter().filter(|(v, _)| v == "test.verb.pin").count(), 1);
         assert!(seen.iter().any(|(v, l)| v == "test.verb.pin" && l == "Pin me"));
         assert!(is_own_verb("SIFT") && is_own_verb("trees") && !is_own_verb("open"));
+    }
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+
+    #[test]
+    fn network_drives_show_but_arent_searched_by_default() {
+        let d = |mount: &str, total, free, share: Option<&str>| Drive { mount: mount.into(), label: String::new(), total, free, removable: false, share: share.map(Into::into), same_as: None };
+        let all = [d("C:/", 100, 25, None), d("Y:/", 0, 0, Some("x"))];
+        assert_eq!(search_roots(&all), [PathBuf::from("C:/")]);
+        assert_eq!((all[0].used(), all[1].used()), (Some(0.75), None), "unknown isn't full");
+        assert!(all[1].space_text().contains("not known"));
+        assert_eq!(share_label("Y:", r"\\nas\Photos"), "Photos (Y:)");
+        assert_eq!(share_label("Y:", ""), "Network drive (Y:)");
+    }
+
+    #[test]
+    fn two_shares_on_one_disk_show_its_space_once() {
+        let d = |l: &str, total, free, share: &str| Drive { mount: l.into(), label: l.into(), total, free, removable: false, share: Some(share.into()), same_as: None };
+        let mut v = [d("U", 9000, 400, r"\\nas\a"), d("V", 9000, 401, r"\\NAS\b"), d("W", 9000, 5000, r"\\nas\other-disk"), d("X", 9000, 400, r"\\pc\c"), d("Y", 9000, 402, r"\\nas\d"), d("Z", 0, 0, r"\\nas\asleep")];
+        mark_same_disk(&mut v);
+        let same: Vec<_> = v.iter().map(|d| d.same_as.as_deref()).collect();
+        assert_eq!(same, [None, Some("U"), None, None, Some("U"), None]);
+        assert_eq!((v[1].used(), v[1].space_text().as_str()), (None, "Same disk as U"));
+    }
+
+    /// Every letter Windows calls a network drive is in the list. Only says
+    /// something on a PC that has one.
+    #[cfg(windows)]
+    #[test]
+    fn every_network_letter_is_listed() {
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+        let listed = drives();
+        for c in b'A'..=b'Z' {
+            let root = format!("{}:\\", c as char);
+            if unsafe { GetDriveTypeW(&windows::core::HSTRING::from(&root)) } == 4 {
+                assert!(listed.iter().any(|d| d.mount == Path::new(&root) && d.share.is_some()), "{root}");
+            }
+        }
     }
 }

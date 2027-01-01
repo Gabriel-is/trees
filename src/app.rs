@@ -1283,7 +1283,7 @@ impl App {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
             Action::Library(kind) => {
-                let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
+                let roots = shell::search_roots(&self.drives);
                 let title = library_title(kind);
                 let mut t = Tab::new(Location::Computer).sorted_by(self.settings.sort);
                 t.start_library(kind, title, ctx, &roots);
@@ -2046,9 +2046,9 @@ impl App {
             }
             for d in self.drives.clone() {
                 let on = cur.folder() == Some(&d.mount);
-                let used = 1.0 - d.free as f32 / d.total.max(1) as f32;
-                let r = side_item(ui, &th, Icon::Drive, &d.label, on, Some(used));
-                let r = r.on_hover_text(format!("{}\n{} free of {}", d.label, human_size(d.free), human_size(d.total)));
+                let r = side_item(ui, &th, Icon::Drive, &d.label, on, d.used());
+                let share = d.share.as_ref().map(|s| format!("\n{s}")).unwrap_or_default();
+                let r = r.on_hover_text(format!("{}{share}\n{}", d.label, d.space_text()));
                 self.side_item_actions(&r, &d.mount);
             }
             ui.add_space(8.0);
@@ -2289,7 +2289,7 @@ impl App {
                 App::update_status(th, ui, &ui.ctx().clone());
                 if let Some(dir) = t.loc.folder() {
                     if let Some(d) = self.drives.iter().filter(|d| dir.starts_with(&d.mount)).max_by_key(|d| d.mount.as_os_str().len()) {
-                        ui.label(RichText::new(format!("{} free of {}", human_size(d.free), human_size(d.total))).color(th.text_faint).small());
+                        ui.label(RichText::new(d.free_text()).color(th.text_faint).small());
                     }
                 }
                 for j in self.jobs.clone() {

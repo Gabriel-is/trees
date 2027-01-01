@@ -408,7 +408,7 @@ impl App {
             let current = self.space.target.as_ref().map(|t| t.display().to_string()).unwrap_or_else(|| "Choose a drive".into());
             egui::ComboBox::from_id_salt("space-target").selected_text(truncate(&current, 48)).width(260.0).show_ui(ui, |ui| {
                 for d in self.drives.clone() {
-                    if ui.selectable_label(self.space.target.as_ref() == Some(&d.mount), format!("{}  ·  {} used", d.label, human_size(d.total - d.free))).clicked() {
+                    if ui.selectable_label(self.space.target.as_ref() == Some(&d.mount), format!("{}  ·  {}", d.label, if d.used().is_some() { format!("{} used", human_size(d.total - d.free)) } else { d.space_text() })).clicked() {
                         self.space.switch_to(d.mount.clone(), ui.ctx());
                     }
                 }
@@ -506,14 +506,20 @@ Shift+click reads everything again.");
             for d in self.drives.clone() {
                 let (rect, resp) = ui.allocate_exact_size(vec2(260.0, 120.0), Sense::click());
                 ui.painter().rect_filled(rect, CornerRadius::same(14), if resp.hovered() { th.hover } else { th.card });
-                let used = 1.0 - d.free as f32 / d.total.max(1) as f32;
+                let used = d.used().unwrap_or(0.0);
                 let c = rect.left_center() + vec2(52.0, 0.0);
                 donut(ui.painter(), c, 34.0, 10.0, used, if used > 0.9 { th.danger } else { th.accent }, th.line);
-                ui.painter().text(c, Align2::CENTER_CENTER, format!("{:.0}%", used * 100.0), FontId::proportional(13.0), th.text);
+                ui.painter().text(c, Align2::CENTER_CENTER, d.used().map_or(String::new(), |u| format!("{:.0}%", u * 100.0)), FontId::proportional(13.0), th.text);
                 let x = rect.left() + 104.0;
                 ui.painter().text(pos2(x, rect.top() + 36.0), Align2::LEFT_CENTER, truncate(&d.label, 20), FontId::proportional(14.5), th.text);
-                ui.painter().text(pos2(x, rect.top() + 60.0), Align2::LEFT_CENTER, format!("{} used", human_size(d.total - d.free)), FontId::proportional(12.5), th.text_weak);
-                ui.painter().text(pos2(x, rect.top() + 80.0), Align2::LEFT_CENTER, format!("{} free", human_size(d.free)), FontId::proportional(12.5), th.text_faint);
+                if d.used().is_some() {
+                    ui.painter().text(pos2(x, rect.top() + 60.0), Align2::LEFT_CENTER, format!("{} used", human_size(d.total - d.free)), FontId::proportional(12.5), th.text_weak);
+                    ui.painter().text(pos2(x, rect.top() + 80.0), Align2::LEFT_CENTER, format!("{} free", human_size(d.free)), FontId::proportional(12.5), th.text_faint);
+                } else {
+                    let at = Rect::from_min_max(pos2(x, rect.top() + 52.0), rect.max - vec2(8.0, 8.0));
+                    let g = ui.painter().layout(d.space_text(), FontId::proportional(12.5), th.text_weak, at.width());
+                    ui.painter().galley(at.min, g, th.text_weak);
+                }
                 if resp.clicked() {
                     self.space.switch_to(d.mount.clone(), ui.ctx());
                 }

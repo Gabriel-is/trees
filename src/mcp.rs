@@ -569,7 +569,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             let limit = int_arg(a, "limit", 100, 1, 2000)?;
             let sort = enum_arg(a, "sort", &["name", "size", "modified"])?;
             let folder = folder_arg(a, "folder")?;
-            let roots: Vec<PathBuf> = crate::shell::drives().into_iter().map(|d| d.mount).collect();
+            let roots = crate::shell::search_roots(&crate::shell::drives());
             let m = match (kind, query.trim().is_empty()) {
                 (Some(k), true) => crate::search::Matcher::of_kind(k),
                 _ => {
@@ -732,7 +732,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
         "list_drives" => {
             let mut out = String::new();
             for d in crate::shell::drives() {
-                out.push_str(&format!("{}  {}  {} free of {}\n", d.mount.display(), d.label, entries::human_size(d.free), entries::human_size(d.total)));
+                out.push_str(&format!("{}  {}  {}{}\n", d.mount.display(), d.label, d.space_text(), d.share.map(|s| format!("  {s}")).unwrap_or_default()));
             }
             Ok(out)
         }
