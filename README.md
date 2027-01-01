@@ -90,6 +90,9 @@ scripts/package-windows.sh                 # Linux: cross-build + zip for Window
 cargo test
 ```
 
+In a test that guards a limit, write the number itself, not the constant: a
+test that compares with the constant passes whatever its value is.
+
 Rust + [egui](https://github.com/emilk/egui) (OpenGL). Video comes from
 [libmpv](https://mpv.io), loaded at runtime: without it trees still runs, just
 without video previews. On Linux install `libmpv2` (Debian/Ubuntu); the Windows

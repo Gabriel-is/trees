@@ -488,6 +488,8 @@ impl App {
             dragged_out: None,
             menu_prefs_open: false,
         };
+        let c = cc.egui_ctx.clone();
+        crate::saver::when_failed(move || c.request_repaint());
         // Listing drives can wait on a sleeping disk or a network drive, so the
         // window opens first; `poll` takes the list.
         app.refresh_drives();
