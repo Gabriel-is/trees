@@ -287,9 +287,10 @@ fn secs(t: std::io::Result<SystemTime>) -> Option<i64> {
 }
 
 /// Bytes a file really takes on disk. Unix: allocated blocks (sparse files
-/// and hard links stop over-counting). Windows: its length.
+/// and hard links stop over-counting). Windows: its length, or less for a
+/// file that's sparse or compressed.
 #[cfg(unix)]
-fn disk_bytes(ctx: &Ctx, md: &fs::Metadata) -> u64 {
+fn disk_bytes(ctx: &Ctx, _path: &Path, md: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     if md.nlink() > 1 && !ctx.inodes.lock().unwrap().insert((md.dev(), md.ino())) {
         return 0;
@@ -297,19 +298,60 @@ fn disk_bytes(ctx: &Ctx, md: &fs::Metadata) -> u64 {
     md.blocks() * 512
 }
 #[cfg(not(unix))]
-fn disk_bytes(_ctx: &Ctx, md: &fs::Metadata) -> u64 {
-    md.len()
+fn disk_bytes(_ctx: &Ctx, path: &Path, md: &fs::Metadata) -> u64 {
+    raw_bytes(path, md)
 }
 
 /// `disk_bytes` without the hard-link bookkeeping, to check a remembered size.
 #[cfg(unix)]
-fn raw_bytes(md: &fs::Metadata) -> u64 {
+fn raw_bytes(_path: &Path, md: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     md.blocks() * 512
 }
-#[cfg(not(unix))]
-fn raw_bytes(md: &fs::Metadata) -> u64 {
+/// A download that has reserved its room but not filled it says its full
+/// length and takes almost nothing. Windows is asked only about files marked
+/// so: it opens the file for the answer.
+#[cfg(windows)]
+fn raw_bytes(path: &Path, md: &fs::Metadata) -> u64 {
+    if !holds_less(md) {
+        return md.len();
+    }
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{GetLastError, SetLastError, NO_ERROR};
+    use windows::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+    // Long paths need the prefix; it takes only whole, plain ones.
+    let Ok(whole) = std::path::absolute(path) else { return md.len() };
+    let text = whole.as_os_str().to_string_lossy();
+    let asked = if text.as_bytes().get(1) == Some(&b':') { HSTRING::from(format!(r"\\?\{text}")) } else { HSTRING::from(whole.as_path()) };
+    let mut high = 0u32;
+    let low = unsafe {
+        SetLastError(NO_ERROR);
+        GetCompressedFileSizeW(&asked, Some(&mut high))
+    };
+    if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != NO_ERROR {
+        return md.len();
+    }
+    (high as u64) << 32 | low as u64
+}
+#[cfg(not(any(unix, windows)))]
+fn raw_bytes(_path: &Path, md: &fs::Metadata) -> u64 {
     md.len()
+}
+
+/// Sparse or compressed: it may take less room than its length.
+fn holds_less(md: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const SPARSE: u32 = 0x200;
+        const COMPRESSED: u32 = 0x800;
+        md.file_attributes() & (SPARSE | COMPRESSED) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = md;
+        false
+    }
 }
 
 /// Mounts that aren't real files (Linux): skipped like a different drive.
@@ -341,8 +383,9 @@ fn unchanged<'a>(ctx: &Ctx<'a>, path: &Path, info: &DirInfo, prev: Option<&Node>
         return None;
     }
     for (name, size, mtime, _) in rec.big.iter().filter(|b| b.1 >= BIG) {
-        let md = fs::metadata(path.join(name)).ok()?;
-        if raw_bytes(&md) != *size || secs(md.modified()) != Some(*mtime) {
+        let file = path.join(name);
+        let md = fs::metadata(&file).ok()?;
+        if raw_bytes(&file, &md) != *size || secs(md.modified()) != Some(*mtime) {
             return None;
         }
     }
@@ -608,7 +651,11 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
         if crate::fileops::is_cloud_only(&md) {
             continue; // cloud-only files take no space here
         }
-        let size = disk_bytes(ctx, &md);
+        let size = disk_bytes(ctx, &p, &md);
+        if md.len() >= BIG && size < BIG && holds_less(&md) {
+            // It can fill up without the folder changing: look again next time.
+            rec.mtime = 0;
+        }
         let mtime = secs(md.modified()).unwrap_or(ctx.now);
         let born = secs(md.created()).unwrap_or(mtime);
         node.newest = node.newest.max(mtime);
@@ -964,6 +1011,44 @@ mod tests {
             let _ = j.prev.set(p);
         }
         j
+    }
+
+    /// Half-finished downloads made one drive look 700 GB fuller than it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_reserved_but_empty_file_counts_what_it_takes() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::windows::io::AsRawHandle;
+        let d = std::env::temp_dir().join(format!("trees-sparse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("plain.bin"), vec![1u8; 5000]).unwrap();
+        let mut f = fs::File::create(d.join("half.mkv")).unwrap();
+        let mut n = 0;
+        const FSCTL_SET_SPARSE: u32 = 0x900C4;
+        unsafe { windows::Win32::System::IO::DeviceIoControl(windows::Win32::Foundation::HANDLE(f.as_raw_handle()), FSCTL_SET_SPARSE, None, 0, None, 0, Some(&mut n), None) }.unwrap();
+        f.set_len(3 << 30).unwrap();
+        f.write_all(&[1; 100_000]).unwrap();
+        f.sync_all().unwrap();
+        let size = |r: &ScanResult| r.tree.children.iter().find(|c| c.name == "half.mkv").unwrap().size;
+        let job = test_job(d.clone());
+        let a = run(&job).unwrap();
+        assert!((100_000..1 << 20).contains(&size(&a)), "{}", size(&a));
+        assert_eq!(a.tree.size, size(&a) + 5000);
+        // However the path is written.
+        let odd = d.join("x").join("..").join("half.mkv");
+        assert_eq!(raw_bytes(&odd, &fs::metadata(d.join("half.mkv")).unwrap()), size(&a));
+        // More arrives; the folder itself doesn't change.
+        f.seek(SeekFrom::Start(1 << 30)).unwrap();
+        f.write_all(&vec![1; 8 << 20]).unwrap();
+        f.sync_all().unwrap();
+        let before = size(&a);
+        let job = test_job(d.clone());
+        let _ = job.prev.set(a);
+        let b = run(&job).unwrap();
+        assert!(size(&b) >= before + (8 << 20), "{}", size(&b));
+        drop(f);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
