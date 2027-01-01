@@ -803,5 +803,12 @@ mod tests {
         assert!(made(Tool::Box, &[[0.1, 0.1], [0.1, 0.4]], "", &Edit::default(), &Style::default()).is_none());
         while p.add_layer(l()).is_ok() {}
         assert_eq!(ids(&p).len(), MOST_LAYERS);
+
+        let mut p = PictureUi::open("x".into(), vec![], &egui::Context::default());
+        let dot = Shared(Arc::new(image::RgbaImage::new(1, 1)));
+        let top = || Layer::new(next_id(), Kind::Picture { pixels: dot.clone(), wide: 0.1 }, [0.5; 2], [0; 3]);
+        while p.add_layer(top()).is_ok() {}
+        assert_eq!(ids(&p).len(), MOST_PICTURES);
+        assert!(p.add_layer(l()).is_ok(), "other layers still fit");
     }
 }
