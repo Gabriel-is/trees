@@ -79,7 +79,7 @@ fn main() -> eframe::Result<()> {
     // Real case, absolute, and without the `\\?\` prefix canonicalize adds on
     // Windows (it used to show in the address bar).
     // An empty argument (`trees ""`) is no argument: the saved tabs open.
-    let start = std::env::args_os().nth(1).filter(|a| !a.is_empty()).map(PathBuf::from).map(|p| labels::real_path(&p).unwrap_or(p));
+    let start = std::env::args_os().nth(1).filter(|a| !a.is_empty()).map(start_path).map(|p| labels::real_path(&p).unwrap_or(p));
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/trees.png")).ok();
     let mut viewport = eframe::egui::ViewportBuilder::default().with_title("trees").with_inner_size([1320.0, 840.0]).with_min_inner_size([720.0, 420.0]).with_drag_and_drop(true);
     // TREES_WINDOW_AT=x,y: open there without taking the focus (test runs
@@ -102,4 +102,31 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("trees", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start)))))
+}
+
+/// The folder given at the start. `trees "F:\"` arrives as `F:"`, because the
+/// backslash belongs to the quote then, and `F:` alone is not the drive's top
+/// folder but wherever it was used last.
+fn start_path(arg: std::ffi::OsString) -> PathBuf {
+    if cfg!(windows) {
+        let s = arg.to_string_lossy();
+        let t = s.trim_end_matches('"');
+        if t.len() == 2 && t.ends_with(':') {
+            return PathBuf::from(format!("{t}\\"));
+        }
+        if t.len() < s.len() {
+            return PathBuf::from(t);
+        }
+    }
+    PathBuf::from(arg)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn a_drive_given_at_the_start_is_its_top_folder() {
+        for (arg, want) in [("F:\"", r"F:\"), ("F:", r"F:\"), (r"F:\", r"F:\"), ("F:\\a b\"", r"F:\a b"), (r"F:\a", r"F:\a")] {
+            assert_eq!(super::start_path(arg.into()).as_os_str(), want, "{arg}");
+        }
+    }
 }
