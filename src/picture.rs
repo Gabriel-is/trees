@@ -2,7 +2,7 @@
 //! opened; the changes are a small list next to them, so any can be taken back
 //! until the picture is saved.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,8 +31,23 @@ pub struct Opened {
     pub moving: bool,
 }
 
-pub fn open(path: &Path) -> Result<Opened> {
-    let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder().context("not a picture trees can open")?;
+/// The biggest file that's read.
+const MAX_FILE: u64 = 1 << 30;
+
+/// The file as it is. This is the part that can take long (a sleeping
+/// server, an online-only file).
+pub fn read(path: &Path) -> Result<Vec<u8>> {
+    let f = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    f.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
+        bail!("the file is over 1 GB");
+    }
+    Ok(bytes)
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Opened> {
+    let mut decoder = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.into_decoder().context("not a picture trees can open")?;
     let (w, h) = decoder.dimensions();
     if w as u64 * h as u64 > MAX_OPEN {
         bail!("it says it's {w} × {h}, and trees opens up to {} megapixels", MAX_OPEN / 1_000_000);
@@ -45,12 +60,12 @@ pub fn open(path: &Path) -> Result<Opened> {
     let icc = decoder.icc_profile().ok().flatten().filter(|p| p.get(16..20) == Some(b"RGB "));
     let mut img = DynamicImage::from_decoder(decoder).context("the picture is damaged")?;
     img.apply_orientation(turned);
-    Ok(Opened { pixels: Arc::new(img.into_rgba8()), icc, moving: moves(path, w as u64 * h as u64) })
+    Ok(Opened { pixels: Arc::new(img.into_rgba8()), icc, moving: moves(bytes, w as u64 * h as u64) })
 }
 
-fn moves(path: &Path, pixels: u64) -> bool {
+fn moves(bytes: &[u8], pixels: u64) -> bool {
     let read = || -> Option<bool> {
-        let r = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let r = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
         let format = r.format()?;
         let data = r.into_inner();
         Some(match format {
@@ -401,6 +416,10 @@ fn on_white(img: &RgbaImage) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open(path: &Path) -> Result<Opened> {
+        decode(&read(path)?)
+    }
 
     const R: Rgba<u8> = Rgba([255, 0, 0, 255]);
     const G: Rgba<u8> = Rgba([0, 255, 0, 255]);

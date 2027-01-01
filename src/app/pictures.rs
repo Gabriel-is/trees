@@ -21,7 +21,7 @@ pub(super) struct PictureUi {
     others: Vec<PathBuf>,
     opening: Option<Receiver<Result<Loaded, String>>>,
     /// Gone when this picture is left: then it isn't read anymore.
-    wanted: Arc<()>,
+    _wanted: Arc<()>,
     /// A box had the keys in the last frame (Esc takes them away first).
     typing: bool,
     picture: Option<Loaded>,
@@ -231,13 +231,15 @@ impl PictureUi {
         let wanted = Arc::new(());
         let still = Arc::downgrade(&wanted);
         std::thread::spawn(move || {
+            let bytes = picture::read(&p);
             // One at a time: holding an arrow key mustn't fill the memory.
+            // Not while reading: a slow drive would hold up the others.
             static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _one = READING.lock().unwrap_or_else(|e| e.into_inner());
             if still.strong_count() == 0 {
                 return;
             }
-            let r = picture::open(&p).map(|o| {
+            let r = bytes.and_then(|b| picture::decode(&b)).map(|o| {
                 let (w, h) = o.pixels.dimensions();
                 let small = if w.max(h) > SHOWN_SIDE {
                     let by = SHOWN_SIDE as f32 / w.max(h) as f32;
@@ -255,7 +257,7 @@ impl PictureUi {
             path,
             others,
             opening: Some(rx),
-            wanted,
+            _wanted: wanted,
             typing: false,
             picture: None,
             error: None,
@@ -606,7 +608,8 @@ impl App {
         }
         // A box or a menu that's open has the keys, but for the size's own.
         let now = ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open());
-        let typing = now || std::mem::replace(&mut p.typing, now);
+        let before = std::mem::replace(&mut p.typing, now);
+        let typing = now || before;
         let (m, keys) = ctx.input(|i| {
             let held = |k: &Key, repeat: &bool| *repeat && !matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::Z | Key::Y);
             (i.modifiers, i.events.iter().filter_map(|e| match e {
@@ -826,7 +829,9 @@ impl App {
             ui.horizontal(|ui| {
                 save = ui.add(egui::Button::new(RichText::new(if over { "Save" } else { "Save a copy" }).color(Color32::WHITE)).fill(th.accent)).clicked();
                 drop = ui.button("Don't save").clicked();
-                stay = ui.button("Keep editing").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+                // Not an Esc that's still held from leaving.
+                let esc = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, .. })));
+                stay = ui.button("Keep editing").clicked() || esc;
             });
         });
         if save {
@@ -879,7 +884,7 @@ impl App {
     }
 
     pub(super) fn picture_unsaved(&self) -> bool {
-        self.picture.as_ref().is_some_and(|p| p.unsaved())
+        self.picture.as_ref().is_some_and(|p| p.unsaved() || p.saving.is_some())
     }
 
     pub(super) fn picture_path(&self) -> Option<&Path> {
@@ -979,14 +984,14 @@ mod tests {
         let old = l.hash_for(&path).unwrap();
         l.set_tag(&old, tag, true).unwrap();
         l.set_favorite(&old, true).unwrap();
-        let (pic, was) = (picture::open(&path).unwrap(), stamp(&path));
+        let (pic, was) = (picture::decode(&picture::read(&path).unwrap()).unwrap(), stamp(&path));
         let mut e = Edit::default();
         e.turn_right();
         assert_eq!(write(&pic, &e, &path, Format::Png, false, was, &db).unwrap(), (path.clone(), None));
         let new = l.hash_for(&path).unwrap();
         assert!(new != old && l.is_favorite(&new).unwrap());
         assert_eq!(l.tags_of(&new).unwrap().len(), 1);
-        assert_eq!(picture::open(&path).unwrap().pixels.dimensions(), (10, 20));
+        assert_eq!(picture::decode(&picture::read(&path).unwrap()).unwrap().pixels.dimensions(), (10, 20));
         // Changed by someone else since: refused, and left as they made it.
         std::fs::write(&path, "theirs").unwrap();
         assert!(write(&pic, &e, &path, Format::Png, false, was, &db).is_err());
