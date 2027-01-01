@@ -273,6 +273,19 @@ pub fn draw(layers: &[Arc<Layer>], img: &mut RgbaImage) {
     layers.iter().for_each(|l| l.draw(img, long));
 }
 
+/// Whether text on a picture with this long side is drawn smaller and
+/// stretched so much that it shows. `after`: below 1 if the picture is made
+/// smaller afterwards, which hides it again.
+pub fn soft_text(layers: &[Arc<Layer>], long: f32, after: f32) -> bool {
+    layers.iter().any(|l| match &l.kind {
+        Kind::Text { text, high } if !l.hidden && (l.opacity > 0.0 || !l.opacity.is_finite()) && !text.trim().is_empty() => {
+            let wanted = high * l.place.scale * long;
+            drawn_at(text, wanted) < wanted * after.min(1.0) * 0.9
+        }
+        _ => false,
+    })
+}
+
 /// How far a point is from a line through these points.
 fn far(points: &[[f32; 2]], p: [f32; 2]) -> f32 {
     let one = |a: [f32; 2], b: [f32; 2]| {
@@ -379,15 +392,18 @@ fn text_size(text: &str, high: f32) -> (f32, f32) {
 const MOST_INK: f32 = 100e6;
 const HIGHEST: f32 = 4000.0;
 
+fn drawn_at(text: &str, wanted: f32) -> f32 {
+    let (w, h) = text_size(text, 100.0);
+    wanted.min((MOST_INK / (w * h).max(1.0)).sqrt() * 100.0).min(HIGHEST)
+}
+
 /// Letters too big for that are made smaller and stretched: a little softer,
 /// but all there, as the small copy on the screen shows them.
 fn written(text: &str, wanted: f32) -> Written {
-    let (w, h) = text_size(text, 100.0);
-    let fits = (MOST_INK / (w * h).max(1.0)).sqrt() * 100.0;
-    let high = wanted.min(fits).min(HIGHEST);
-    if high.is_nan() || high <= 0.0 {
+    if !wanted.is_finite() || wanted <= 0.0 {
         return Written { wide: 0, high: 0, ink: Vec::new(), by: 1.0 };
     }
+    let high = drawn_at(text, wanted);
     let (all, wide, lines) = letters(text, high);
     let (w, h) = ((wide.ceil() as usize).max(1), ((lines as f32 * high).ceil() as usize).max(1));
     let mut ink = vec![0u8; w * h];
@@ -509,9 +525,10 @@ mod tests {
         }
     }
 
-    /// Big letters were left out of the saved picture, and shown before.
+    /// Big letters were left out of the saved picture, and shown before. This
+    /// says they're there and where, not how sharp they are.
     #[test]
-    fn big_text_is_saved_as_it_shows() {
+    fn big_text_is_saved_where_it_shows() {
         for (text, high, down) in [("WWWWWW", 0.9, 0.0), ("W", 1.5, 0.0), ("WWW\nWWW", 0.6, 0.3)] {
             let l = Layer::new(1, Kind::Text { text: text.into(), high }, [0.5, 0.025 + down], [0, 0, 0]);
             // In tenths of the width: how dark each is.
@@ -526,7 +543,22 @@ mod tests {
             assert!(shown.iter().zip(saved).all(|(a, b)| (a - b).abs() < 0.03), "{text}: {shown:?} {saved:?}");
         }
         let w = written(&"WWWWWWWWWW\n".repeat(50), 9000.0);
-        assert!(w.ink.len() < 110_000_000 && w.by < 0.5, "{} {}", w.ink.len(), w.by);
+        assert!((90_000_000..110_000_000).contains(&w.ink.len()) && w.by < 0.5, "{} {}", w.ink.len(), w.by);
+        assert!(written("W", f32::NAN).ink.is_empty());
+    }
+
+    #[test]
+    fn text_that_comes_out_soft_is_known() {
+        let l = |text: &str, high| Layer::new(1, Kind::Text { text: text.into(), high }, [0.5; 2], [0, 0, 0]);
+        let soft = |l: Layer, long, after| soft_text(&[Arc::new(l)], long, after);
+        // Letters up to 4000 pixels are as sharp as can be.
+        assert!(!soft(l("W", 0.5), 7_900.0, 1.0));
+        assert!(soft(l("W", 0.5), 16_000.0, 1.0));
+        let long = "WWWWWWWWWW\n".repeat(50);
+        assert!(soft(l(&long, 0.5), 7_900.0, 1.0), "much text has less room");
+        assert!(!soft(l("W", 0.5), 16_000.0, 0.5), "made smaller afterwards");
+        assert!(!soft(Layer { hidden: true, ..l("W", 0.5) }, 16_000.0, 1.0));
+        assert!(!soft(Layer::new(1, Kind::Box { half: [0.5; 2], line: None }, [0.5; 2], [0; 3]), 16_000.0, 1.0));
     }
 
     #[test]

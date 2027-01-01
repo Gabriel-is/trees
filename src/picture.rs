@@ -278,6 +278,14 @@ impl Edit {
         self.size.unwrap_or((cw, ch))
     }
 
+    /// Whether text on it comes out softer than it shows while editing.
+    pub fn soft_text(&self, (w, h): (u32, u32)) -> bool {
+        let (_, _, cw, ch) = self.crop_pixels(self.turned((w, h)));
+        let (to_w, to_h) = self.size_of((w, h));
+        // The side that shrinks least shows it most.
+        layers::soft_text(&self.layers, w.max(h) as f32, (to_w as f32 / cw as f32).max(to_h as f32 / ch as f32))
+    }
+
     /// The picture with the changes. A smaller copy of it gives the same
     /// picture, smaller, if no size was chosen: for showing it while editing.
     pub fn apply(&self, pixels: &RgbaImage) -> RgbaImage {
@@ -555,8 +563,9 @@ mod tests {
         }
         e.crop([0.999, 0.999, 1.0, 1.0]).unwrap();
         assert_eq!(e.apply(&small()).dimensions(), (1, 1));
-        assert!(e.resize(Some((MAX_SIDE, MAX_SIDE))).is_err());
-        assert!(e.resize(Some((0, 5))).is_err() && e.resize(Some((MAX_SIDE + 1, 5))).is_err());
+        assert!(e.resize(Some((16_000, 16_000))).is_err());
+        assert!(e.resize(Some((0, 5))).is_err() && e.resize(Some((16_001, 5))).is_err());
+        e.resize(Some((16_000, 5))).unwrap();
         e.resize(Some((7, 5))).unwrap();
         assert_eq!(e.apply(&small()).dimensions(), (7, 5));
         e.turn_right();
@@ -663,6 +672,20 @@ mod tests {
             assert_eq!(open(&p).unwrap().icc.as_deref(), Some(&icc[..]), "{name}");
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn soft_text_counts_at_the_size_that_is_saved() {
+        let text = |high| Layer::new(1, layers::Kind::Text { text: "W".into(), high }, [0.5; 2], [0; 3]);
+        let mut e = Edit::default();
+        e.layers.push(std::sync::Arc::new(text(0.5)));
+        assert!(e.soft_text((12_000, 600)) && e.soft_text((600, 12_000)) && !e.soft_text((6_000, 300)));
+        e.turn_right();
+        assert!(e.soft_text((12_000, 600)));
+        e.resize(Some((300, 6_000))).unwrap();
+        assert!(!e.soft_text((12_000, 600)), "made smaller, it's sharp");
+        e.resize(Some((300, 12_000))).unwrap();
+        assert!(e.soft_text((12_000, 600)), "one side isn't smaller");
     }
 
     #[test]
