@@ -40,6 +40,10 @@ pub(super) struct PictureUi {
     zoom: Option<f32>,
     pan: egui::Vec2,
     saving: Option<Receiver<Result<Saved, String>>>,
+    /// What the last save did, for agents.
+    last: Option<Result<PathBuf, String>>,
+    /// What the person already has in a copy.
+    kept: Option<Edit>,
     leaving: Option<Leave>,
 }
 
@@ -173,8 +177,9 @@ struct Saved {
     edit: Edit,
     /// None: it's a copy.
     stamp: Option<(u64, std::time::SystemTime)>,
-    /// The tags couldn't be put on the changed file.
-    untagged: bool,
+    by_agent: bool,
+    /// What didn't come along to the changed file.
+    note: Option<&'static str>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -215,6 +220,8 @@ fn answer<T>(rx: &mut Option<Receiver<T>>, died: impl FnOnce() -> Option<T>) -> 
 
 impl PictureUi {
     fn open(path: PathBuf, others: Vec<PathBuf>, ctx: &egui::Context) -> Self {
+        // Before reading: a change in between is then noticed when saving.
+        let stamp = stamp(&path);
         let (tx, rx) = channel();
         let (p, c) = (path.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -232,7 +239,7 @@ impl PictureUi {
             c.request_repaint();
         });
         PictureUi {
-            stamp: stamp(&path),
+            stamp,
             path,
             others,
             opening: Some(rx),
@@ -250,12 +257,19 @@ impl PictureUi {
             zoom: None,
             pan: egui::Vec2::ZERO,
             saving: None,
+            last: None,
+            kept: None,
             leaving: None,
         }
     }
 
     fn changed(&self) -> bool {
         self.draft.as_ref().unwrap_or(self.history.now()) != &self.saved
+    }
+
+    /// Changes the person would lose.
+    fn unsaved(&self) -> bool {
+        self.changed() && self.kept.as_ref() != Some(self.history.now())
     }
 
     /// A slider that's still held counts as let go.
@@ -322,8 +336,14 @@ impl PictureUi {
     }
 
     /// Writes the file on a thread. `copy`: beside the original, as that kind.
-    fn save(&mut self, copy: Option<Format>, ctx: &egui::Context) -> Result<(), String> {
+    fn save(&mut self, copy: Option<Format>, by_agent: bool, ctx: &egui::Context) -> Result<(), String> {
         self.settle();
+        if self.crop.is_some() {
+            return Err("Finish the crop first, or cancel it.".into());
+        }
+        if copy.is_none() && !self.changed() {
+            return Ok(());
+        }
         let Some((opened, _)) = &self.picture else { return Err("The picture isn't open yet.".into()) };
         if self.saving.is_some() {
             return Err("It's being saved already.".into());
@@ -336,7 +356,7 @@ impl PictureUi {
         let (opened, edit, path, was, c) = (opened.clone(), self.history.now().clone(), self.path.clone(), self.stamp, ctx.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &crate::labels::db_path()).map(|(at, untagged)| Saved { stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, edit, untagged });
+            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &crate::labels::db_path()).map(|(at, note)| Saved { by_agent, stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, edit, note });
             let _ = tx.send(r.map_err(|e| format!("{e:#}")));
             c.request_repaint();
         });
@@ -345,20 +365,32 @@ impl PictureUi {
     }
 }
 
-fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>, labels: &Path) -> anyhow::Result<(PathBuf, bool)> {
+fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>, labels: &Path) -> anyhow::Result<(PathBuf, Option<&'static str>)> {
     let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no folder to save in"))?;
+    anyhow::ensure!(copy || format.keeps_see_through() || opened.pixels.pixels().all(|p| p[3] == 255), "its see-through parts would turn white. Save a PNG copy instead");
     let bytes = picture::encode(opened, edit, format)?;
     if copy {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        return Ok((fileops::write_new(dir, &format!("{stem} (edited).{}", format.extension()), &bytes)?, false));
+        return Ok((fileops::write_new(dir, &format!("{stem} (edited).{}", format.extension()), &bytes)?, None));
     }
     anyhow::ensure!(stamp(path) == was, "another program changed {} since it was opened. Save a copy instead", path.display());
     // Tags belong to what's in a file, so they're put on the new contents.
     // No store yet: nothing has a tag.
     let store = labels.is_file().then(|| Labels::open_at(labels).and_then(|l| Ok((l.hash_for(path)?, l))));
     fileops::write_over(path, &bytes)?;
-    let carried = store.is_none_or(|s| s.and_then(|(old, l)| l.carry(&old, &l.hash_for(path)?)).is_ok());
-    Ok((path.to_path_buf(), !carried))
+    let note = store.and_then(|s| {
+        let carry = || {
+            let (old, l) = s?;
+            l.carry(&old, &l.hash_for(path)?)?;
+            l.people_in(&old)
+        };
+        match carry() {
+            Ok(people) if people.is_empty() => None,
+            Ok(_) => Some("The people named in it have to be named again."),
+            Err(_) => Some("Its tags couldn't be moved to the changed picture."),
+        }
+    });
+    Ok((path.to_path_buf(), note))
 }
 
 /// Keeps a crop inside the picture, and in the shape asked for. `shape`:
@@ -395,19 +427,27 @@ impl App {
     pub(super) fn open_picture(&mut self, path: PathBuf, ctx: &egui::Context) -> bool {
         if let Some(p) = &mut self.picture {
             p.settle();
-            if p.changed() || p.saving.is_some() {
+            if p.path == path && p.error.is_none() {
+                return true;
+            }
+            if p.unsaved() || p.saving.is_some() {
                 p.leaving = Some(Leave::Open(path));
                 return false;
             }
         }
         let t = self.tab_ref();
-        let others: Vec<PathBuf> = t.visible.iter().filter_map(|&i| t.entries.get(i)).filter(|e| !e.is_dir && Self::opens_here(&e.path)).map(|e| e.path.clone()).collect();
+        let only = |v: Vec<&entries::Entry>| v.into_iter().filter(|e| !e.is_dir && Self::opens_here(&e.path)).map(|e| e.path.clone()).collect::<Vec<PathBuf>>();
+        // Several selected: those. Else all that show.
+        let mut others = only(t.selected_entries());
+        if others.len() < 2 || !others.contains(&path) {
+            others = only(t.visible.iter().filter_map(|&i| t.entries.get(i)).collect());
+        }
         // The list behind may have changed meanwhile: then the one from before.
         let others = match self.picture.take() {
             Some(p) if !others.contains(&path) => p.others,
             _ => others,
         };
-        if let Some(p) = &mut self.hover {
+        for p in [&mut self.hover, &mut self.pane_player].into_iter().flatten() {
             p.stop();
         }
         self.picture = Some(PictureUi::open(path, others, ctx));
@@ -427,7 +467,7 @@ impl App {
             p.settle();
         }
         match &mut self.picture {
-            Some(p) if p.changed() || p.saving.is_some() => {
+            Some(p) if p.unsaved() || p.saving.is_some() => {
                 p.leaving = Some(how);
                 false
             }
@@ -458,7 +498,8 @@ impl App {
 
     /// The window is being closed: true if a picture has changes to ask about.
     pub(super) fn picture_holds_window(&mut self) -> bool {
-        let Some(p) = self.picture.as_mut().filter(|p| p.changed() || p.saving.is_some()) else { return false };
+        let Some(p) = self.picture.as_mut().filter(|p| p.unsaved() || p.draft.is_some() || p.saving.is_some()) else { return false };
+        p.settle();
         p.leaving = Some(Leave::Quit);
         true
     }
@@ -472,7 +513,10 @@ impl App {
     }
 
     fn save_picture(&mut self, copy: Option<Format>, ctx: &egui::Context) {
-        if let Some(Err(e)) = self.picture.as_mut().map(|p| p.save(copy, ctx)) {
+        if let Some(Err(e)) = self.picture.as_mut().map(|p| p.save(copy, false, ctx)) {
+            if let Some(p) = &mut self.picture {
+                p.leaving = None;
+            }
             self.toast(e);
         }
     }
@@ -484,22 +528,27 @@ impl App {
         match r {
             Ok(s) => {
                 let over = s.stamp.is_some();
-                p.saved = s.edit;
+                p.last = Some(Ok(s.at.clone()));
                 if over {
+                    p.saved = s.edit;
                     p.stamp = s.stamp;
+                } else if !s.by_agent {
+                    p.kept = Some(s.edit);
                 }
                 let leaving = p.leaving.take();
                 self.thumbs.forget(&s.at);
                 let name = s.at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.toast(if over { format!("Saved {name}. The one before is in the Recycle Bin.") } else { format!("Saved a copy: {name}") });
-                if s.untagged {
-                    self.toast("Its tags couldn't be moved to the changed picture.");
+                if let Some(n) = s.note {
+                    self.toast(n);
                 }
+                // Asks again if there's still something to lose.
                 if let Some(how) = leaving {
                     self.leave_picture(how, ctx);
                 }
             }
             Err(e) => {
+                p.last = Some(Err(e.clone()));
                 if p.leaving.take() == Some(Leave::Quit) {
                     crate::update::dont_restart();
                 }
@@ -508,7 +557,7 @@ impl App {
         }
     }
 
-    pub(super) fn picture_view(&mut self, ctx: &egui::Context, asking: bool) {
+    pub(super) fn picture_view(&mut self, ctx: &egui::Context, asking: bool, own: bool) {
         self.poll_picture(ctx);
         let th = self.theme;
         if !asking {
@@ -520,7 +569,15 @@ impl App {
                 p.canvas(ui, &th);
             }
         });
-        self.picture_question(ctx);
+        // One question at a time, and the other ones first.
+        if !own {
+            self.picture_question(ctx);
+        }
+    }
+
+    /// Its question is up, or will be.
+    pub(super) fn picture_asks(&self) -> bool {
+        self.picture.as_ref().is_some_and(|p| p.leaving.is_some() && p.saving.is_none())
     }
 
     fn picture_keys(&mut self, ctx: &egui::Context) {
@@ -528,13 +585,21 @@ impl App {
         if p.leaving.is_some() {
             return;
         }
-        let typing = ctx.wants_keyboard_input();
-        let (m, keys) = ctx.input(|i| (i.modifiers, i.events.iter().filter_map(|e| if let egui::Event::Key { key, pressed: true, .. } = e { Some(*key) } else { None }).collect::<Vec<_>>()));
+        // A box or a menu that's open has the keys, but for the size's own.
+        let typing = ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open());
+        let (m, keys) = ctx.input(|i| {
+            let held = |k: &Key, repeat: &bool| *repeat && !matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::Z | Key::Y);
+            (i.modifiers, i.events.iter().filter_map(|e| match e {
+                egui::Event::Key { key, pressed: true, repeat, .. } if !held(key, repeat) => Some(*key),
+                _ => None,
+            }).collect::<Vec<_>>())
+        });
         for k in keys {
             let Some(p) = &mut self.picture else { return };
             match (k, m.command) {
                 (Key::Escape, _) if p.crop.is_some() => p.crop = None,
                 (Key::Escape, _) if p.size.is_some() => p.size = None,
+                (Key::Escape, _) if typing => {}
                 (Key::Escape, _) => {
                     self.leave_picture(Leave::Close, ctx);
                 }
@@ -585,7 +650,7 @@ impl App {
                 step = 1;
             }
             let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            ui.label(RichText::new(format!("{}{}", truncate(&name, 40), if p.changed() { " *" } else { "" })).color(th.text).strong()).on_hover_text(p.path.display().to_string());
+            ui.label(RichText::new(format!("{}{}", truncate(&name, 28), if p.changed() { " *" } else { "" })).color(th.text).strong()).on_hover_text(p.path.display().to_string());
             if ready {
                 ui.label(RichText::new(format!("{w} × {h}")).color(th.text_weak));
             }
@@ -607,7 +672,12 @@ impl App {
                 }
                 return;
             }
-            ui.add_enabled_ui(ready, |ui| {
+            usual = ui.button("Other app").on_hover_text("Open it in the program Windows uses for these").clicked();
+            // Not a group of its own: that couldn't wrap to the whole width.
+            if !ready {
+                ui.disable();
+            }
+            {
                 if ui.button("Crop").clicked() {
                     p.crop = Some(p.history.now().cropped());
                     (p.zoom, p.pan) = (None, egui::Vec2::ZERO);
@@ -658,7 +728,7 @@ impl App {
                     }
                     let size = tw.trim().parse().ok().zip(thigh.trim().parse().ok());
                     let mut e = p.history.now().clone();
-                    let fits = size.is_some() && e.resize(size).is_ok();
+                    let fits = size.is_some() && e.resize(size).and_then(|_| e.fits(whole)).is_ok();
                     let enter = (a.lost_focus() || b.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
                     let hint = format!("Each side can be 1 to {} pixels, and 100 megapixels in all", picture::MAX_SIDE);
                     if ui.add_enabled(fits, egui::Button::new("Set")).on_disabled_hover_text(hint).clicked() || (enter && fits) {
@@ -699,8 +769,7 @@ impl App {
                         }
                     });
                 }
-            });
-            usual = ui.button("Other app").on_hover_text("Open it in the program Windows uses for these").clicked();
+            }
         });
         let path = p.path.clone();
         if close {
@@ -720,6 +789,9 @@ impl App {
 
     fn picture_question(&mut self, ctx: &egui::Context) {
         let th = self.theme;
+        if let Some(p) = self.picture.as_mut().filter(|p| p.leaving.is_some()) {
+            p.crop = None;
+        }
         let Some(p) = &self.picture else { return };
         let Some(how) = p.leaving.clone().filter(|_| p.saving.is_none()) else { return };
         let moving = p.picture.as_ref().is_some_and(|p| p.0.moving);
@@ -757,18 +829,16 @@ impl App {
         let (w, h) = p.history.now().size_of(p.pixels());
         serde_json::json!({
             "path": p.path, "opening": p.opening.is_some(), "error": p.error, "width": w, "height": h,
-            "unsaved_changes": p.changed(), "can_undo": p.history.can_undo(), "can_redo": p.history.can_redo(), "saving": p.saving.is_some(),
+            "unsaved_changes": p.changed(), "last_saved": p.last.as_ref().and_then(|l| l.as_ref().ok()), "save_error": p.last.as_ref().and_then(|l| l.as_ref().err()), "can_undo": p.history.can_undo(), "can_redo": p.history.can_redo(), "saving": p.saving.is_some(),
         })
     }
 
     /// None: no picture is open and ready.
     pub(super) fn change_picture(&mut self, f: impl FnOnce(&mut Edit) -> anyhow::Result<()>) -> Option<anyhow::Result<()>> {
         let p = self.picture.as_mut().filter(|p| p.picture.is_some())?;
-        if p.busy() {
-            return Some(Err(anyhow::anyhow!("the user is in the middle of a change")));
-        }
+        let whole = p.pixels();
         let mut e = p.history.now().clone();
-        let r = f(&mut e);
+        let r = f(&mut e).and_then(|_| e.fits(whole));
         if r.is_ok() {
             p.history.change(e);
         }
@@ -781,9 +851,18 @@ impl App {
         Some(if back { p.history.undo() } else { p.history.redo() })
     }
 
+    /// The person is in the middle of something in the editor.
+    pub(super) fn picture_busy(&self) -> bool {
+        self.picture.as_ref().is_some_and(|p| p.busy())
+    }
+
+    pub(super) fn picture_path(&self) -> Option<&Path> {
+        self.picture.as_ref().map(|p| p.path.as_path())
+    }
+
     pub(super) fn save_picture_copy(&mut self, kind: &str, ctx: &egui::Context) -> Option<Result<(), String>> {
         let f = Format::of(Path::new(&format!("x.{kind}")))?;
-        self.picture.as_mut().map(|p| p.save(Some(f), ctx))
+        self.picture.as_mut().map(|p| p.save(Some(f), true, ctx))
     }
 
     pub(super) fn close_picture(&mut self, ctx: &egui::Context) -> bool {
@@ -877,7 +956,7 @@ mod tests {
         let (pic, was) = (picture::open(&path).unwrap(), stamp(&path));
         let mut e = Edit::default();
         e.turn_right();
-        assert_eq!(write(&pic, &e, &path, Format::Png, false, was, &db).unwrap(), (path.clone(), false));
+        assert_eq!(write(&pic, &e, &path, Format::Png, false, was, &db).unwrap(), (path.clone(), None));
         let new = l.hash_for(&path).unwrap();
         assert!(new != old && l.is_favorite(&new).unwrap());
         assert_eq!(l.tags_of(&new).unwrap().len(), 1);
@@ -888,5 +967,29 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
         drop(l);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_copy_is_not_the_picture_saved() {
+        let mut p = PictureUi::open(PathBuf::from("none.png"), Vec::new(), &egui::Context::default());
+        p.change(Edit::turn_left);
+        assert!(p.changed() && p.unsaved());
+        // The person's own copy has it, so closing loses nothing; Save still can.
+        p.kept = Some(p.history.now().clone());
+        assert!(p.changed() && !p.unsaved());
+        p.change(Edit::turn_left);
+        assert!(p.unsaved());
+        p.history.undo();
+        p.history.undo();
+        assert!(!p.changed(), "all taken back: nothing to save");
+        // A slider still held counts.
+        let mut e = Edit::default();
+        e.straighten(3.0);
+        p.draft = Some(e);
+        assert!(p.unsaved() && p.busy());
+        p.settle();
+        assert!(p.history.can_undo() && !p.busy());
+        p.crop = Some([0.0, 0.0, 0.5, 0.5]);
+        assert!(p.save(None, false, &egui::Context::default()).is_err());
     }
 }

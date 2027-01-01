@@ -111,7 +111,7 @@ fn commands(panels: &[Panel]) -> Vec<Command> {
         Command::new("picture_crop", Level::Change, "Crop the open picture to a part of the whole.").arg("left", part(), "0 is the left edge, 1 the right.").arg("top", part(), "0 is the top, 1 the bottom.").arg("right", part(), "More than left.").arg("bottom", part(), "More than top.").no_undo("use picture_change with undo"),
         Command::new("picture_straighten", Level::Change, "Turn the open picture a little.").arg("degrees", Arg::Number { min: -45.0, max: 45.0 }, "To the right; 0 is as it was.").no_undo("use picture_change with undo"),
         Command::new("picture_resize", Level::Change, "Choose the size the picture is saved with.").arg("width", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").arg("height", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").no_undo("use picture_change with undo"),
-        Command::new("picture_save_copy", Level::Change, "Save the picture as a new file beside the original, which stays as it is.").arg("kind", Arg::choice(&["jpg", "png", "webp", "bmp"]), "The kind of file.").no_undo("recycle the copy"),
+        Command::new("picture_save_copy", Level::Change, "Save the picture as a new file beside the original, which stays as it is. Read state for what came of it.").arg("path", path(), "Full path of the open picture.").arg("kind", Arg::choice(&["jpg", "png", "webp", "bmp"]), "The kind of file.").no_undo("recycle the copy"),
         Command::new("picture_close", Level::Change, "Close the picture. The user is asked if there are changes.").no_undo("use picture_open"),
         Command::new("undo", Level::Change, "Take back the last file change (the user is asked), or the last layout change.").arg("what", Arg::choice(&["files", "layout"]), "Which.").no_undo("do the change again"),
         Command::new("open", Level::Change, "Open a file with its usual program. The user is asked.").arg("path", path(), "Full path.").no_undo("close the program"),
@@ -298,7 +298,7 @@ fn fingerprint(paths: &[PathBuf]) -> u64 {
 
 /// The commands that change or run files.
 fn on_files(c: &Call) -> bool {
-    matches!(c.command.as_str(), "new_folder" | "rename" | "copy_to" | "move_to" | "recycle" | "delete_forever" | "open") || (c.command == "undo" && c.text("what") == Some("files"))
+    matches!(c.command.as_str(), "new_folder" | "rename" | "copy_to" | "move_to" | "recycle" | "delete_forever" | "open" | "picture_save_copy") || (c.command == "undo" && c.text("what") == Some("files"))
 }
 
 /// What trees thinks of a call, apart from what's in its window.
@@ -651,6 +651,7 @@ impl Hands<'_> {
                 let id = a.shelf_named(c.text("shelf").unwrap_or_default()).ok_or(NO_SHELF)?.id;
                 a.take_off_shelf(id, &paths, ctx);
             }
+            c if c.starts_with("picture_") && a.picture_busy() => return Err(Refusal::new("user_busy", "The user is in the middle of a change or a question in the picture. Try again later.")),
             "picture_open" => {
                 let p = first.ok_or(NOT_A_PATH)?;
                 there(&p)?;
@@ -695,6 +696,9 @@ impl Hands<'_> {
                 return Ok(a.picture_state().into());
             }
             "picture_save_copy" => {
+                if first.as_deref() != a.picture_path() {
+                    return Err(NO_PICTURE);
+                }
                 a.save_picture_copy(c.text("kind").unwrap_or_default(), ctx).ok_or(NO_PICTURE)?.map_err(|e| FAILED.detail(e))?;
             }
             "picture_close" => {
@@ -1267,7 +1271,7 @@ mod tests {
         let at = |id: u64, command: &str, dry: bool| Call { id, ..call(command, json!({}), dry) };
         let code = |r: Option<Refusal>| r.map(|r| r.code.to_string());
         let ask = [at(5, "delete_forever", false)];
-        for c in ["rename", "move_to", "copy_to", "new_folder", "recycle", "delete_forever", "open"] {
+        for c in ["rename", "move_to", "copy_to", "new_folder", "recycle", "delete_forever", "open", "picture_save_copy"] {
             assert_eq!(code(must_wait(&at(6, c, false), &ask, false, false)).as_deref(), Some("question_open"), "{c}");
             // The yes is given, and the delete is still working its way down.
             assert_eq!(code(must_wait(&at(6, c, false), &[], true, true)).as_deref(), Some("busy"), "{c}");

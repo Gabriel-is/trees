@@ -391,8 +391,9 @@ impl Labels {
         Ok(())
     }
 
-    /// Tags and the favourite mark of one content, also on another: a file
-    /// that was changed in place keeps them.
+    /// Tags, events and the favourite mark of one content, also on another: a
+    /// file that was changed in place keeps them. Faces don't come along:
+    /// where they are in the picture may have changed.
     pub fn carry(&self, from: &str, to: &str) -> Result<()> {
         if from == to {
             return Ok(());
@@ -403,6 +404,8 @@ impl Labels {
         if self.is_favorite(from)? {
             self.set_favorite(to, true)?;
         }
+        self.writable()?;
+        self.conn.execute("INSERT OR IGNORE INTO file_events (h, event_id) SELECT ?2, event_id FROM file_events WHERE h=?1", params![from, to])?;
         Ok(())
     }
 

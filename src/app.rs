@@ -1413,7 +1413,12 @@ impl App {
                     self.actions.push(Action::Properties(p));
                 }
                 Key::Enter => {
+                    let mut picture = false;
                     for e in tab.selected_entries() {
+                        // The first picture shows; the arrows go to the others.
+                        if !e.is_dir && App::opens_here(&e.path) && std::mem::replace(&mut picture, true) {
+                            continue;
+                        }
                         self.actions.push(Action::Open(e.path.clone()));
                         if e.is_dir {
                             break;
@@ -2287,6 +2292,9 @@ impl App {
         let wants = ctx.input(|i| i.viewport().close_requested());
         if wants && self.picture_holds_window() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             return;
         }
@@ -2728,7 +2736,8 @@ impl eframe::App for App {
         self.closing(ctx);
         // A question or a menu that's up when the frame starts has the keys:
         // Enter mustn't also open the files behind it, nor Esc drop a search.
-        let asking = self.confirm.is_some() || self.fallback.is_some() || self.quit == Quit::Asking || self.jobs.iter().any(|j| j.pending_conflict().is_some()) || crate::share::pairing().is_some() || crate::share::first_offer().is_some() || self.agent.asking();
+        let own = self.confirm.is_some() || self.fallback.is_some() || self.quit == Quit::Asking || self.jobs.iter().any(|j| j.pending_conflict().is_some()) || crate::share::pairing().is_some() || crate::share::first_offer().is_some();
+        let asking = own || self.agent.asking();
         self.share_tick(ctx);
         self.agent_tick(ctx);
         self.players(frame);
@@ -2736,7 +2745,7 @@ impl eframe::App for App {
 
         let picture = self.picture.is_some();
         if picture {
-            self.picture_view(ctx, asking);
+            self.picture_view(ctx, asking, own);
         } else {
             self.main_view(ctx);
         }
@@ -2746,7 +2755,7 @@ impl eframe::App for App {
         self.agent_window(ctx);
         capture(ctx);
         // One question at a time: trees' own come first.
-        if self.confirm.is_none() && self.quit != Quit::Asking && !self.jobs.iter().any(|j| j.pending_conflict().is_some()) && crate::share::pairing().is_none() && crate::share::first_offer().is_none() {
+        if !self.picture_asks() && self.confirm.is_none() && self.quit != Quit::Asking && !self.jobs.iter().any(|j| j.pending_conflict().is_some()) && crate::share::pairing().is_none() && crate::share::first_offer().is_none() {
             self.agent_question(ctx);
         } else {
             self.agent_question_hidden();

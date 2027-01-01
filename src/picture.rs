@@ -15,6 +15,11 @@ use image::{imageops, AnimationDecoder, DynamicImage, ExtendedColorType, ImageFo
 /// needs several times that in memory.
 pub const MAX_SIDE: u32 = 16_000;
 const MAX_PIXELS: u64 = 100_000_000;
+/// The most pixels opened (phones make 200 megapixels). A header can claim
+/// any size, and memory that isn't there ends the whole program.
+const MAX_OPEN: u64 = 210_000_000;
+/// The most pixels between the two steps of a resize, which take 16 bytes each.
+const MAX_BETWEEN: u64 = 150_000_000;
 
 /// A picture as it was opened, the right way up.
 #[derive(Clone)]
@@ -28,20 +33,29 @@ pub struct Opened {
 
 pub fn open(path: &Path) -> Result<Opened> {
     let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder().context("not a picture trees can open")?;
+    let (w, h) = decoder.dimensions();
+    if w as u64 * h as u64 > MAX_OPEN {
+        bail!("it says it's {w} × {h}, and trees opens up to {} megapixels", MAX_OPEN / 1_000_000);
+    }
+    if w == 0 || h == 0 {
+        bail!("it's empty");
+    }
     let turned = decoder.orientation()?;
     // One for RGB only: the pixels are RGB from here on.
     let icc = decoder.icc_profile().ok().flatten().filter(|p| p.get(16..20) == Some(b"RGB "));
     let mut img = DynamicImage::from_decoder(decoder).context("the picture is damaged")?;
     img.apply_orientation(turned);
-    Ok(Opened { pixels: Arc::new(img.into_rgba8()), icc, moving: moves(path) })
+    Ok(Opened { pixels: Arc::new(img.into_rgba8()), icc, moving: moves(path, w as u64 * h as u64) })
 }
 
-fn moves(path: &Path) -> bool {
+fn moves(path: &Path, pixels: u64) -> bool {
     let read = || -> Option<bool> {
         let r = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
         let format = r.format()?;
         let data = r.into_inner();
         Some(match format {
+            // Every frame is a whole picture in memory: a giant isn't tried.
+            ImageFormat::Gif if pixels > 25_000_000 => true,
             ImageFormat::Gif => GifDecoder::new(data).ok()?.into_frames().take(2).filter(|f| f.is_ok()).count() > 1,
             ImageFormat::WebP => WebPDecoder::new(data).ok()?.has_animation(),
             ImageFormat::Png => PngDecoder::new(data).ok()?.is_apng().ok()?,
@@ -129,8 +143,10 @@ impl Edit {
         if ![l, t, r, b].iter().all(|v| (0.0..=1.0).contains(v)) || l >= r || t >= b {
             bail!("the crop has to be inside the picture");
         }
-        self.crop = [l, t, r, b];
-        self.size = None; // it was for the old shape
+        if self.crop != [l, t, r, b] {
+            self.crop = [l, t, r, b];
+            self.size = None; // it was for the old shape
+        }
         Ok(())
     }
 
@@ -142,6 +158,16 @@ impl Edit {
             bail!("that's over {} megapixels", MAX_PIXELS / 1_000_000);
         }
         self.size = size;
+        Ok(())
+    }
+
+    /// Whether the chosen size can be made from a picture of this size.
+    pub fn fits(&self, whole: (u32, u32)) -> Result<()> {
+        let mut e = self.clone();
+        e.size = None;
+        if self.size.is_some_and(|(_, h)| e.size_of(whole).0 as u64 * h as u64 > MAX_BETWEEN) {
+            bail!("that's too big a change for a picture this size");
+        }
         Ok(())
     }
 
@@ -192,17 +218,15 @@ fn resized(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     if img.pixels().all(|p| p[3] == 255) {
         return imageops::resize(img, w, h, imageops::FilterType::Lanczos3);
     }
-    let mut pre = image::Rgba32FImage::new(img.width(), img.height());
-    for (to, p) in pre.pixels_mut().zip(img.pixels()) {
-        let a = p[3] as f32 / 255.0;
-        *to = Rgba([p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]);
+    let mut pre = img.clone();
+    for p in pre.pixels_mut() {
+        let a = p[3] as u32;
+        *p = Rgba([0, 1, 2, 3].map(|i| if i == 3 { a as u8 } else { ((p[i] as u32 * a + 127) / 255) as u8 }));
     }
-    let small = imageops::resize(&pre, w, h, imageops::FilterType::Lanczos3);
-    let mut out = RgbaImage::new(w, h);
-    for (to, p) in out.pixels_mut().zip(small.pixels()) {
-        let a = p[3].clamp(0.0, 1.0);
-        let c = |v: f32| if a > 0.0 { (v / a).round().clamp(0.0, 255.0) as u8 } else { 0 };
-        *to = Rgba([c(p[0]), c(p[1]), c(p[2]), (a * 255.0).round() as u8]);
+    let mut out = imageops::resize(&pre, w, h, imageops::FilterType::Lanczos3);
+    for p in out.pixels_mut() {
+        let a = p[3] as u32;
+        *p = Rgba([0, 1, 2, 3].map(|i| if i == 3 { a as u8 } else { (p[i] as u32 * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) as u8 }));
     }
     out
 }
@@ -329,6 +353,7 @@ impl Format {
 /// The finished file. Only pixels and what their colors mean go in: no place,
 /// camera or thumbnail from the original.
 pub fn encode(picture: &Opened, edit: &Edit, format: Format) -> Result<Vec<u8>> {
+    edit.fits(picture.pixels.dimensions())?;
     let img = edit.apply(&picture.pixels);
     let (w, h) = img.dimensions();
     let mut out = Cursor::new(Vec::new());
@@ -472,6 +497,37 @@ mod tests {
         assert!(Format::of(Path::new("a.gif")).is_none());
         std::fs::write(d.join("no.png"), "not a picture").unwrap();
         assert!(open(&d.join("no.png")).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_header_that_claims_a_giant_is_refused() {
+        let d = std::env::temp_dir().join(format!("trees-picture-giant-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let crc = |b: &[u8]| !b.iter().fold(!0u32, |c, b| (0..8).fold(c ^ *b as u32, |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }));
+        let mut head = b"IHDR".to_vec();
+        head.extend([1_000_000u32.to_be_bytes(), 1_000_000u32.to_be_bytes()].concat());
+        head.extend([8, 6, 0, 0, 0]);
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0d".to_vec();
+        png.extend(&head);
+        png.extend(crc(&head).to_be_bytes());
+        png.extend(b"\0\0\0\0IDAT");
+        png.extend(crc(b"IDAT").to_be_bytes());
+        let mut bmp = Vec::new();
+        BmpEncoder::new(&mut bmp).write_image(&[0; 3], 1, 1, ExtendedColorType::Rgb8).unwrap();
+        bmp[18..22].copy_from_slice(&60_000u32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&60_000u32.to_le_bytes());
+        let mut gif = b"GIF89a\xff\xff\xff\xff\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        gif.extend(b",\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;");
+        for (name, bytes) in [("a.png", png), ("a.bmp", bmp), ("a.gif", gif)] {
+            std::fs::write(d.join(name), bytes).unwrap();
+            let e = open(&d.join(name)).err().expect(name).to_string();
+            assert!(e.contains("megapixels"), "{name}: {e}");
+        }
+        // A long strip made tall would need far more on the way than it ends with.
+        let mut e = Edit::default();
+        e.resize(Some((100, 16_000))).unwrap();
+        assert!(e.fits((30_000, 3000)).is_err() && e.fits((3000, 3000)).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
