@@ -16,6 +16,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -330,19 +331,41 @@ fn update_state(f: impl FnOnce(&mut State)) {
     f(g.get_or_insert_with(State::default));
 }
 
-fn busy() -> bool {
-    matches!(state().phase, Phase::Checking | Phase::Downloading(..))
+/// Starts the automatic check when it's time. When the last one was is read
+/// from a file, so on a thread: the window asks every minute.
+pub fn check_if_due(newest: bool, download: bool, ctx: eframe::egui::Context) {
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    // A slow disk may still be at the last one.
+    if LOOKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let look = move || {
+        if check_due(unix_now(), load_saved().last_check, CHECKED.load(Ordering::SeqCst)) {
+            CHECKED.store(true, Ordering::SeqCst);
+            start_check(newest, download, false, ctx);
+        }
+        LOOKING.store(false, Ordering::SeqCst);
+    };
+    if std::thread::Builder::new().name("trees-update-due".into()).spawn(look).is_err() {
+        LOOKING.store(false, Ordering::SeqCst); // again in a minute
+    }
 }
 
 /// Check now (and download when `download` and this copy can install).
 pub fn start_check(newest: bool, download: bool, manual: bool, ctx: eframe::egui::Context) {
-    if busy() || matches!(state().phase, Phase::Ready) {
+    // Looked at and taken in one go: two threads may ask at once.
+    let mut taken = false;
+    update_state(|s| {
+        if !matches!(s.phase, Phase::Checking | Phase::Downloading(..) | Phase::Ready) {
+            s.phase = Phase::Checking;
+            s.manual = manual;
+            taken = true;
+        }
+    });
+    if !taken {
         return;
     }
-    update_state(|s| {
-        s.phase = Phase::Checking;
-        s.manual = manual;
-    });
     std::thread::spawn(move || {
         let r = (|| -> Result<Option<Release>, String> {
             let body = get(RELEASES_API)?.into_string().map_err(|e| format!("couldn't read GitHub's answer ({})", e.kind()))?;
