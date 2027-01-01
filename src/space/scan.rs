@@ -140,6 +140,9 @@ pub struct ScanResult {
     /// Folders read from disk this time, and folders reused unchanged.
     pub read: u64,
     pub reused: u64,
+    /// Files that may take less than they count for: they're marked so, but
+    /// Windows didn't say how much.
+    pub unsure: u64,
     /// What each folder held, so the next scan can skip unchanged ones.
     pub index: HashMap<PathBuf, DirRec>,
 }
@@ -266,6 +269,7 @@ struct Ctx<'a> {
     inodes: Mutex<HashSet<(u64, u64)>>,
     prev: Option<&'a HashMap<PathBuf, DirRec>>,
     index: Mutex<HashMap<PathBuf, DirRec>>,
+    unsure: AtomicU64,
     #[cfg(unix)]
     root_dev: u64,
 }
@@ -288,54 +292,75 @@ fn secs(t: std::io::Result<SystemTime>) -> Option<i64> {
 
 /// Bytes a file really takes on disk. Unix: allocated blocks (sparse files
 /// and hard links stop over-counting). Windows: its length, or less for a
-/// file that's sparse or compressed.
+/// file that's sparse or compressed. None: it is, but Windows didn't say.
 #[cfg(unix)]
-fn disk_bytes(ctx: &Ctx, _path: &Path, md: &fs::Metadata) -> u64 {
+fn disk_bytes(ctx: &Ctx, _path: &Path, md: &fs::Metadata) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     if md.nlink() > 1 && !ctx.inodes.lock().unwrap().insert((md.dev(), md.ino())) {
-        return 0;
+        return Some(0);
     }
-    md.blocks() * 512
+    Some(md.blocks() * 512)
 }
 #[cfg(not(unix))]
-fn disk_bytes(_ctx: &Ctx, path: &Path, md: &fs::Metadata) -> u64 {
+fn disk_bytes(_ctx: &Ctx, path: &Path, md: &fs::Metadata) -> Option<u64> {
     raw_bytes(path, md)
 }
 
 /// `disk_bytes` without the hard-link bookkeeping, to check a remembered size.
 #[cfg(unix)]
-fn raw_bytes(_path: &Path, md: &fs::Metadata) -> u64 {
+fn raw_bytes(_path: &Path, md: &fs::Metadata) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
-    md.blocks() * 512
+    Some(md.blocks() * 512)
 }
 /// A download that has reserved its room but not filled it says its full
 /// length and takes almost nothing. Windows is asked only about files marked
 /// so: it opens the file for the answer.
 #[cfg(windows)]
-fn raw_bytes(path: &Path, md: &fs::Metadata) -> u64 {
+fn raw_bytes(path: &Path, md: &fs::Metadata) -> Option<u64> {
     if !holds_less(md) {
-        return md.len();
+        return Some(md.len());
+    }
+    #[cfg(test)]
+    if path.ends_with("wont-say.mkv") {
+        return None;
     }
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{GetLastError, SetLastError, NO_ERROR};
     use windows::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
     // Long paths need the prefix; it takes only whole, plain ones.
-    let Ok(whole) = std::path::absolute(path) else { return md.len() };
-    let text = whole.as_os_str().to_string_lossy();
-    let asked = if text.as_bytes().get(1) == Some(&b':') { HSTRING::from(format!(r"\\?\{text}")) } else { HSTRING::from(whole.as_path()) };
+    let asked = HSTRING::from(long_form(&std::path::absolute(path).ok()?).as_os_str());
     let mut high = 0u32;
     let low = unsafe {
         SetLastError(NO_ERROR);
         GetCompressedFileSizeW(&asked, Some(&mut high))
     };
     if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != NO_ERROR {
-        return md.len();
+        return None;
     }
-    (high as u64) << 32 | low as u64
+    Some((high as u64) << 32 | low as u64)
 }
 #[cfg(not(any(unix, windows)))]
-fn raw_bytes(_path: &Path, md: &fs::Metadata) -> u64 {
-    md.len()
+fn raw_bytes(_path: &Path, md: &fs::Metadata) -> Option<u64> {
+    Some(md.len())
+}
+
+/// A whole path as Windows takes it at any length, on a drive or a shared folder.
+#[cfg(windows)]
+fn long_form(whole: &Path) -> std::ffi::OsString {
+    use std::path::{Component, Prefix};
+    let (lead, skip) = match whole.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(_) => (r"\\?\", 0),
+            Prefix::UNC(..) => (r"\\?\UNC\", 2),
+            _ => ("", 0),
+        },
+        _ => ("", 0),
+    };
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let rest: Vec<u16> = whole.as_os_str().encode_wide().skip(skip).collect();
+    let mut s = std::ffi::OsString::from(lead);
+    s.push(std::ffi::OsString::from_wide(&rest));
+    s
 }
 
 /// Sparse or compressed: it may take less room than its length.
@@ -385,7 +410,7 @@ fn unchanged<'a>(ctx: &Ctx<'a>, path: &Path, info: &DirInfo, prev: Option<&Node>
     for (name, size, mtime, _) in rec.big.iter().filter(|b| b.1 >= BIG) {
         let file = path.join(name);
         let md = fs::metadata(&file).ok()?;
-        if raw_bytes(&file, &md) != *size || secs(md.modified()) != Some(*mtime) {
+        if raw_bytes(&file, &md) != Some(*size) || secs(md.modified()) != Some(*mtime) {
             return None;
         }
     }
@@ -651,9 +676,13 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
         if crate::fileops::is_cloud_only(&md) {
             continue; // cloud-only files take no space here
         }
-        let size = disk_bytes(ctx, &p, &md);
-        if md.len() >= BIG && size < BIG && holds_less(&md) {
-            // It can fill up without the folder changing: look again next time.
+        let took = disk_bytes(ctx, &p, &md);
+        let size = took.unwrap_or(md.len());
+        if took.is_none() {
+            ctx.unsure.fetch_add(1, Ordering::Relaxed);
+        }
+        if took.is_none() || md.len() >= BIG && size < BIG && holds_less(&md) {
+            // Ask again next time. And it can fill up without the folder changing.
             rec.mtime = 0;
         }
         let mtime = secs(md.modified()).unwrap_or(ctx.now);
@@ -839,6 +868,7 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
         inodes: Mutex::new(HashSet::new()),
         prev: job.prev.get().map(|p| &p.index),
         index: Mutex::new(HashMap::new()),
+        unsure: AtomicU64::new(0),
         #[cfg(unix)]
         root_dev,
     };
@@ -892,6 +922,7 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
         full,
         read: job.dirs.load(Ordering::Relaxed),
         reused,
+        unsure: ctx.unsure.into_inner(),
         index: ctx.index.into_inner().unwrap(),
     })
 }
@@ -1023,11 +1054,15 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("plain.bin"), vec![1u8; 5000]).unwrap();
-        let mut f = fs::File::create(d.join("half.mkv")).unwrap();
-        let mut n = 0;
-        const FSCTL_SET_SPARSE: u32 = 0x900C4;
-        unsafe { windows::Win32::System::IO::DeviceIoControl(windows::Win32::Foundation::HANDLE(f.as_raw_handle()), FSCTL_SET_SPARSE, None, 0, None, 0, Some(&mut n), None) }.unwrap();
-        f.set_len(3 << 30).unwrap();
+        let sparse = |p: PathBuf, len: u64| {
+            let f = fs::File::create(p).unwrap();
+            let mut n = 0;
+            const FSCTL_SET_SPARSE: u32 = 0x900C4;
+            unsafe { windows::Win32::System::IO::DeviceIoControl(windows::Win32::Foundation::HANDLE(f.as_raw_handle()), FSCTL_SET_SPARSE, None, 0, None, 0, Some(&mut n), None) }.unwrap();
+            f.set_len(len).unwrap();
+            f
+        };
+        let mut f = sparse(d.join("half.mkv"), 3 << 30);
         f.write_all(&[1; 100_000]).unwrap();
         f.sync_all().unwrap();
         let size = |r: &ScanResult| r.tree.children.iter().find(|c| c.name == "half.mkv").unwrap().size;
@@ -1037,7 +1072,8 @@ mod tests {
         assert_eq!(a.tree.size, size(&a) + 5000);
         // However the path is written.
         let odd = d.join("x").join("..").join("half.mkv");
-        assert_eq!(raw_bytes(&odd, &fs::metadata(d.join("half.mkv")).unwrap()), size(&a));
+        assert_eq!(raw_bytes(&odd, &fs::metadata(d.join("half.mkv")).unwrap()), Some(size(&a)));
+        assert_eq!(a.unsure, 0);
         // More arrives; the folder itself doesn't change.
         f.seek(SeekFrom::Start(1 << 30)).unwrap();
         f.write_all(&vec![1; 8 << 20]).unwrap();
@@ -1048,7 +1084,34 @@ mod tests {
         let b = run(&job).unwrap();
         assert!(size(&b) >= before + (8 << 20), "{}", size(&b));
         drop(f);
+        // Windows won't say for these two: their length counts, and the scan
+        // tells, also the next time.
+        fs::rename(d.join("half.mkv"), d.join("wont-say.mkv")).unwrap();
+        fs::create_dir(d.join("sub")).unwrap();
+        drop(sparse(d.join("sub/wont-say.mkv"), 1 << 20));
+        let c = run(&job_from(&d, Some(b))).unwrap();
+        assert_eq!((c.unsure, c.tree.size), (2, (3 << 30) + (1 << 20) + 5000));
+        let e = run(&job_from(&d, Some(c))).unwrap();
+        assert_eq!((e.unsure, e.read), (2, 2));
+        fs::rename(d.join("wont-say.mkv"), d.join("half.mkv")).unwrap();
+        fs::rename(d.join("sub/wont-say.mkv"), d.join("sub/other.mkv")).unwrap();
+        assert_eq!(run(&job_from(&d, Some(e))).unwrap().unsure, 0);
+        // A path far too long for a plain call.
+        let deep = d.join("a".repeat(200)).join("b".repeat(200));
+        fs::create_dir_all(&deep).unwrap();
+        fs::rename(d.join("half.mkv"), deep.join("half.mkv")).unwrap();
+        let md = fs::metadata(deep.join("half.mkv")).unwrap();
+        assert!(raw_bytes(&deep.join("half.mkv"), &md).is_some_and(|n| n < 1 << 30));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_paths_get_the_form_windows_takes() {
+        let f = |p: &str| long_form(Path::new(p)).into_string().unwrap();
+        assert_eq!(f(r"F:\a\b.mkv"), r"\\?\F:\a\b.mkv");
+        assert_eq!(f(r"\\nas\films\b.mkv"), r"\\?\UNC\nas\films\b.mkv");
+        assert_eq!(f(r"\\?\F:\a"), r"\\?\F:\a", "it has it already");
     }
 
     #[test]

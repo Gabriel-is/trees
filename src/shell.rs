@@ -5,8 +5,11 @@
 //! On Windows these go through the Win32 shell. Elsewhere they fall back to
 //! xdg-open and friends, or report that they aren't available.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 
@@ -441,6 +444,19 @@ pub struct Drive {
     /// Another network drive above it in the list on the same disk: its name.
     /// Their space is one space, so it's shown there only.
     pub same_as: Option<String>,
+    /// Whether it says how big it is. Only a network drive may not.
+    pub reach: Reach,
+}
+
+/// What's known about another computer's disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Asked, no answer yet.
+    Asking,
+    /// It answers, with or without a size.
+    Here,
+    /// Off, asleep or out of reach.
+    Away,
 }
 
 impl Drive {
@@ -460,8 +476,11 @@ impl Drive {
 
     /// For one drive by itself.
     pub fn free_text(&self) -> String {
-        if self.total == 0 {
-            return "Network drive, size not known".into();
+        match self.reach {
+            Reach::Away => return "Not answering right now".into(),
+            Reach::Asking => return "Asking for its size…".into(),
+            Reach::Here if self.total == 0 => return "Size not known".into(),
+            Reach::Here => {}
         }
         format!("{} free of {}", crate::entries::human_size(self.free), crate::entries::human_size(self.total))
     }
@@ -496,6 +515,78 @@ fn mark_same_disk(v: &mut [Drive]) {
     }
 }
 
+/// Network drives by letter ("Y:") and shared folder, with their sizes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn listed(letters: Vec<(String, String)>, sizes: &Arc<Sizes>) -> Vec<Drive> {
+    let mut v: Vec<Drive> = letters
+        .into_iter()
+        .map(|(letter, share)| {
+            let root = format!("{letter}\\");
+            let (reach, total, free) = sizes.of(&root);
+            Drive { label: share_label(&letter, &share), mount: root.into(), total, free, removable: false, share: Some(share), same_as: None, reach }
+        })
+        .collect();
+    mark_same_disk(&mut v);
+    v
+}
+
+/// Whether it answers, its size, its free space.
+type Answer = (Reach, u64, u64);
+
+#[derive(Default)]
+struct Asked {
+    last: Option<Answer>,
+    at: Option<Instant>,
+    /// Being asked since.
+    since: Option<Instant>,
+}
+
+/// The sizes of network drives. A computer that's off answers after half a
+/// minute or never, so each drive is asked on a thread.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Sizes {
+    ask: Box<dyn Fn(&str) -> Answer + Send + Sync>,
+    known: Mutex<HashMap<String, Asked>>,
+    answer: Condvar,
+    /// How long the list waits for a drive it hasn't asked before.
+    wait: Duration,
+    /// No answer for this long: it's away. A sleeping disk needs some seconds.
+    patience: Duration,
+    /// The list is read every few seconds; drives aren't asked that often.
+    again: Duration,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Sizes {
+    fn new(ask: impl Fn(&str) -> Answer + Send + Sync + 'static) -> Arc<Sizes> {
+        Arc::new(Sizes { ask: Box::new(ask), known: Default::default(), answer: Condvar::new(), wait: Duration::from_millis(300), patience: Duration::from_secs(10), again: Duration::from_secs(30) })
+    }
+
+    fn of(self: &Arc<Self>, root: &str) -> Answer {
+        let mut g = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let a = g.entry(root.to_string()).or_default();
+        let first = a.last.is_none() && a.since.is_none();
+        if a.since.is_none() && a.at.is_none_or(|t| t.elapsed() > self.again) {
+            a.since = Some(Instant::now());
+            let (me, r) = (self.clone(), root.to_string());
+            std::thread::spawn(move || {
+                let said = (me.ask)(&r);
+                let mut g = me.known.lock().unwrap_or_else(|e| e.into_inner());
+                g.insert(r, Asked { last: Some(said), at: Some(Instant::now()), since: None });
+                me.answer.notify_all();
+            });
+        }
+        if first {
+            g = self.answer.wait_timeout_while(g, self.wait, |g| g[root].last.is_none()).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        let a = &g[root];
+        if a.since.is_some_and(|t| t.elapsed() > self.patience) {
+            return (Reach::Away, 0, 0);
+        }
+        a.last.unwrap_or((Reach::Asking, 0, 0))
+    }
+}
+
 /// Drives worth showing: fixed and removable disks with a size, and network
 /// drives; on Linux only real mounts (not /boot, snaps or system bind mounts).
 pub fn drives() -> Vec<Drive> {
@@ -519,7 +610,7 @@ pub fn drives() -> Vec<Drive> {
             } else {
                 m.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(ms)
             };
-            Drive { mount: m, label, total: d.total_space(), free: d.available_space(), removable: d.is_removable(), share: None, same_as: None }
+            Drive { mount: m, label, total: d.total_space(), free: d.available_space(), removable: d.is_removable(), share: None, same_as: None, reach: Reach::Here }
         })
         .collect();
     #[cfg(windows)]
@@ -550,53 +641,20 @@ mod win {
             let mut n = buf.len() as u32;
             let r = unsafe { WNetGetConnectionW(&HSTRING::from(&letter), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut n) };
             let share = if r.is_ok() { String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]) } else { String::new() };
-            let (total, free) = sizes::of(&root);
-            v.push(super::Drive { label: super::share_label(&letter, &share), mount: PathBuf::from(root), total, free, removable: false, share: Some(share), same_as: None });
+            v.push((letter, share));
         }
-        super::mark_same_disk(&mut v);
-        v
+        static SIZES: std::sync::OnceLock<std::sync::Arc<super::Sizes>> = std::sync::OnceLock::new();
+        super::listed(v, SIZES.get_or_init(|| super::Sizes::new(ask)))
     }
 
-    mod sizes {
-        use std::collections::HashMap;
-        use std::sync::{Condvar, Mutex};
-        use std::time::{Duration, Instant};
-
-        use windows::core::HSTRING;
+    fn ask(root: &str) -> super::Answer {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
         use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
-        #[derive(Default)]
-        struct Size {
-            known: (u64, u64),
-            asking: bool,
-            at: Option<Instant>,
-        }
-
-        static KNOWN: Mutex<Option<HashMap<String, Size>>> = Mutex::new(None);
-        static ANSWER: Condvar = Condvar::new();
-        /// The list is read every few seconds; the other computer isn't asked that often.
-        const AGAIN: Duration = Duration::from_secs(30);
-
-        /// Size and free space; zeros until the other computer has answered.
-        pub fn of(root: &str) -> (u64, u64) {
-            let mut g = KNOWN.lock().unwrap();
-            let s = g.get_or_insert_default().entry(root.to_string()).or_default();
-            let first = s.at.is_none();
-            if !s.asking && s.at.is_none_or(|t| t.elapsed() > AGAIN) {
-                s.asking = true;
-                let r = root.to_string();
-                std::thread::spawn(move || {
-                    let (mut total, mut free) = (0, 0);
-                    let ok = unsafe { GetDiskFreeSpaceExW(&HSTRING::from(&r), Some(&mut free), Some(&mut total), None) }.is_ok();
-                    let mut g = KNOWN.lock().unwrap();
-                    *g.get_or_insert_default().entry(r).or_default() = Size { known: if ok { (total, free) } else { (0, 0) }, asking: false, at: Some(Instant::now()) };
-                    ANSWER.notify_all();
-                });
-            }
-            if first {
-                g = ANSWER.wait_timeout_while(g, Duration::from_millis(300), |g| g.as_ref().is_some_and(|m| m[root].asking)).unwrap().0;
-            }
-            g.as_ref().map_or((0, 0), |m| m[root].known)
+        let (mut total, mut free) = (0, 0);
+        match unsafe { GetDiskFreeSpaceExW(&HSTRING::from(root), Some(&mut free), Some(&mut total), None) } {
+            Ok(()) => (super::Reach::Here, total, free),
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => (super::Reach::Here, 0, 0),
+            Err(_) => (super::Reach::Away, 0, 0),
         }
     }
 
@@ -1266,24 +1324,57 @@ mod drive_tests {
     use super::*;
 
     #[test]
-    fn network_drives_show_but_arent_searched_by_default() {
-        let d = |mount: &str, total, free, share: Option<&str>| Drive { mount: mount.into(), label: String::new(), total, free, removable: false, share: share.map(Into::into), same_as: None };
+    fn network_drives_arent_searched_by_default() {
+        let d = |mount: &str, total, free, share: Option<&str>| Drive { mount: mount.into(), label: String::new(), total, free, removable: false, share: share.map(Into::into), same_as: None, reach: Reach::Here };
         let all = [d("C:/", 100, 25, None), d("Y:/", 0, 0, Some("x"))];
         assert_eq!(search_roots(&all), [PathBuf::from("C:/")]);
         assert_eq!((all[0].used(), all[1].used()), (Some(0.75), None), "unknown isn't full");
-        assert!(all[1].space_text().contains("not known"));
+        assert_eq!(all[1].space_text(), "Size not known");
         assert_eq!(share_label("Y:", r"\\nas\Photos"), "Photos (Y:)");
         assert_eq!(share_label("Y:", ""), "Network drive (Y:)");
     }
 
     #[test]
     fn two_shares_on_one_disk_show_its_space_once() {
-        let d = |l: &str, total, free, share: &str| Drive { mount: l.into(), label: l.into(), total, free, removable: false, share: Some(share.into()), same_as: None };
+        let d = |l: &str, total, free, share: &str| Drive { mount: l.into(), label: l.into(), total, free, removable: false, share: Some(share.into()), same_as: None, reach: Reach::Here };
         let mut v = [d("U", 9000, 400, r"\\nas\a"), d("V", 9000, 401, r"\\NAS\b"), d("W", 9000, 5000, r"\\nas\other-disk"), d("X", 9000, 400, r"\\pc\c"), d("Y", 9000, 402, r"\\nas\d"), d("Z", 0, 0, r"\\nas\asleep")];
         mark_same_disk(&mut v);
         let same: Vec<_> = v.iter().map(|d| d.same_as.as_deref()).collect();
         assert_eq!(same, [None, Some("U"), None, None, Some("U"), None]);
         assert_eq!((v[1].used(), v[1].space_text().as_str()), (None, "Same disk as U"));
+    }
+
+    #[test]
+    fn a_network_drive_that_is_off_shows_and_says_so() {
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let on = up.clone();
+        let ask = move |r: &str| match r {
+            "P:\\" => (Reach::Here, 1000, 250),
+            "Q:\\" if on.load(std::sync::atomic::Ordering::SeqCst) => (Reach::Here, 500, 100),
+            "Q:\\" => (Reach::Away, 0, 0),
+            _ => {
+                let _ = held.lock().unwrap().recv();
+                (Reach::Away, 0, 0)
+            }
+        };
+        let s = Arc::new(Sizes { ask: Box::new(ask), known: Default::default(), answer: Condvar::new(), wait: Duration::from_millis(200), patience: Duration::from_millis(900), again: Duration::from_millis(50) });
+        let list = || listed(["P", "Q", "R"].map(|l| (format!("{l}:"), format!(r"\\nas{l}\x"))).into(), &s);
+        let say = || list().iter().map(|d| d.space_text()).collect::<Vec<_>>();
+        let t = Instant::now();
+        let v = list();
+        assert!(t.elapsed() < Duration::from_millis(800), "the list doesn't wait for R");
+        assert_eq!(v.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["x (P:)", "x (Q:)", "x (R:)"]);
+        assert_eq!(v.iter().map(|d| d.reach).collect::<Vec<_>>(), [Reach::Here, Reach::Away, Reach::Asking]);
+        assert_eq!(say(), ["250 bytes free of 1000 bytes", "Not answering right now", "Asking for its size…"]);
+        // R still hasn't answered, and Q is switched on meanwhile.
+        up.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1000));
+        say();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(say()[1..], ["100 bytes free of 500 bytes", "Not answering right now"]);
+        drop(hold);
     }
 
     /// Every letter Windows calls a network drive is in the list. Only says

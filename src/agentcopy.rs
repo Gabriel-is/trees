@@ -420,6 +420,9 @@ fn space_data(r: &ScanResult) -> (String, Value) {
     if let Some((cap, free)) = r.volume {
         t.push_str(&format!("- Drive: {} free of {}\n", human_size(free), human_size(cap)));
     }
+    if r.unsure > 0 {
+        t.push_str(&format!("- May be too high: {} files counted at full length, Windows didn't say what they take\n", group(r.unsure)));
+    }
     let kids: Vec<&Node> = tr.children.iter().filter(|c| !c.unseen).collect();
     if !kids.is_empty() {
         t.push_str("\nBiggest inside:\n");
@@ -445,6 +448,7 @@ fn space_data(r: &ScanResult) -> (String, Value) {
         "bytes": tr.size,
         "files": tr.files,
         "scanned_unix": r.started,
+        "files_counted_at_full_length": r.unsure,
         "drive": r.volume.map(|(cap, free)| json!({"capacity_bytes": cap, "free_bytes": free})),
         "biggest_inside": kids.iter().take(JSON_ITEMS).map(|c| json!({"name": c.name, "bytes": c.size, "files": c.files, "folder": c.is_dir && !c.aggregate})).collect::<Vec<_>>(),
         "by_type": cats.iter().map(|(id, (b, n))| json!({"category": id, "label": crate::space::view::cat_label(id), "bytes": b, "files": n})).collect::<Vec<_>>(),
@@ -795,11 +799,13 @@ mod tests {
             full: 0,
             read: 1,
             reused: 0,
+            unsure: 2,
             index: Default::default(),
         };
         let c = space_summary(&r);
         assert!(c.text.contains("Drive: 3.91 KB free"), "{}", c.text);
         assert!(c.text.contains("big.iso"));
+        assert!(c.text.contains("May be too high: 2"));
         assert_eq!(c.json["data"]["drive"]["free_bytes"], 4000);
         check_envelope(&c, kind::SPACE_SUMMARY);
         let tips = crate::space::tips::plan(&r.analysis, None);
