@@ -806,6 +806,7 @@ mod tests {
         assert!(c.text.contains("Drive: 3.91 KB free"), "{}", c.text);
         assert!(c.text.contains("big.iso"));
         assert!(c.text.contains("May be too high: 2"));
+        assert_eq!(c.json["data"]["files_counted_at_full_length"], 2);
         assert_eq!(c.json["data"]["drive"]["free_bytes"], 4000);
         check_envelope(&c, kind::SPACE_SUMMARY);
         let tips = crate::space::tips::plan(&r.analysis, None);
