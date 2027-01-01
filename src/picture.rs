@@ -11,8 +11,10 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::{bmp::BmpEncoder, jpeg::JpegEncoder, png::{PngDecoder, PngEncoder}, webp::{WebPDecoder, WebPEncoder}};
 use image::{imageops, AnimationDecoder, DynamicImage, ExtendedColorType, ImageFormat, ImageDecoder, ImageEncoder, ImageReader, Rgba, RgbaImage};
 
-/// Longest side a picture can be saved with.
-pub const MAX_SIDE: u32 = 30_000;
+/// Longest side a picture can be resized to, and the most pixels: resizing
+/// needs several times that in memory.
+pub const MAX_SIDE: u32 = 16_000;
+const MAX_PIXELS: u64 = 100_000_000;
 
 /// A picture as it was opened, the right way up.
 #[derive(Clone)]
@@ -112,6 +114,11 @@ impl Edit {
         self.crop
     }
 
+    /// Comes out in the size the other one was given.
+    pub fn sized_like(&mut self, other: &Edit) {
+        self.size = other.size;
+    }
+
     pub fn uncrop(&mut self) {
         self.crop = WHOLE;
         self.size = None;
@@ -130,6 +137,9 @@ impl Edit {
     pub fn resize(&mut self, size: Option<(u32, u32)>) -> Result<()> {
         if size.is_some_and(|(w, h)| w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE) {
             bail!("each side has to be 1 to {MAX_SIDE} pixels");
+        }
+        if size.is_some_and(|(w, h)| w as u64 * h as u64 > MAX_PIXELS) {
+            bail!("that's over {} megapixels", MAX_PIXELS / 1_000_000);
         }
         self.size = size;
         Ok(())
@@ -407,6 +417,7 @@ mod tests {
         }
         e.crop([0.999, 0.999, 1.0, 1.0]).unwrap();
         assert_eq!(e.apply(&small()).dimensions(), (1, 1));
+        assert!(e.resize(Some((MAX_SIDE, MAX_SIDE))).is_err());
         assert!(e.resize(Some((0, 5))).is_err() && e.resize(Some((MAX_SIDE + 1, 5))).is_err());
         e.resize(Some((7, 5))).unwrap();
         assert_eq!(e.apply(&small()).dimensions(), (7, 5));

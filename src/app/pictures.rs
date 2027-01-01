@@ -2,7 +2,10 @@
 //! the whole window while it's open, so that no key meant for it reaches the
 //! files behind it.
 
+use std::sync::mpsc::TryRecvError;
+
 use super::*;
+use crate::labels::Labels;
 use crate::picture::{self, Edit, Format, History, Opened};
 
 /// Longest side of the copy that's shown while editing.
@@ -40,497 +43,9 @@ pub(super) struct PictureUi {
     leaving: Option<Leave>,
 }
 
-struct Saved {
-    at: PathBuf,
-    edit: Edit,
-    /// None: it's a copy.
-    stamp: Option<(u64, std::time::SystemTime)>,
-}
-
-#[derive(Clone, PartialEq)]
-enum Leave {
-    Close,
-    Open(PathBuf),
-    Quit,
-}
-
-/// Which sides of the crop move with the mouse, and where from.
-#[derive(Clone, Copy)]
-struct Grip {
-    sides: [bool; 4],
-    at: [f32; 2],
-    from: [f32; 4],
-}
-
-fn stamp(p: &Path) -> Option<(u64, std::time::SystemTime)> {
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.len(), m.modified().ok()?))
-}
-
 impl PictureUi {
-    fn open(path: PathBuf, others: Vec<PathBuf>, ctx: &egui::Context) -> Self {
-        let (tx, rx) = channel();
-        let (p, c) = (path.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let r = picture::open(&p).map(|o| {
-                let (w, h) = o.pixels.dimensions();
-                let small = if w.max(h) > SHOWN_SIDE {
-                    let by = SHOWN_SIDE as f32 / w.max(h) as f32;
-                    Arc::new(image::imageops::thumbnail(&*o.pixels, ((w as f32 * by) as u32).max(1), ((h as f32 * by) as u32).max(1)))
-                } else {
-                    o.pixels.clone()
-                };
-                (o, small)
-            });
-            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
-            c.request_repaint();
-        });
-        PictureUi {
-            stamp: stamp(&path),
-            path,
-            others,
-            opening: Some(rx),
-            picture: None,
-            error: None,
-            history: History::default(),
-            saved: Edit::default(),
-            draft: None,
-            texture: None,
-            drawing: None,
-            crop: None,
-            shape: None,
-            grip: None,
-            size: None,
-            zoom: None,
-            pan: egui::Vec2::ZERO,
-            saving: None,
-            leaving: None,
-        }
-    }
-
-    fn changed(&self) -> bool {
-        *self.history.now() != self.saved
-    }
-
-    /// What's on screen: with the crop tool open, all of the picture.
-    fn showing(&self) -> Edit {
-        let mut e = self.draft.as_ref().unwrap_or(self.history.now()).clone();
-        let _ = e.resize(None);
-        if self.crop.is_some() {
-            e.uncrop();
-        }
-        e
-    }
-
-    fn change(&mut self, f: impl FnOnce(&mut Edit)) {
-        let mut e = self.history.now().clone();
-        f(&mut e);
-        self.history.change(e);
-        self.size = None;
-    }
-
-    fn pixels(&self) -> (u32, u32) {
-        self.picture.as_ref().map_or((0, 0), |p| p.0.pixels.dimensions())
-    }
-
-    fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(r) = self.opening.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.opening = None;
-            match r {
-                Ok(p) => self.picture = Some(p),
-                Err(e) => self.error = Some(e),
-            }
-        }
-        if let Some((edit, img)) = self.drawing.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.drawing = None;
-            self.texture = Some((edit, ctx.load_texture("picture", img, egui::TextureOptions::LINEAR)));
-        }
-        let want = self.showing();
-        if let (Some((_, small)), None) = (&self.picture, &self.drawing) {
-            if self.texture.as_ref().is_none_or(|t| t.0 != want) {
-                let (tx, rx) = channel();
-                let (small, c) = (small.clone(), ctx.clone());
-                std::thread::spawn(move || {
-                    let img = want.apply(&small);
-                    let size = [img.width() as usize, img.height() as usize];
-                    let _ = tx.send((want, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
-                    c.request_repaint();
-                });
-                self.drawing = Some(rx);
-            }
-        }
-    }
-
-    /// Writes the file on a thread. `copy`: beside the original, as that kind.
-    fn save(&mut self, copy: Option<Format>, ctx: &egui::Context) -> Result<(), String> {
-        let Some((opened, _)) = &self.picture else { return Err("The picture isn't open yet.".into()) };
-        if self.saving.is_some() {
-            return Err("It's being saved already.".into());
-        }
-        let format = match copy {
-            Some(f) => f,
-            None if opened.moving => return Err("This picture moves, and saving would keep only its first frame. Save a copy instead.".into()),
-            None => Format::of(&self.path).ok_or("trees can't save this kind. Save a copy as JPG or PNG instead.")?,
-        };
-        let (opened, edit, path, was, c) = (opened.clone(), self.history.now().clone(), self.path.clone(), self.stamp, ctx.clone());
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let r = write(&opened, &edit, &path, format, copy.is_some(), was).map(|at| Saved { stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, edit });
-            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
-            c.request_repaint();
-        });
-        self.saving = Some(rx);
-        Ok(())
-    }
-}
-
-fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>) -> anyhow::Result<PathBuf> {
-    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no folder to save in"))?;
-    let bytes = picture::encode(opened, edit, format)?;
-    if copy {
-        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        return fileops::write_new(dir, &format!("{stem} (edited).{}", format.extension()), &bytes);
-    }
-    anyhow::ensure!(stamp(path) == was, "another program changed {} since it was opened. Save a copy instead", path.display());
-    fileops::write_over(path, &bytes)?;
-    Ok(path.to_path_buf())
-}
-
-/// Keeps a crop inside the picture, and in the shape asked for. `shape`:
-/// width to height, as parts of the picture. `hold`: the sides that moved.
-fn fitted([l, t, r, b]: [f32; 4], shape: Option<f32>, moved: [bool; 4]) -> [f32; 4] {
-    const LEAST: f32 = 0.01;
-    let (mut l, mut r) = (l.min(r).clamp(0.0, 1.0 - LEAST), l.max(r).clamp(LEAST, 1.0));
-    let (mut t, mut b) = (t.min(b).clamp(0.0, 1.0 - LEAST), t.max(b).clamp(LEAST, 1.0));
-    if r - l < LEAST {
-        if moved[0] { l = (r - LEAST).max(0.0) } else { r = (l + LEAST).min(1.0) }
-    }
-    if b - t < LEAST {
-        if moved[1] { t = (b - LEAST).max(0.0) } else { b = (t + LEAST).min(1.0) }
-    }
-    if let Some(shape) = shape.filter(|s| s.is_finite() && *s > 0.0) {
-        // Only up or down was pulled: the width follows. Else the height does.
-        let (mut w, mut h) = if (moved[1] || moved[3]) && !(moved[0] || moved[2]) { ((b - t) * shape, b - t) } else { (r - l, (r - l) / shape) };
-        let (room_w, room_h) = (if moved[0] { r } else { 1.0 - l }, if moved[1] { b } else { 1.0 - t });
-        let by = (room_w / w).min(room_h / h).min(1.0);
-        (w, h) = (w * by, h * by);
-        if moved[0] { l = r - w } else { r = l + w }
-        if moved[1] { t = b - h } else { b = t + h }
-    }
-    [l.max(0.0), t.max(0.0), r.min(1.0), b.min(1.0)]
-}
-
-impl App {
-    /// Pictures trees can show open here; others in their own program.
-    pub(super) fn opens_here(p: &Path) -> bool {
-        entries::DECODABLE_IMAGE_EXT.contains(&entries::ext_of(&p.to_string_lossy()).as_str())
-    }
-
-    pub(super) fn open_picture(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if let Some(p) = &mut self.picture {
-            if p.changed() {
-                p.leaving = Some(Leave::Open(path));
-                return;
-            }
-        }
-        let t = self.tab_ref();
-        let others: Vec<PathBuf> = t.visible.iter().filter_map(|&i| t.entries.get(i)).filter(|e| !e.is_dir && Self::opens_here(&e.path)).map(|e| e.path.clone()).collect();
-        // The list behind may have changed meanwhile: then the one from before.
-        let others = match self.picture.take() {
-            Some(p) if !others.contains(&path) => p.others,
-            _ => others,
-        };
-        if let Some(p) = &mut self.hover {
-            p.stop();
-        }
-        self.picture = Some(PictureUi::open(path, others, ctx));
-    }
-
-    /// True: it's closed, or there was none. Else the person is asked.
-    fn leave_picture(&mut self, how: Leave, ctx: &egui::Context) -> bool {
-        match &mut self.picture {
-            Some(p) if p.changed() || p.saving.is_some() => {
-                p.leaving = Some(how);
-                false
-            }
-            _ => {
-                self.left_picture(how, ctx);
-                true
-            }
-        }
-    }
-
-    fn left_picture(&mut self, how: Leave, ctx: &egui::Context) {
-        if let Leave::Open(path) = how {
-            if let Some(p) = &mut self.picture {
-                p.saved = p.history.now().clone(); // not asked about again
-            }
-            return self.open_picture(path, ctx);
-        }
-        let last = self.picture.take().map(|p| p.path);
-        self.tab().dirty_since.get_or_insert(0.0);
-        if let Some(p) = last {
-            self.thumbs.forget(&p);
-        }
-        if how == Leave::Quit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-    }
-
-    /// The window is being closed: true if a picture has changes to ask about.
-    pub(super) fn picture_holds_window(&mut self) -> bool {
-        let Some(p) = self.picture.as_mut().filter(|p| p.changed() || p.saving.is_some()) else { return false };
-        p.leaving = Some(Leave::Quit);
-        true
-    }
-
-    fn step_picture(&mut self, by: isize, ctx: &egui::Context) {
-        let Some(p) = &self.picture else { return };
-        let Some(i) = p.others.iter().position(|o| *o == p.path) else { return };
-        if let Some(next) = i.checked_add_signed(by).and_then(|i| p.others.get(i)).cloned() {
-            self.leave_picture(Leave::Open(next), ctx);
-        }
-    }
-
-    fn save_picture(&mut self, copy: Option<Format>, ctx: &egui::Context) {
-        if let Some(Err(e)) = self.picture.as_mut().map(|p| p.save(copy, ctx)) {
-            self.toast(e);
-        }
-    }
-
-    fn poll_picture(&mut self, ctx: &egui::Context) {
-        let Some(p) = &mut self.picture else { return };
-        p.poll(ctx);
-        let Some(r) = p.saving.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
-        p.saving = None;
-        match r {
-            Ok(s) => {
-                let over = s.stamp.is_some();
-                p.saved = s.edit;
-                if over {
-                    p.stamp = s.stamp;
-                }
-                let leaving = p.leaving.take();
-                self.thumbs.forget(&s.at);
-                let name = s.at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.toast(if over { format!("Saved {name}. The one before is in the Recycle Bin.") } else { format!("Saved a copy: {name}") });
-                if let Some(how) = leaving {
-                    self.leave_picture(how, ctx);
-                }
-            }
-            Err(e) => {
-                p.leaving = None;
-                self.toast(format!("Couldn't save: {e}"));
-            }
-        }
-    }
-
-    pub(super) fn picture_view(&mut self, ctx: &egui::Context, asking: bool) {
-        self.poll_picture(ctx);
-        let th = self.theme;
-        if !asking {
-            self.picture_keys(ctx);
-        }
-        egui::TopBottomPanel::top("picture-bar").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin::symmetric(10, 8))).show(ctx, |ui| self.picture_bar(ui, ctx));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(th.extreme)).show(ctx, |ui| self.picture_canvas(ui));
-        self.picture_question(ctx);
-    }
-
-    fn picture_keys(&mut self, ctx: &egui::Context) {
-        let Some(p) = &mut self.picture else { return };
-        if p.leaving.is_some() {
-            return;
-        }
-        let typing = ctx.wants_keyboard_input();
-        let (m, keys) = ctx.input(|i| (i.modifiers, i.events.iter().filter_map(|e| if let egui::Event::Key { key, pressed: true, .. } = e { Some(*key) } else { None }).collect::<Vec<_>>()));
-        for k in keys {
-            let Some(p) = &mut self.picture else { return };
-            match (k, m.command) {
-                (Key::Escape, _) if p.crop.is_some() => p.crop = None,
-                (Key::Escape, _) if p.size.is_some() => p.size = None,
-                (Key::Escape, _) => {
-                    self.leave_picture(Leave::Close, ctx);
-                }
-                (Key::Enter, _) if p.crop.is_some() => self.finish_crop(),
-                (Key::S, true) => self.save_picture(None, ctx),
-                _ if typing => {}
-                (Key::Z, true) if m.shift => {
-                    p.history.redo();
-                }
-                (Key::Z, true) => {
-                    p.history.undo();
-                }
-                (Key::Y, true) => {
-                    p.history.redo();
-                }
-                (Key::ArrowLeft, false) => self.step_picture(-1, ctx),
-                (Key::ArrowRight, false) => self.step_picture(1, ctx),
-                _ => {}
-            }
-        }
-    }
-
-    fn finish_crop(&mut self) {
-        let Some(p) = &mut self.picture else { return };
-        if let Some(c) = p.crop.take() {
-            p.change(|e| {
-                let _ = e.crop(c);
-            });
-            (p.zoom, p.pan) = (None, egui::Vec2::ZERO);
-        }
-    }
-
-    fn picture_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let th = self.theme;
-        let Some(p) = &mut self.picture else { return };
-        let ready = p.picture.is_some();
-        let (at, n) = (p.others.iter().position(|o| *o == p.path), p.others.len());
-        let whole = p.pixels();
-        let (w, h) = p.history.now().size_of(whole);
-        let mut step = 0;
-        let (mut close, mut done_crop, mut save, mut usual) = (false, false, None, false);
-        ui.horizontal_wrapped(|ui| {
-            close = icons::button(ui, Icon::Close, 30.0, false, true, "Back to the files (Esc)").clicked();
-            if icons::button(ui, Icon::Back, 30.0, false, at.is_some_and(|i| i > 0), "The one before (Left)").clicked() {
-                step = -1;
-            }
-            if icons::button(ui, Icon::Forward, 30.0, false, at.is_some_and(|i| i + 1 < n), "The next one (Right)").clicked() {
-                step = 1;
-            }
-            let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            ui.label(RichText::new(format!("{}{}", truncate(&name, 40), if p.changed() { " *" } else { "" })).color(th.text).strong()).on_hover_text(p.path.display().to_string());
-            if ready {
-                ui.label(RichText::new(format!("{w} × {h}")).color(th.text_weak));
-            }
-            ui.separator();
-            if p.crop.is_some() {
-                let whole = p.showing().size_of(whole);
-                for (label, shape) in [("Any shape", None), ("Square", Some(1.0)), ("4:3", Some(4.0 / 3.0)), ("3:2", Some(1.5)), ("16:9", Some(16.0 / 9.0)), ("9:16", Some(9.0 / 16.0))] {
-                    if ui.selectable_label(p.shape == shape, label).clicked() {
-                        p.shape = shape;
-                        p.crop = p.crop.map(|c| fitted(c, shape.map(|s| s * whole.1 as f32 / whole.0.max(1) as f32), [false, false, true, true]));
-                    }
-                }
-                done_crop = ui.add(egui::Button::new(RichText::new("Crop").color(Color32::WHITE)).fill(th.accent)).on_hover_text("Enter").clicked();
-                if ui.button("Cancel").clicked() {
-                    p.crop = None;
-                }
-                return;
-            }
-            ui.add_enabled_ui(ready, |ui| {
-                if ui.button("Crop").clicked() {
-                    p.crop = Some(p.history.now().cropped());
-                    (p.zoom, p.pan) = (None, egui::Vec2::ZERO);
-                }
-                if ui.button("⟲").on_hover_text("Turn left").clicked() {
-                    p.change(Edit::turn_left);
-                }
-                if ui.button("⟳").on_hover_text("Turn right").clicked() {
-                    p.change(Edit::turn_right);
-                }
-                ui.menu_button("Flip", |ui| {
-                    if ui.button("Left and right").clicked() {
-                        p.change(Edit::flip_across);
-                        ui.close_menu();
-                    }
-                    if ui.button("Top and bottom").clicked() {
-                        p.change(Edit::flip_down);
-                        ui.close_menu();
-                    }
-                });
-                let mut e = p.draft.as_ref().unwrap_or(p.history.now()).clone();
-                let mut deg = e.straightened_by();
-                ui.spacing_mut().slider_width = 110.0;
-                let r = ui.add(egui::Slider::new(&mut deg, -45.0..=45.0).suffix("°").fixed_decimals(1).text("Straighten"));
-                if r.changed() {
-                    e.straighten(deg);
-                    p.draft = Some(e);
-                }
-                if !r.dragged() && !r.has_focus() {
-                    if let Some(e) = p.draft.take() {
-                        p.history.change(e);
-                    }
-                }
-                if p.size.is_none() {
-                    if ui.button("Resize").clicked() {
-                        p.size = Some((w.to_string(), h.to_string()));
-                    }
-                } else if let Some((tw, thigh)) = &mut p.size {
-                    let a = ui.add(egui::TextEdit::singleline(tw).desired_width(54.0));
-                    ui.label("×");
-                    let b = ui.add(egui::TextEdit::singleline(thigh).desired_width(54.0));
-                    // The other side follows, so nothing is stretched.
-                    let side = |s: &str, from: u32, to: u32| s.trim().parse::<f64>().ok().map(|v| ((v * to as f64 / from.max(1) as f64).round().max(1.0) as u64).to_string());
-                    if a.changed() {
-                        *thigh = side(tw, w, h).unwrap_or_default();
-                    } else if b.changed() {
-                        *tw = side(thigh, h, w).unwrap_or_default();
-                    }
-                    let size = tw.trim().parse().ok().zip(thigh.trim().parse().ok());
-                    let mut e = p.history.now().clone();
-                    let fits = size.is_some() && e.resize(size).is_ok();
-                    let enter = (a.lost_focus() || b.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
-                    let hint = format!("Each side can be 1 to {} pixels", picture::MAX_SIDE);
-                    if ui.add_enabled(fits, egui::Button::new("Set")).on_disabled_hover_text(hint).clicked() || (enter && fits) {
-                        p.history.change(e);
-                        p.size = None;
-                    }
-                }
-                ui.separator();
-                if ui.add_enabled(p.history.can_undo(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
-                    p.history.undo();
-                    p.size = None;
-                }
-                if ui.add_enabled(p.history.can_redo(), egui::Button::new("Redo")).on_hover_text("Ctrl+Y").clicked() {
-                    p.history.redo();
-                    p.size = None;
-                }
-                ui.separator();
-                let fit = p.zoom.is_none();
-                if ui.selectable_label(fit, "Fit").clicked() {
-                    (p.zoom, p.pan) = (None, egui::Vec2::ZERO);
-                }
-                if ui.selectable_label(p.zoom == Some(1.0), "100%").clicked() {
-                    (p.zoom, p.pan) = (Some(1.0), egui::Vec2::ZERO);
-                }
-                ui.separator();
-                if p.saving.is_some() {
-                    ui.spinner();
-                } else {
-                    if ui.add_enabled(p.changed(), egui::Button::new("Save")).on_hover_text("Ctrl+S. The one before goes to the Recycle Bin.").clicked() {
-                        save = Some(None);
-                    }
-                    ui.menu_button("Save a copy", |ui| {
-                        for (label, f) in [("JPG, small", Format::Jpeg(92)), ("PNG, exact", Format::Png), ("WebP, exact", Format::WebP), ("BMP", Format::Bmp)] {
-                            if ui.button(label).clicked() {
-                                save = Some(Some(f));
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                }
-            });
-            usual = ui.button("Other app").on_hover_text("Open it in the program Windows uses for these").clicked();
-        });
-        let path = p.path.clone();
-        if close {
-            self.leave_picture(Leave::Close, ctx);
-        } else if step != 0 {
-            self.step_picture(step, ctx);
-        } else if done_crop {
-            self.finish_crop();
-        } else if let Some(copy) = save {
-            self.save_picture(copy, ctx);
-        } else if usual {
-            if let Err(e) = shell::open(&path) {
-                self.toast(format!("{e:#}"));
-            }
-        }
-    }
-
-    fn picture_canvas(&mut self, ui: &mut egui::Ui) {
-        let th = self.theme;
-        let Some(p) = &mut self.picture else { return };
+    fn canvas(&mut self, ui: &mut egui::Ui, th: &Theme) {
+        let p = self;
         let (area, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let middle = |text: &str| {
             ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(15.0), th.text_weak);
@@ -540,7 +55,11 @@ impl App {
         }
         let Some((drawn, tex)) = &p.texture else { return middle("Opening…") };
         // Sizes come from what's drawn, which may be a moment behind.
-        let (w, h) = drawn.size_of(p.picture.as_ref().map_or((1, 1), |p| p.0.pixels.dimensions()));
+        let mut shape = drawn.clone();
+        if p.crop.is_none() {
+            shape.sized_like(p.history.now());
+        }
+        let (w, h) = shape.size_of(p.picture.as_ref().map_or((1, 1), |p| p.0.pixels.dimensions()));
         let real = vec2(w as f32, h as f32) / ui.ctx().pixels_per_point();
         let room = area.shrink(if p.crop.is_some() { 28.0 } else { 8.0 }).size().max(vec2(1.0, 1.0));
         let fit = (room.x / real.x).min(room.y / real.y).min(1.0);
@@ -647,6 +166,557 @@ impl App {
             painter.rect_filled(egui::Rect::from_center_size(q, vec2(10.0, 10.0)), CornerRadius::same(2), Color32::WHITE);
         }
     }
+}
+
+struct Saved {
+    at: PathBuf,
+    edit: Edit,
+    /// None: it's a copy.
+    stamp: Option<(u64, std::time::SystemTime)>,
+    /// The tags couldn't be put on the changed file.
+    untagged: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum Leave {
+    Close,
+    Open(PathBuf),
+    Quit,
+}
+
+/// Which sides of the crop move with the mouse, and where from.
+#[derive(Clone, Copy)]
+struct Grip {
+    sides: [bool; 4],
+    at: [f32; 2],
+    from: [f32; 4],
+}
+
+fn stamp(p: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// What a thread sent. One that died counts as an answer too: the screen
+/// must not wait for it forever.
+fn answer<T>(rx: &mut Option<Receiver<T>>, died: impl FnOnce() -> Option<T>) -> Option<T> {
+    match rx.as_ref()?.try_recv() {
+        Ok(v) => {
+            *rx = None;
+            Some(v)
+        }
+        Err(TryRecvError::Disconnected) => {
+            *rx = None;
+            died()
+        }
+        Err(TryRecvError::Empty) => None,
+    }
+}
+
+impl PictureUi {
+    fn open(path: PathBuf, others: Vec<PathBuf>, ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let (p, c) = (path.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = picture::open(&p).map(|o| {
+                let (w, h) = o.pixels.dimensions();
+                let small = if w.max(h) > SHOWN_SIDE {
+                    let by = SHOWN_SIDE as f32 / w.max(h) as f32;
+                    Arc::new(image::imageops::thumbnail(&*o.pixels, ((w as f32 * by) as u32).max(1), ((h as f32 * by) as u32).max(1)))
+                } else {
+                    o.pixels.clone()
+                };
+                (o, small)
+            });
+            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+            c.request_repaint();
+        });
+        PictureUi {
+            stamp: stamp(&path),
+            path,
+            others,
+            opening: Some(rx),
+            picture: None,
+            error: None,
+            history: History::default(),
+            saved: Edit::default(),
+            draft: None,
+            texture: None,
+            drawing: None,
+            crop: None,
+            shape: None,
+            grip: None,
+            size: None,
+            zoom: None,
+            pan: egui::Vec2::ZERO,
+            saving: None,
+            leaving: None,
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.draft.as_ref().unwrap_or(self.history.now()) != &self.saved
+    }
+
+    /// A slider that's still held counts as let go.
+    fn settle(&mut self) {
+        if let Some(e) = self.draft.take() {
+            self.history.change(e);
+        }
+    }
+
+    /// In the middle of something by hand.
+    fn busy(&self) -> bool {
+        self.crop.is_some() || self.draft.is_some() || self.size.is_some() || self.leaving.is_some()
+    }
+
+    /// What's on screen: with the crop tool open, all of the picture.
+    fn showing(&self) -> Edit {
+        let mut e = self.draft.as_ref().unwrap_or(self.history.now()).clone();
+        let _ = e.resize(None);
+        if self.crop.is_some() {
+            e.uncrop();
+        }
+        e
+    }
+
+    fn change(&mut self, f: impl FnOnce(&mut Edit)) {
+        let mut e = self.history.now().clone();
+        f(&mut e);
+        self.history.change(e);
+        self.size = None;
+    }
+
+    fn pixels(&self) -> (u32, u32) {
+        self.picture.as_ref().map_or((0, 0), |p| p.0.pixels.dimensions())
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(r) = answer(&mut self.opening, || Some(Err("it couldn't be read".into()))) {
+            match r {
+                Ok(p) => self.picture = Some(p),
+                Err(e) => self.error = Some(e),
+            }
+        }
+        let drawn = answer(&mut self.drawing, || {
+            self.error = Some("it couldn't be drawn".into());
+            None
+        });
+        if let Some((edit, img)) = drawn {
+            self.texture = Some((edit, ctx.load_texture("picture", img, egui::TextureOptions::LINEAR)));
+        }
+        let want = self.showing();
+        if let (Some((_, small)), None, None) = (&self.picture, &self.drawing, &self.error) {
+            if self.texture.as_ref().is_none_or(|t| t.0 != want) {
+                let (tx, rx) = channel();
+                let (small, c) = (small.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let img = want.apply(&small);
+                    let size = [img.width() as usize, img.height() as usize];
+                    let _ = tx.send((want, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+                    c.request_repaint();
+                });
+                self.drawing = Some(rx);
+            }
+        }
+    }
+
+    /// Writes the file on a thread. `copy`: beside the original, as that kind.
+    fn save(&mut self, copy: Option<Format>, ctx: &egui::Context) -> Result<(), String> {
+        self.settle();
+        let Some((opened, _)) = &self.picture else { return Err("The picture isn't open yet.".into()) };
+        if self.saving.is_some() {
+            return Err("It's being saved already.".into());
+        }
+        let format = match copy {
+            Some(f) => f,
+            None if opened.moving => return Err("This picture moves, and saving would keep only its first frame. Save a copy instead.".into()),
+            None => Format::of(&self.path).ok_or("trees can't save this kind. Save a copy as JPG or PNG instead.")?,
+        };
+        let (opened, edit, path, was, c) = (opened.clone(), self.history.now().clone(), self.path.clone(), self.stamp, ctx.clone());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &crate::labels::db_path()).map(|(at, untagged)| Saved { stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, edit, untagged });
+            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+            c.request_repaint();
+        });
+        self.saving = Some(rx);
+        Ok(())
+    }
+}
+
+fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>, labels: &Path) -> anyhow::Result<(PathBuf, bool)> {
+    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no folder to save in"))?;
+    let bytes = picture::encode(opened, edit, format)?;
+    if copy {
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        return Ok((fileops::write_new(dir, &format!("{stem} (edited).{}", format.extension()), &bytes)?, false));
+    }
+    anyhow::ensure!(stamp(path) == was, "another program changed {} since it was opened. Save a copy instead", path.display());
+    // Tags belong to what's in a file, so they're put on the new contents.
+    // No store yet: nothing has a tag.
+    let store = labels.is_file().then(|| Labels::open_at(labels).and_then(|l| Ok((l.hash_for(path)?, l))));
+    fileops::write_over(path, &bytes)?;
+    let carried = store.is_none_or(|s| s.and_then(|(old, l)| l.carry(&old, &l.hash_for(path)?)).is_ok());
+    Ok((path.to_path_buf(), !carried))
+}
+
+/// Keeps a crop inside the picture, and in the shape asked for. `shape`:
+/// width to height, as parts of the picture. `hold`: the sides that moved.
+fn fitted([l, t, r, b]: [f32; 4], shape: Option<f32>, moved: [bool; 4]) -> [f32; 4] {
+    const LEAST: f32 = 0.01;
+    let (mut l, mut r) = (l.min(r).clamp(0.0, 1.0 - LEAST), l.max(r).clamp(LEAST, 1.0));
+    let (mut t, mut b) = (t.min(b).clamp(0.0, 1.0 - LEAST), t.max(b).clamp(LEAST, 1.0));
+    if r - l < LEAST {
+        if moved[0] { l = (r - LEAST).max(0.0) } else { r = (l + LEAST).min(1.0) }
+    }
+    if b - t < LEAST {
+        if moved[1] { t = (b - LEAST).max(0.0) } else { b = (t + LEAST).min(1.0) }
+    }
+    if let Some(shape) = shape.filter(|s| s.is_finite() && *s > 0.0) {
+        // Only up or down was pulled: the width follows. Else the height does.
+        let (mut w, mut h) = if (moved[1] || moved[3]) && !(moved[0] || moved[2]) { ((b - t) * shape, b - t) } else { (r - l, (r - l) / shape) };
+        let (room_w, room_h) = (if moved[0] { r } else { 1.0 - l }, if moved[1] { b } else { 1.0 - t });
+        let by = (room_w / w).min(room_h / h).min(1.0);
+        (w, h) = (w * by, h * by);
+        if moved[0] { l = r - w } else { r = l + w }
+        if moved[1] { t = b - h } else { b = t + h }
+    }
+    [l.max(0.0), t.max(0.0), r.min(1.0), b.min(1.0)]
+}
+
+impl App {
+    /// Pictures trees can show open here; others in their own program.
+    pub(super) fn opens_here(p: &Path) -> bool {
+        entries::DECODABLE_IMAGE_EXT.contains(&entries::ext_of(&p.to_string_lossy()).as_str())
+    }
+
+    /// False: the person is asked about the one that's open first.
+    pub(super) fn open_picture(&mut self, path: PathBuf, ctx: &egui::Context) -> bool {
+        if let Some(p) = &mut self.picture {
+            p.settle();
+            if p.changed() || p.saving.is_some() {
+                p.leaving = Some(Leave::Open(path));
+                return false;
+            }
+        }
+        let t = self.tab_ref();
+        let others: Vec<PathBuf> = t.visible.iter().filter_map(|&i| t.entries.get(i)).filter(|e| !e.is_dir && Self::opens_here(&e.path)).map(|e| e.path.clone()).collect();
+        // The list behind may have changed meanwhile: then the one from before.
+        let others = match self.picture.take() {
+            Some(p) if !others.contains(&path) => p.others,
+            _ => others,
+        };
+        if let Some(p) = &mut self.hover {
+            p.stop();
+        }
+        self.picture = Some(PictureUi::open(path, others, ctx));
+        true
+    }
+
+    /// Starts with the crop tool open (captures).
+    pub(super) fn crop_picture(&mut self) {
+        if let Some(p) = &mut self.picture {
+            p.crop = Some([0.2, 0.15, 0.8, 0.85]);
+        }
+    }
+
+    /// True: it's closed, or there was none. Else the person is asked.
+    fn leave_picture(&mut self, how: Leave, ctx: &egui::Context) -> bool {
+        if let Some(p) = &mut self.picture {
+            p.settle();
+        }
+        match &mut self.picture {
+            Some(p) if p.changed() || p.saving.is_some() => {
+                p.leaving = Some(how);
+                false
+            }
+            _ => {
+                self.left_picture(how, ctx);
+                true
+            }
+        }
+    }
+
+    fn left_picture(&mut self, how: Leave, ctx: &egui::Context) {
+        if let Leave::Open(path) = how {
+            if let Some(p) = &mut self.picture {
+                p.saved = p.history.now().clone(); // not asked about again
+            }
+            self.open_picture(path, ctx);
+            return;
+        }
+        let last = self.picture.take().map(|p| p.path);
+        self.tab().dirty_since.get_or_insert(0.0);
+        if let Some(p) = last {
+            self.thumbs.forget(&p);
+        }
+        if how == Leave::Quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// The window is being closed: true if a picture has changes to ask about.
+    pub(super) fn picture_holds_window(&mut self) -> bool {
+        let Some(p) = self.picture.as_mut().filter(|p| p.changed() || p.saving.is_some()) else { return false };
+        p.leaving = Some(Leave::Quit);
+        true
+    }
+
+    fn step_picture(&mut self, by: isize, ctx: &egui::Context) {
+        let Some(p) = &self.picture else { return };
+        let Some(i) = p.others.iter().position(|o| *o == p.path) else { return };
+        if let Some(next) = i.checked_add_signed(by).and_then(|i| p.others.get(i)).cloned() {
+            self.leave_picture(Leave::Open(next), ctx);
+        }
+    }
+
+    fn save_picture(&mut self, copy: Option<Format>, ctx: &egui::Context) {
+        if let Some(Err(e)) = self.picture.as_mut().map(|p| p.save(copy, ctx)) {
+            self.toast(e);
+        }
+    }
+
+    fn poll_picture(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.picture else { return };
+        p.poll(ctx);
+        let Some(r) = answer(&mut p.saving, || Some(Err("something went wrong".into()))) else { return };
+        match r {
+            Ok(s) => {
+                let over = s.stamp.is_some();
+                p.saved = s.edit;
+                if over {
+                    p.stamp = s.stamp;
+                }
+                let leaving = p.leaving.take();
+                self.thumbs.forget(&s.at);
+                let name = s.at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.toast(if over { format!("Saved {name}. The one before is in the Recycle Bin.") } else { format!("Saved a copy: {name}") });
+                if s.untagged {
+                    self.toast("Its tags couldn't be moved to the changed picture.");
+                }
+                if let Some(how) = leaving {
+                    self.leave_picture(how, ctx);
+                }
+            }
+            Err(e) => {
+                if p.leaving.take() == Some(Leave::Quit) {
+                    crate::update::dont_restart();
+                }
+                self.toast(format!("Couldn't save: {e}"));
+            }
+        }
+    }
+
+    pub(super) fn picture_view(&mut self, ctx: &egui::Context, asking: bool) {
+        self.poll_picture(ctx);
+        let th = self.theme;
+        if !asking {
+            self.picture_keys(ctx);
+        }
+        egui::TopBottomPanel::top("picture-bar").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin::symmetric(10, 8))).show(ctx, |ui| self.picture_bar(ui, ctx));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(th.extreme)).show(ctx, |ui| {
+            if let Some(p) = &mut self.picture {
+                p.canvas(ui, &th);
+            }
+        });
+        self.picture_question(ctx);
+    }
+
+    fn picture_keys(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.picture else { return };
+        if p.leaving.is_some() {
+            return;
+        }
+        let typing = ctx.wants_keyboard_input();
+        let (m, keys) = ctx.input(|i| (i.modifiers, i.events.iter().filter_map(|e| if let egui::Event::Key { key, pressed: true, .. } = e { Some(*key) } else { None }).collect::<Vec<_>>()));
+        for k in keys {
+            let Some(p) = &mut self.picture else { return };
+            match (k, m.command) {
+                (Key::Escape, _) if p.crop.is_some() => p.crop = None,
+                (Key::Escape, _) if p.size.is_some() => p.size = None,
+                (Key::Escape, _) => {
+                    self.leave_picture(Leave::Close, ctx);
+                }
+                (Key::Enter, _) if p.crop.is_some() => self.finish_crop(),
+                (Key::S, true) => self.save_picture(None, ctx),
+                _ if typing || p.crop.is_some() => {}
+                (Key::Z, true) if m.shift => {
+                    p.history.redo();
+                }
+                (Key::Z, true) => {
+                    p.history.undo();
+                }
+                (Key::Y, true) => {
+                    p.history.redo();
+                }
+                (Key::ArrowLeft, false) => self.step_picture(-1, ctx),
+                (Key::ArrowRight, false) => self.step_picture(1, ctx),
+                _ => {}
+            }
+        }
+    }
+
+    fn finish_crop(&mut self) {
+        let Some(p) = &mut self.picture else { return };
+        if let Some(c) = p.crop.take() {
+            p.change(|e| {
+                let _ = e.crop(c);
+            });
+            (p.zoom, p.pan) = (None, egui::Vec2::ZERO);
+        }
+    }
+
+    fn picture_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme;
+        let Some(p) = &mut self.picture else { return };
+        let ready = p.picture.is_some();
+        let (at, n) = (p.others.iter().position(|o| *o == p.path), p.others.len());
+        let whole = p.pixels();
+        let (w, h) = p.history.now().size_of(whole);
+        let mut step = 0;
+        let (mut close, mut done_crop, mut save, mut usual) = (false, false, None, false);
+        ui.horizontal_wrapped(|ui| {
+            close = icons::button(ui, Icon::Close, 30.0, false, true, "Back to the files (Esc)").clicked();
+            if icons::button(ui, Icon::Back, 30.0, false, at.is_some_and(|i| i > 0), "The one before (Left)").clicked() {
+                step = -1;
+            }
+            if icons::button(ui, Icon::Forward, 30.0, false, at.is_some_and(|i| i + 1 < n), "The next one (Right)").clicked() {
+                step = 1;
+            }
+            let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.label(RichText::new(format!("{}{}", truncate(&name, 40), if p.changed() { " *" } else { "" })).color(th.text).strong()).on_hover_text(p.path.display().to_string());
+            if ready {
+                ui.label(RichText::new(format!("{w} × {h}")).color(th.text_weak));
+            }
+            if p.picture.as_ref().is_some_and(|p| p.0.moving) {
+                ui.label(RichText::new("Moves: first frame only").color(th.warn)).on_hover_text("Other app plays it");
+            }
+            ui.separator();
+            if p.crop.is_some() {
+                let whole = p.showing().size_of(whole);
+                for (label, shape) in [("Any shape", None), ("Square", Some(1.0)), ("4:3", Some(4.0 / 3.0)), ("3:2", Some(1.5)), ("16:9", Some(16.0 / 9.0)), ("9:16", Some(9.0 / 16.0))] {
+                    if ui.selectable_label(p.shape == shape, label).clicked() {
+                        p.shape = shape;
+                        p.crop = p.crop.map(|c| fitted(c, shape.map(|s| s * whole.1 as f32 / whole.0.max(1) as f32), [false, false, true, true]));
+                    }
+                }
+                done_crop = ui.add(egui::Button::new(RichText::new("Crop").color(Color32::WHITE)).fill(th.accent)).on_hover_text("Enter").clicked();
+                if ui.button("Cancel").clicked() {
+                    p.crop = None;
+                }
+                return;
+            }
+            ui.add_enabled_ui(ready, |ui| {
+                if ui.button("Crop").clicked() {
+                    p.crop = Some(p.history.now().cropped());
+                    (p.zoom, p.pan) = (None, egui::Vec2::ZERO);
+                }
+                if ui.button("⟲").on_hover_text("Turn left").clicked() {
+                    p.change(Edit::turn_left);
+                }
+                if ui.button("⟳").on_hover_text("Turn right").clicked() {
+                    p.change(Edit::turn_right);
+                }
+                ui.menu_button("Flip", |ui| {
+                    if ui.button("Left and right").clicked() {
+                        p.change(Edit::flip_across);
+                        ui.close_menu();
+                    }
+                    if ui.button("Top and bottom").clicked() {
+                        p.change(Edit::flip_down);
+                        ui.close_menu();
+                    }
+                });
+                let mut e = p.draft.as_ref().unwrap_or(p.history.now()).clone();
+                let mut deg = e.straightened_by();
+                ui.spacing_mut().slider_width = 110.0;
+                let r = ui.add(egui::Slider::new(&mut deg, -45.0..=45.0).suffix("°").fixed_decimals(1).text("Straighten"));
+                if r.changed() {
+                    e.straighten(deg);
+                    p.draft = Some(e);
+                }
+                if !r.dragged() && !r.has_focus() {
+                    if let Some(e) = p.draft.take() {
+                        p.history.change(e);
+                    }
+                }
+                if p.size.is_none() {
+                    if ui.button("Resize").clicked() {
+                        p.size = Some((w.to_string(), h.to_string()));
+                    }
+                } else if let Some((tw, thigh)) = &mut p.size {
+                    let a = ui.add(egui::TextEdit::singleline(tw).desired_width(54.0));
+                    ui.label("×");
+                    let b = ui.add(egui::TextEdit::singleline(thigh).desired_width(54.0));
+                    // The other side follows, so nothing is stretched.
+                    let side = |s: &str, from: u32, to: u32| s.trim().parse::<f64>().ok().map(|v| ((v * to as f64 / from.max(1) as f64).round().max(1.0) as u64).to_string());
+                    if a.changed() {
+                        *thigh = side(tw, w, h).unwrap_or_default();
+                    } else if b.changed() {
+                        *tw = side(thigh, h, w).unwrap_or_default();
+                    }
+                    let size = tw.trim().parse().ok().zip(thigh.trim().parse().ok());
+                    let mut e = p.history.now().clone();
+                    let fits = size.is_some() && e.resize(size).is_ok();
+                    let enter = (a.lost_focus() || b.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+                    let hint = format!("Each side can be 1 to {} pixels, and 100 megapixels in all", picture::MAX_SIDE);
+                    if ui.add_enabled(fits, egui::Button::new("Set")).on_disabled_hover_text(hint).clicked() || (enter && fits) {
+                        p.history.change(e);
+                        p.size = None;
+                    }
+                }
+                ui.separator();
+                if ui.add_enabled(p.history.can_undo(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
+                    p.history.undo();
+                    p.size = None;
+                }
+                if ui.add_enabled(p.history.can_redo(), egui::Button::new("Redo")).on_hover_text("Ctrl+Y").clicked() {
+                    p.history.redo();
+                    p.size = None;
+                }
+                ui.separator();
+                let fit = p.zoom.is_none();
+                if ui.selectable_label(fit, "Fit").clicked() {
+                    (p.zoom, p.pan) = (None, egui::Vec2::ZERO);
+                }
+                if ui.selectable_label(p.zoom == Some(1.0), "100%").clicked() {
+                    (p.zoom, p.pan) = (Some(1.0), egui::Vec2::ZERO);
+                }
+                ui.separator();
+                if p.saving.is_some() {
+                    ui.spinner();
+                } else {
+                    if ui.add_enabled(p.changed(), egui::Button::new("Save")).on_hover_text("Ctrl+S. The one before goes to the Recycle Bin. The new one has no camera details: date taken, place.").clicked() {
+                        save = Some(None);
+                    }
+                    ui.menu_button("Save a copy", |ui| {
+                        for (label, f) in [("JPG, small", Format::Jpeg(92)), ("PNG, exact", Format::Png), ("WebP, exact", Format::WebP), ("BMP", Format::Bmp)] {
+                            if ui.button(label).clicked() {
+                                save = Some(Some(f));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+            });
+            usual = ui.button("Other app").on_hover_text("Open it in the program Windows uses for these").clicked();
+        });
+        let path = p.path.clone();
+        if close {
+            self.leave_picture(Leave::Close, ctx);
+        } else if step != 0 {
+            self.step_picture(step, ctx);
+        } else if done_crop {
+            self.finish_crop();
+        } else if let Some(copy) = save {
+            self.save_picture(copy, ctx);
+        } else if usual {
+            if let Err(e) = shell::open(&path) {
+                self.toast(format!("{e:#}"));
+            }
+        }
+    }
 
     fn picture_question(&mut self, ctx: &egui::Context) {
         let th = self.theme;
@@ -694,12 +764,12 @@ impl App {
     /// None: no picture is open and ready.
     pub(super) fn change_picture(&mut self, f: impl FnOnce(&mut Edit) -> anyhow::Result<()>) -> Option<anyhow::Result<()>> {
         let p = self.picture.as_mut().filter(|p| p.picture.is_some())?;
+        if p.busy() {
+            return Some(Err(anyhow::anyhow!("the user is in the middle of a change")));
+        }
         let mut e = p.history.now().clone();
         let r = f(&mut e);
         if r.is_ok() {
-            p.draft = None;
-            p.crop = None;
-            p.size = None;
             p.history.change(e);
         }
         Some(r)
@@ -743,5 +813,80 @@ mod tests {
                 assert!(l < r && t < b && l >= 0.0 && b <= 1.0, "{c:?}");
             }
         }
+    }
+
+    #[test]
+    fn dragging_a_corner_crops_and_the_keys_of_the_mouse_stay_inside() {
+        let d = std::env::temp_dir().join(format!("trees-picture-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("a.png");
+        image::RgbaImage::from_pixel(200, 100, image::Rgba([1, 2, 3, 255])).save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut p = PictureUi::open(path, Vec::new(), &ctx);
+        let th = Theme::dark();
+        let frame = |p: &mut PictureUi, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                p.poll(ctx);
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| p.canvas(ui, &th));
+            });
+        };
+        for _ in 0..500 {
+            frame(&mut p, vec![]);
+            if p.texture.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(p.texture.is_some(), "{:?}", p.error);
+        p.crop = Some([0.0, 0.0, 1.0, 1.0]);
+        // 200 × 100 in the middle of 400 × 300: from 100, 100 to 300, 200.
+        let drag = |p: &mut PictureUi, from: (f32, f32), to: (f32, f32)| {
+            let (a, b) = (egui::pos2(from.0, from.1), egui::pos2(to.0, to.1));
+            let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(p, vec![egui::Event::PointerMoved(a)]);
+            frame(p, vec![press(a, true)]);
+            frame(p, vec![egui::Event::PointerMoved(a + (b - a) * 0.5)]);
+            frame(p, vec![egui::Event::PointerMoved(b)]);
+            frame(p, vec![press(b, false)]);
+            frame(p, vec![]);
+        };
+        let near = |a: Option<[f32; 4]>, b: [f32; 4]| a.unwrap().iter().zip(b).all(|(x, y)| (x - y).abs() < 0.02);
+        drag(&mut p, (300.0, 200.0), (200.0, 150.0));
+        assert!(near(p.crop, [0.0, 0.0, 0.5, 0.5]), "{:?}", p.crop);
+        // By the middle: all of it moves, and stops at the edge.
+        drag(&mut p, (150.0, 125.0), (390.0, 125.0));
+        assert!(near(p.crop, [0.5, 0.0, 1.0, 0.5]), "{:?}", p.crop);
+        // Outside: a new one.
+        drag(&mut p, (120.0, 180.0), (160.0, 195.0));
+        assert!(near(p.crop, [0.1, 0.8, 0.3, 0.95]), "{:?}", p.crop);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn saving_over_keeps_tags_and_notices_other_programs() {
+        let d = std::env::temp_dir().join(format!("trees-picture-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (path, db) = (d.join("a.png"), d.join("labels.db"));
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([1, 2, 3, 255])).save(&path).unwrap();
+        let l = Labels::open_at(&db).unwrap();
+        let tag = l.ensure_tag("trip").unwrap();
+        let old = l.hash_for(&path).unwrap();
+        l.set_tag(&old, tag, true).unwrap();
+        l.set_favorite(&old, true).unwrap();
+        let (pic, was) = (picture::open(&path).unwrap(), stamp(&path));
+        let mut e = Edit::default();
+        e.turn_right();
+        assert_eq!(write(&pic, &e, &path, Format::Png, false, was, &db).unwrap(), (path.clone(), false));
+        let new = l.hash_for(&path).unwrap();
+        assert!(new != old && l.is_favorite(&new).unwrap());
+        assert_eq!(l.tags_of(&new).unwrap().len(), 1);
+        assert_eq!(picture::open(&path).unwrap().pixels.dimensions(), (10, 20));
+        // Changed by someone else since: refused, and left as they made it.
+        std::fs::write(&path, "theirs").unwrap();
+        assert!(write(&pic, &e, &path, Format::Png, false, was, &db).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        drop(l);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

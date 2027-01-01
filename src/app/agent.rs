@@ -154,6 +154,7 @@ impl AgentUi {
 
 const NOT_A_PATH: Refusal = Refusal::new("bad_path", "Give a full path, without \"..\".");
 const GONE: Refusal = Refusal::new("not_found", "There is nothing at that path.");
+const UNSAVED: Refusal = Refusal::new("unsaved_changes", "The open picture has changes. The user is being asked about them.");
 const NO_PICTURE: Refusal = Refusal::new("no_picture", "No picture is open yet; see state.");
 const NO_SHELF: Refusal = Refusal::new("no_such_shelf", "There is no shelf with that name; see state.");
 const NO_TAB: Refusal = Refusal::new("no_such_tab", "There is no tab with that number; see state.");
@@ -656,7 +657,9 @@ impl Hands<'_> {
                 if !App::opens_here(&p) || p.is_dir() {
                     return Err(Refusal::new("not_a_picture", "trees can show JPG, PNG, GIF, WebP and BMP."));
                 }
-                a.open_picture(p, ctx);
+                if !a.open_picture(p, ctx) {
+                    return Err(UNSAVED);
+                }
             }
             "picture_change" => {
                 use crate::picture::Edit;
@@ -673,7 +676,7 @@ impl Hands<'_> {
                         return Ok(a.picture_state().into());
                     }
                 };
-                let _ = a.change_picture(|e| { f(e); Ok(()) }).ok_or(NO_PICTURE)?;
+                a.change_picture(|e| { f(e); Ok(()) }).ok_or(NO_PICTURE)?.map_err(|e| FAILED.detail(format!("{e:#}")))?;
                 return Ok(a.picture_state().into());
             }
             "picture_crop" | "picture_straighten" | "picture_resize" => {
@@ -696,7 +699,7 @@ impl Hands<'_> {
             }
             "picture_close" => {
                 if !a.close_picture(ctx) {
-                    return Err(Refusal::new("unsaved_changes", "The picture has changes. The user is being asked about them."));
+                    return Err(UNSAVED);
                 }
             }
             "undo" if c.text("what") == Some("layout") => {

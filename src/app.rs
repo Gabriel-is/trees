@@ -494,7 +494,7 @@ impl App {
         // window opens first; `poll` takes the list.
         app.refresh_drives();
         // For captures and screenshots: open a view of the start folder
-        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone, agents or search:<text>).
+        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone, agents, crop:<picture> or search:<text>).
         if let (Some(v), Some(dir)) = (std::env::var("TREES_OPEN_VIEW").ok(), app.current_dir()) {
             match v.as_str() {
                 "treemap" => app.actions.push(Action::TreeMap(dir)),
@@ -511,6 +511,10 @@ impl App {
                 "phone" => app.share.phone_open = true,
                 "agents" => app.agent.open = true,
                 _ => {
+                    if let Some(p) = v.strip_prefix("crop:") {
+                        app.open_picture(p.into(), &cc.egui_ctx);
+                        app.crop_picture();
+                    }
                     if let Some(q) = v.strip_prefix("search:") {
                         app.tab().filter = q.to_string();
                         app.search_due = Some(0.0);
