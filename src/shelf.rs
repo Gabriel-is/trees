@@ -202,8 +202,8 @@ pub fn unfollow(shelves: &mut [Shelf], back: &[Change], log: &mut Vec<Change>) -
     for s in shelves {
         for which in [Which::Folders, Which::Files] {
             let mine: Vec<&Change> = back.iter().filter(|c| c.shelf == s.id && c.which == which).collect();
-            // Later ones first, so that they end up in their old order.
-            for (n, c) in mine.iter().enumerate().rev() {
+            // Each goes before the place it went to, so they keep their order.
+            for (n, c) in mine.iter().enumerate() {
                 let id = s.id;
                 let list = s.list(which);
                 // Taken off since: it stays off.
@@ -211,7 +211,7 @@ pub fn unfollow(shelves: &mut [Shelf], back: &[Change], log: &mut Vec<Change>) -
                 list.insert(at, c.old.clone());
                 // The last of those that went there takes it away, unless
                 // it was there before or some of them still are.
-                let more = mine[..n].iter().any(|o| same(&o.new, &c.new)) || log.iter().any(|o| o.undo == c.undo && o.shelf == id && o.which == which && same(&o.new, &c.new));
+                let more = mine[n + 1..].iter().any(|o| same(&o.new, &c.new)) || log.iter().any(|o| o.undo == c.undo && o.shelf == id && o.which == which && same(&o.new, &c.new));
                 if !more && !c.had {
                     let at = list.iter().rposition(|p| same(p, &c.new)).unwrap_or(at + 1);
                     list.remove(at);
