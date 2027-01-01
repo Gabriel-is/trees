@@ -141,8 +141,11 @@ pub struct ScanResult {
     pub read: u64,
     pub reused: u64,
     /// Files that may take less than they count for: they're marked so, but
-    /// Windows didn't say how much.
+    /// Windows didn't say how much, or whether they have another name.
     pub unsure: u64,
+    /// Files with more than one name (hard links) weren't looked for, so they
+    /// count under each.
+    pub names_unasked: bool,
     /// What each folder held, so the next scan can skip unchanged ones.
     pub index: HashMap<PathBuf, DirRec>,
 }
@@ -173,6 +176,8 @@ pub struct DirRec {
     big: Vec<(String, u64, i64, String)>,
     /// Archives in a Downloads folder: (size, name, newest of modified/created).
     dl: Vec<(u64, String, i64)>,
+    /// What the files counted here are on their disk.
+    ids: Vec<u128>,
 }
 
 pub struct ScanJob {
@@ -265,10 +270,10 @@ struct Ctx<'a> {
     job: &'a ScanJob,
     acc: Mutex<Acc>,
     now: i64,
-    /// Files with more names (hard links) seen so far: counted once.
-    shared: Mutex<HashSet<(u64, u64)>>,
+    /// The files counted so far: one with more names (hard links) counts once.
+    counted: Mutex<HashSet<u128>>,
     /// Whether to look for them.
-    names: bool,
+    names: Names,
     prev: Option<&'a HashMap<PathBuf, DirRec>>,
     index: Mutex<HashMap<PathBuf, DirRec>>,
     unsure: AtomicU64,
@@ -332,54 +337,82 @@ fn raw_bytes(_path: &Path, md: &fs::Metadata) -> Option<u64> {
     Some(md.len())
 }
 
-/// What a file is on its disk, if it has more than one name there (hard
-/// links). Windows tells it only for an open file: opened without the right
-/// to read, which never gets in anyone's way.
+/// What each file in a folder is on its disk. A file with more names (hard
+/// links) is the same under each. One question for the whole folder, and no
+/// file is opened. None: Windows didn't say.
 #[cfg(windows)]
-fn shared_id(path: &Path, md: &fs::Metadata) -> Option<(u64, u64)> {
-    if md.len() < NAMES_FROM {
+fn ids_in(dir: &Path) -> Option<HashMap<std::ffi::OsString, u128>> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE};
+    use windows::Win32::Storage::FileSystem::{FileIdExtdDirectoryInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY};
+    const NAME: usize = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+    #[cfg(test)]
+    if dir.ends_with("wont-say") {
         return None;
     }
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
-    let f = fs::OpenOptions::new().access_mode(0).custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0).open(path).ok()?;
-    let mut i = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle and the struct outlive the call.
-    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.ok()?;
-    (i.nNumberOfLinks > 1).then(|| (i.dwVolumeSerialNumber as u64, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64))
-}
-#[cfg(unix)]
-fn shared_id(_path: &Path, md: &fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    (md.nlink() > 1).then(|| (md.dev(), md.ino()))
-}
-#[cfg(not(any(unix, windows)))]
-fn shared_id(_path: &Path, _md: &fs::Metadata) -> Option<(u64, u64)> {
-    None
+    let f = fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(dir).ok()?;
+    let mut out = HashMap::new();
+    // u64s, so that the entries are aligned.
+    let mut buf = vec![0u64; 8 << 10];
+    loop {
+        // SAFETY: the buffer is as long as said and outlives the call.
+        if let Err(e) = unsafe { GetFileInformationByHandleEx(HANDLE(f.as_raw_handle()), FileIdExtdDirectoryInfo, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) } {
+            return (e.code() == ERROR_NO_MORE_FILES.to_hresult()).then_some(out);
+        }
+        let mut at = 0;
+        loop {
+            // SAFETY: Windows fills the buffer with whole entries, each
+            // `NextEntryOffset` after the one before; the name lies within.
+            let (e, name) = unsafe {
+                let p = buf.as_ptr().cast::<u8>().add(at);
+                let e = &*p.cast::<FILE_ID_EXTD_DIR_INFO>();
+                (e, std::slice::from_raw_parts(p.add(NAME).cast::<u16>(), e.FileNameLength as usize / 2))
+            };
+            out.insert(std::ffi::OsString::from_wide(name), u128::from_le_bytes(e.FileId.Identifier));
+            if e.NextEntryOffset == 0 {
+                break;
+            }
+            at += e.NextEntryOffset as usize;
+        }
+    }
 }
 
-/// Asking takes a while for many files. On a Windows disk with 1.5 million,
-/// the sixth from this size on had 98% of what was counted again.
-#[cfg(windows)]
-const NAMES_FROM: u64 = 64 << 10;
+/// Whether files with more than one name are looked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Names {
+    Asked,
+    /// The disk can't have any.
+    None,
+    /// Not over the network: what a server says a file is can't be relied on.
+    NotAsked,
+}
 
-/// Not over the network: each question would go there and back.
-fn tells_names(root: &Path) -> bool {
+fn names_on(root: &Path) -> Names {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
-        let Ok(whole) = std::path::absolute(root) else { return false };
-        let Some(Component::Prefix(p)) = whole.components().next() else { return false };
-        let (Prefix::Disk(d) | Prefix::VerbatimDisk(d)) = p.kind() else { return false };
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+        let Ok(whole) = std::path::absolute(root) else { return Names::NotAsked };
+        let Some(Component::Prefix(p)) = whole.components().next() else { return Names::NotAsked };
+        let (Prefix::Disk(d) | Prefix::VerbatimDisk(d)) = p.kind() else { return Names::NotAsked };
         const DRIVE_REMOTE: u32 = 4;
-        // SAFETY: a null-terminated string that outlives the call.
-        unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&windows::core::HSTRING::from(format!("{}:\\", d as char))) != DRIVE_REMOTE }
+        const FILE_SUPPORTS_HARD_LINKS: u32 = 0x0040_0000;
+        let drive = HSTRING::from(format!("{}:\\", d as char));
+        let mut can = FILE_SUPPORTS_HARD_LINKS;
+        // SAFETY: a null-terminated string and a number that outlive the calls.
+        unsafe {
+            if GetDriveTypeW(&drive) == DRIVE_REMOTE {
+                return Names::NotAsked;
+            }
+            let _ = GetVolumeInformationW(&drive, None, None, None, Some(&mut can), None);
+        }
+        if can & FILE_SUPPORTS_HARD_LINKS == 0 { Names::None } else { Names::Asked }
     }
     #[cfg(not(windows))]
     {
         let _ = root;
-        true
+        if cfg!(unix) { Names::Asked } else { Names::NotAsked }
     }
 }
 
@@ -643,6 +676,17 @@ fn scan_deep(ctx: &Ctx, path: PathBuf, name: String, info: DirInfo, prev: Option
     }
 }
 
+/// Count all of these files, unless one was counted already under another
+/// name: then the folder has to be read again.
+fn count_all(ctx: &Ctx, ids: &[u128]) -> bool {
+    let mut counted = ctx.counted.lock().unwrap();
+    let free = !ids.iter().any(|i| counted.contains(i));
+    if free {
+        counted.extend(ids);
+    }
+    free
+}
+
 /// Read one folder (or reuse it from the last scan): its files, its own
 /// totals and the subfolders still to walk.
 fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node>) -> Visit {
@@ -652,7 +696,7 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
     if job.cancel.load(Ordering::Relaxed) {
         return empty(node);
     }
-    if let Some(rec) = unchanged(ctx, path, &info, prev) {
+    if let Some(rec) = unchanged(ctx, path, &info, prev).filter(|r| count_all(ctx, &r.ids)) {
         let prev = prev.unwrap();
         job.reused.fetch_add(1, Ordering::Relaxed);
         job.files.fetch_add(rec.file_count, Ordering::Relaxed);
@@ -690,6 +734,9 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
     let mut rec = DirRec { mtime: dir_mtime, forced: info.forced.map(|f| f.0.to_string()), in_repo: info.in_repo, in_project: info.in_project, has_marker, has_cargo, ..Default::default() };
     let mut all_big: Vec<(String, u64, i64, String)> = Vec::new();
 
+    #[cfg(windows)]
+    let ids = (ctx.names == Names::Asked && entries.iter().any(|e| e.file_type().is_ok_and(|t| t.is_file()))).then(|| ids_in(path)).flatten();
+
     for e in entries {
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_symlink() {
@@ -716,13 +763,25 @@ fn visit(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node
             continue; // cloud-only files take no space here
         }
         let mut took = raw_bytes(&p, &md);
-        if let Some(id) = if ctx.names { shared_id(&p, &md) } else { None } {
-            // Which name counts is open, and the others may go: the next scan
-            // needs all of them again.
-            rec.mtime = 0;
-            if !ctx.shared.lock().unwrap().insert(id) {
+        #[cfg(windows)]
+        let id = ids.as_ref().and_then(|i| i.get(&e.file_name()).copied());
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            Some((md.dev() as u128) << 64 | md.ino() as u128)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let id = None::<u128>;
+        match id {
+            Some(id) if ctx.counted.lock().unwrap().insert(id) => rec.ids.push(id),
+            Some(_) => {
                 took = Some(0);
+                // The name that counts may go: the next scan looks here again.
+                rec.mtime = 0;
             }
+            // It may have another name.
+            None if ctx.names == Names::Asked && md.len() > 0 => took = None,
+            None => {}
         }
         let size = took.unwrap_or(md.len());
         if took.is_none() {
@@ -912,8 +971,8 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
         job,
         acc: Mutex::new(Acc::default()),
         now: started,
-        shared: Mutex::new(HashSet::new()),
-        names: tells_names(root),
+        counted: Mutex::new(HashSet::new()),
+        names: names_on(root),
         prev: job.prev.get().map(|p| &p.index),
         index: Mutex::new(HashMap::new()),
         unsure: AtomicU64::new(0),
@@ -971,6 +1030,7 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
         read: job.dirs.load(Ordering::Relaxed),
         reused,
         unsure: ctx.unsure.into_inner(),
+        names_unasked: ctx.names == Names::NotAsked,
         index: ctx.index.into_inner().unwrap(),
     })
 }
@@ -1040,42 +1100,72 @@ mod tests {
     #[test]
     fn a_file_with_two_names_counts_once() {
         let d = std::env::temp_dir().join(format!("trees-names-{}", std::process::id()));
-        for gone in ["a/one.bin", "b/two.bin"] {
+        // On Unix it's the room taken that counts, in whole blocks.
+        let blocks = [1 << 20, 64 << 10];
+        let sizes: &[usize] = if cfg!(windows) { &[1 << 20, 10] } else { &blocks };
+        for (&n, gone) in sizes.iter().flat_map(|n| [(n, "a/one.bin"), (n, "b/two.bin")]) {
             let _ = fs::remove_dir_all(&d);
-            for f in ["a", "b", "c"] {
+            for f in ["a", "b", "c", "e"] {
                 fs::create_dir_all(d.join(f)).unwrap();
             }
             let bytes = |n: usize| (0..n).map(|i| (i * 7 % 251) as u8).collect::<Vec<_>>();
-            fs::write(d.join("a/one.bin"), bytes(1 << 20)).unwrap();
+            let two = 2 * n as u64;
+            fs::write(d.join("a/one.bin"), bytes(n)).unwrap();
             fs::hard_link(d.join("a/one.bin"), d.join("b/two.bin")).unwrap();
-            fs::write(d.join("c/alike.bin"), bytes(1 << 20)).unwrap();
+            fs::write(d.join("c/alike.bin"), bytes(n)).unwrap();
             let a = run(&job_from(&d, None)).unwrap();
-            assert_eq!((a.tree.size, a.tree.files), (2 << 20, 3));
-            assert_eq!(a.analysis.cats.values().map(|c| c.0).sum::<u64>(), 2 << 20);
+            assert_eq!((a.tree.size, a.tree.files, a.unsure), (two, 3, 0));
+            assert_eq!(a.analysis.cats.values().map(|c| c.0).sum::<u64>(), two);
             // Nothing changed: the same again.
             let b = run(&job_from(&d, Some(a))).unwrap();
-            assert_eq!((b.tree.size, b.reused), (2 << 20, 2), "only what has no such file is taken over");
+            assert_eq!(b.tree.size, two);
+            assert!(b.reused >= 3, "{}", b.reused);
+            // A second name for a file that had one, in a folder that wasn't
+            // touched and is taken over.
+            fs::hard_link(d.join("c/alike.bin"), d.join("e/alike too.bin")).unwrap();
+            let c = run(&job_from(&d, Some(b))).unwrap();
+            assert_eq!((c.tree.size, c.tree.files), (two, 4));
             // One name goes, the file stays.
             fs::remove_file(d.join(gone)).unwrap();
-            let c = run(&job_from(&d, Some(b))).unwrap();
-            assert_eq!((c.tree.size, c.tree.files), (2 << 20, 2), "{gone}");
+            let c = run(&job_from(&d, Some(c))).unwrap();
+            assert_eq!((c.tree.size, c.tree.files), (two, 3), "{n} {gone}");
         }
         let _ = fs::remove_dir_all(&d);
     }
 
     #[cfg(windows)]
     #[test]
-    fn small_files_and_shared_folders_arent_asked_for_names() {
-        let d = std::env::temp_dir().join(format!("trees-names-small-{}", std::process::id()));
+    fn files_that_may_have_more_names_are_told() {
+        let d = std::env::temp_dir().join(format!("trees-names-wont-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        write(&d.join("wont-say/one.bin"), 1000);
+        write(&d.join("wont-say/empty.bin"), 0);
+        fs::hard_link(d.join("wont-say/one.bin"), d.join("wont-say/two.bin")).unwrap();
+        write(&d.join("other/one.bin"), 1000);
+        let a = run(&job_from(&d, None)).unwrap();
+        assert_eq!((a.tree.size, a.unsure, a.names_unasked), (3000, 2, false));
+        // Asked again, not taken over.
+        let b = run(&job_from(&d, Some(a))).unwrap();
+        assert_eq!((b.tree.size, b.unsure), (3000, 2));
+        assert_eq!(names_on(&d), Names::Asked);
+        assert_eq!(names_on(Path::new(r"\\server\share\x")), Names::NotAsked);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Past one answer's room, with a name of the longest kind.
+    #[cfg(windows)]
+    #[test]
+    fn every_file_in_a_big_folder_is_told_apart() {
+        let d = std::env::temp_dir().join(format!("trees-names-big-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        for (n, shared) in [(65_535, false), (65_536, true)] {
-            fs::write(d.join("a"), vec![1; n]).unwrap();
-            let _ = fs::remove_file(d.join("b"));
-            fs::hard_link(d.join("a"), d.join("b")).unwrap();
-            assert_eq!(shared_id(&d.join("a"), &fs::metadata(d.join("a")).unwrap()).is_some(), shared, "{n}");
+        let names: Vec<String> = (0..1500).map(|i| format!("{i:04}\u{e9}{}", "x".repeat(i % 250))).collect();
+        for n in &names {
+            fs::write(d.join(n), b"").unwrap();
         }
-        assert!(tells_names(&d) && !tells_names(Path::new(r"\\server\share\x")));
+        let ids = ids_in(&d).unwrap();
+        assert!(names.iter().all(|n| ids.contains_key(std::ffi::OsStr::new(n))));
+        assert_eq!(names.iter().map(|n| ids[std::ffi::OsStr::new(n)]).collect::<HashSet<_>>().len(), names.len());
         let _ = fs::remove_dir_all(&d);
     }
 
