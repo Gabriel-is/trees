@@ -34,6 +34,7 @@ mod perfbench;
 mod picture;
 mod preview;
 mod query;
+mod saver;
 mod search;
 mod settings;
 mod share;

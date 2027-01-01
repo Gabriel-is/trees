@@ -248,15 +248,8 @@ impl FeedbackUi {
     }
 
     pub fn save(&self) {
-        let p = file();
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
         if let Ok(s) = serde_json::to_string_pretty(&self.data) {
-            let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, s).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
-            }
+            crate::saver::write(file(), s.into_bytes());
         }
     }
 

@@ -7,11 +7,11 @@ use std::path::Component;
 
 use agent_surface::http::{Clients, Server};
 use agent_surface::layout::{self, Layout, Panel};
-use agent_surface::watch::{Change as FileChange, Watched};
 use agent_surface::{Call, Command, Host, Kind as Arg, Level, Ran, Refusal, Surface, Verdict};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::saver::{Followed, News};
 use crate::entries::SortKey;
 
 /// "Allow" can't be clicked before the question has been up this long: a
@@ -41,14 +41,12 @@ pub struct AgentUi {
     /// Where the active tab was last frame, to tell when it moved.
     was_at: Option<Location>,
     pub panels: Vec<Panel>,
-    pub layout: Watched<Layout>,
+    pub layout: Followed<Layout>,
     /// Layouts from before an agent's changes.
     before: Vec<Layout>,
     save_at: Option<f64>,
     /// Sizes were set from outside: the panels must take them this frame.
     pub resized: bool,
-    /// What layout.toml was like at the start, until the first frame.
-    found: Option<FileChange>,
 }
 
 struct AgentJob {
@@ -139,7 +137,8 @@ impl AgentUi {
         let _ = start.resize(&panels, "places", settings.sidebar_width);
         let _ = start.resize(&panels, "preview", settings.pane_width);
         let _ = start.set_hidden(&panels, "preview", !settings.preview_pane);
-        let (layout, found) = Watched::open(&crate::settings::config_dir().join("layout.toml"), start);
+        let c = ctx.clone();
+        let layout = Followed::open(&crate::settings::config_dir().join("layout.toml"), start, std::time::Duration::from_millis(500), move || c.request_repaint());
         let c = ctx.clone();
         let surface = Surface::builder("trees", env!("CARGO_PKG_VERSION"), "trees is a file explorer on the user's own computer. The user sees everything you do in its window.")
             .commands(commands(&panels))
@@ -148,7 +147,7 @@ impl AgentUi {
             .log_file(folder().join("changes.jsonl"))
             .wake(move || c.request_repaint())
             .build();
-        AgentUi { surface, server: None, clients: None, open: false, name: String::new(), problem: None, shown: None, jobs: Vec::new(), seen: Seen::new(), asked: Seen::new(), no_until: Default::default(), was_at: None, panels, layout, before: Vec::new(), save_at: None, resized: false, found: Some(found) }
+        AgentUi { surface, server: None, clients: None, open: false, name: String::new(), problem: None, shown: None, jobs: Vec::new(), seen: Seen::new(), asked: Seen::new(), no_until: Default::default(), was_at: None, panels, layout, before: Vec::new(), save_at: None, resized: false }
     }
 
     pub fn asking(&self) -> bool {
@@ -846,7 +845,7 @@ impl App {
     pub(super) fn save_layout_now(&mut self) {
         self.layout_from_settings();
         if self.agent.save_at.take().is_some() {
-            let _ = self.agent.layout.save();
+            self.agent.layout.save();
         }
     }
 
@@ -866,9 +865,8 @@ impl App {
     /// (preview pane, widths) the same, whichever of them changed.
     fn layout_tick(&mut self, ctx: &egui::Context) {
         // The file wins over the settings, at the start too.
-        let change = self.agent.found.take().filter(|f| *f != FileChange::None).unwrap_or_else(|| self.agent.layout.poll());
-        match change {
-            FileChange::Loaded => {
+        match self.agent.layout.poll() {
+            Some(News::Loaded(_)) => {
                 let ui = &mut self.agent;
                 let gone = ui.layout.value.normalize(&ui.panels);
                 if let Some(g) = gone.first() {
@@ -878,17 +876,16 @@ impl App {
                 self.layout_to_settings();
                 ctx.request_repaint();
             }
-            FileChange::Broken(e) => self.toast(format!("layout.toml can't be used: {}", truncate(e.lines().next().unwrap_or_default(), 120))),
-            FileChange::None => {}
+            Some(News::Broken(e)) => self.toast(format!("layout.toml can't be used: {}", truncate(e.lines().next().unwrap_or_default(), 120))),
+            Some(News::NotSaved(e)) => self.toast(format!("The layout wasn't saved: {e}.")),
+            None => {}
         }
         self.layout_from_settings();
         let ui = &mut self.agent;
         // Only when it settles: not for every pixel of a drag.
         if ui.save_at.is_some_and(|t| self.now >= t) {
             ui.save_at = None;
-            if let Err(e) = ui.layout.save() {
-                self.toast(format!("The layout wasn't saved: {e}."));
-            }
+            ui.layout.save();
         } else if ui.save_at.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }

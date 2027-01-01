@@ -458,17 +458,13 @@ impl Settings {
         s
     }
 
+    /// Written on a thread; `saver::finish` waits for it.
     pub fn save(&self) {
         if SAVE_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let dir = config_dir();
-        let _ = std::fs::create_dir_all(&dir);
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let tmp = dir.join("settings.json.tmp");
-            if std::fs::write(&tmp, s).is_ok() {
-                let _ = std::fs::rename(tmp, dir.join("settings.json"));
-            }
+            crate::saver::write(config_dir().join("settings.json"), s.into_bytes());
         }
     }
 

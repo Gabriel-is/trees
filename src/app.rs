@@ -2867,6 +2867,8 @@ impl eframe::App for App {
         self.settings.save();
         self.feedback.save();
         crate::share::shutdown();
+        self.agent.layout.finish();
+        crate::saver::finish();
         // A ready update installs now (a helper waits for trees to exit).
         crate::update::on_exit(self.settings.auto_update);
         // Players' GL objects go with the context; drop mpv cleanly.
