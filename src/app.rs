@@ -27,6 +27,7 @@ mod menubar;
 mod menuprefs;
 mod searchbox;
 mod sharing;
+mod pictures;
 mod shelves;
 mod tags;
 mod treemap;
@@ -266,6 +267,8 @@ pub struct App {
     /// Undos under way, and their numbers in the list (shelves follow).
     undo_moves: Vec<(Arc<Progress>, u64)>,
     follows: shelves::Follows,
+    /// The picture being looked at; it has the whole window.
+    picture: Option<pictures::PictureUi>,
     /// When to start the search typed so far (search-as-you-type, debounced).
     pub search_due: Option<f64>,
     pub image_preview: Option<(PathBuf, Option<egui::TextureHandle>)>,
@@ -449,6 +452,7 @@ impl App {
             shelf_puts: Vec::new(),
             undo_moves: Vec::new(),
             follows: Default::default(),
+            picture: None,
             search_due: None,
             image_preview: None,
             text_preview: None,
@@ -964,6 +968,8 @@ impl App {
                     self.tab().go(Location::Folder(p.clone()), ctx);
                     self.settings.remember_recent(&p);
                     self.save_soon();
+                } else if App::opens_here(&p) {
+                    self.open_picture(p, ctx);
                 } else {
                     // Video and audio open in scrub when it's installed
                     // (Windows would hand an MP3 to Media Player).
@@ -2275,6 +2281,11 @@ impl App {
     /// looking finished).
     fn closing(&mut self, ctx: &egui::Context) {
         let wants = ctx.input(|i| i.viewport().close_requested());
+        if wants && self.picture_holds_window() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            return;
+        }
         let (next, act) = close_step(self.quit, wants, !self.jobs.is_empty());
         if self.quit == Quit::Asking && next == Quit::No && !wants {
             // The work ended while the question was up, so trees stays open:
@@ -2617,6 +2628,52 @@ impl App {
     }
 }
 
+impl App {
+    /// The tabs, the bars, the panels and the files.
+    fn main_view(&mut self, ctx: &egui::Context) {
+        let th = self.theme;
+        egui::TopBottomPanel::top("menubar").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin { left: 6, right: 6, top: 2, bottom: 0 })).show(ctx, |ui| {
+            self.menu_bar(ui, ctx);
+        });
+        egui::TopBottomPanel::top("tabs").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 })).show(ctx, |ui| {
+            self.tab_strip(ui, ctx);
+        });
+        for p in self.panels_at("top") {
+            self.bar(&p, true, ctx);
+        }
+        self.egg_banner(ctx);
+        for p in self.panels_at("bottom") {
+            self.bar(&p, false, ctx);
+        }
+        let resized = std::mem::take(&mut self.agent.resized);
+        let mut pane_shown = false;
+        for (region, left) in [("left", true), ("right", false)] {
+            for p in self.panels_at(region) {
+                pane_shown |= self.side_panel(&p, left, resized, ctx);
+            }
+        }
+        if !pane_shown {
+            if let Some(p) = &mut self.pane_player {
+                p.stop();
+            }
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 0 })).show(ctx, |ui| {
+            match self.tab_ref().view {
+                TabView::Files => self.files_view(ui, ctx),
+                TabView::Space => self.space_view(ui, ctx),
+                TabView::TreeMap => self.tree_map_view(ui, ctx),
+            }
+        });
+        self.folder_peek(ctx);
+        self.decks_window(ctx);
+        self.estimate_window(ctx);
+        self.info_card(ctx);
+        self.fallback_menu(ctx);
+        self.menu_prefs_window(ctx);
+        self.tag_picker(ctx);
+    }
+}
+
 pub fn modal(ctx: &egui::Context, th: &Theme, id: &str, add: impl FnOnce(&mut egui::Ui)) {
     // Dim everything behind.
     let screen = ctx.screen_rect();
@@ -2673,45 +2730,12 @@ impl eframe::App for App {
         self.players(frame);
         let th = self.theme;
 
-        egui::TopBottomPanel::top("menubar").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin { left: 6, right: 6, top: 2, bottom: 0 })).show(ctx, |ui| {
-            self.menu_bar(ui, ctx);
-        });
-        egui::TopBottomPanel::top("tabs").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 })).show(ctx, |ui| {
-            self.tab_strip(ui, ctx);
-        });
-        for p in self.panels_at("top") {
-            self.bar(&p, true, ctx);
+        let picture = self.picture.is_some();
+        if picture {
+            self.picture_view(ctx, asking);
+        } else {
+            self.main_view(ctx);
         }
-        self.egg_banner(ctx);
-        for p in self.panels_at("bottom") {
-            self.bar(&p, false, ctx);
-        }
-        let resized = std::mem::take(&mut self.agent.resized);
-        let mut pane_shown = false;
-        for (region, left) in [("left", true), ("right", false)] {
-            for p in self.panels_at(region) {
-                pane_shown |= self.side_panel(&p, left, resized, ctx);
-            }
-        }
-        if !pane_shown {
-            if let Some(p) = &mut self.pane_player {
-                p.stop();
-            }
-        }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 0 })).show(ctx, |ui| {
-            match self.tab_ref().view {
-                TabView::Files => self.files_view(ui, ctx),
-                TabView::Space => self.space_view(ui, ctx),
-                TabView::TreeMap => self.tree_map_view(ui, ctx),
-            }
-        });
-        self.folder_peek(ctx);
-        self.decks_window(ctx);
-        self.estimate_window(ctx);
-        self.info_card(ctx);
-        self.fallback_menu(ctx);
-        self.menu_prefs_window(ctx);
-        self.tag_picker(ctx);
         self.dialogs(ctx);
         self.help_windows(ctx);
         self.share_windows(ctx);
@@ -2745,7 +2769,7 @@ impl eframe::App for App {
             None => {}
         }
         self.feedback.tick(self.now);
-        if !asking {
+        if !asking && !picture && self.picture.is_none() {
             self.keyboard(ctx);
         }
         self.settle_hover(ctx);
@@ -2754,7 +2778,7 @@ impl eframe::App for App {
         // Files dragged out and let go back over trees: that's a cancelled
         // drag, not a request to copy them next to themselves.
         let own = self.dragged_out.as_ref().is_some_and(|(out, at)| at.elapsed().as_secs_f32() < 3.0 && dropped.iter().all(|p| out.contains(p)));
-        if !dropped.is_empty() && !own {
+        if !dropped.is_empty() && !own && !picture {
             if let Some(dir) = self.target_dir() {
                 self.start_job(OpKind::Copy, dropped, Some(dir));
             }

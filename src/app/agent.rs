@@ -73,6 +73,11 @@ fn panels() -> Vec<Panel> {
     ]
 }
 
+/// A place in a picture, from edge to edge.
+fn part() -> Arg {
+    Arg::Number { min: 0.0, max: 1.0 }
+}
+
 fn commands(panels: &[Panel]) -> Vec<Command> {
     let path = || Arg::Text { max: 4096 };
     let paths = || Arg::Texts { items: 200, max: 4096 };
@@ -101,6 +106,13 @@ fn commands(panels: &[Panel]) -> Vec<Command> {
         Command::new("open_shelf", Level::Change, "Show a shelf in the active tab: several folders, and files put there, in one view.").arg("shelf", Arg::Text { max: 100 }, "Its name; see state.").no_undo("use go with back"),
         Command::new("put_on_shelf", Level::Change, "Put folders (their contents show) or files on a shelf. Nothing moves on disk.").arg("paths", paths(), "Full paths.").arg("shelf", Arg::Text { max: 100 }, "Its name. A new shelf is made if there is none.").no_undo("use take_off_shelf"),
         Command::new("take_off_shelf", Level::Change, "Take folders or files off a shelf. They stay where they are on disk.").arg("paths", paths(), "Full paths.").arg("shelf", Arg::Text { max: 100 }, "Its name; see state.").no_undo("use put_on_shelf"),
+        Command::new("picture_open", Level::Change, "Show a picture, with its editor. Read state until it's open.").arg("path", path(), "Full path of a JPG, PNG, GIF, WebP or BMP.").no_undo("use picture_close"),
+        Command::new("picture_change", Level::Change, "Change the open picture. Nothing is saved until picture_save_copy.").arg("change", Arg::choice(&["turn_left", "turn_right", "flip_across", "flip_down", "reset", "undo", "redo"]), "flip_across swaps left and right, flip_down top and bottom; reset takes every change back.").no_undo("use the change undo"),
+        Command::new("picture_crop", Level::Change, "Crop the open picture to a part of the whole.").arg("left", part(), "0 is the left edge, 1 the right.").arg("top", part(), "0 is the top, 1 the bottom.").arg("right", part(), "More than left.").arg("bottom", part(), "More than top.").no_undo("use picture_change with undo"),
+        Command::new("picture_straighten", Level::Change, "Turn the open picture a little.").arg("degrees", Arg::Number { min: -45.0, max: 45.0 }, "To the right; 0 is as it was.").no_undo("use picture_change with undo"),
+        Command::new("picture_resize", Level::Change, "Choose the size the picture is saved with.").arg("width", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").arg("height", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").no_undo("use picture_change with undo"),
+        Command::new("picture_save_copy", Level::Change, "Save the picture as a new file beside the original, which stays as it is.").arg("kind", Arg::choice(&["jpg", "png", "webp", "bmp"]), "The kind of file.").no_undo("recycle the copy"),
+        Command::new("picture_close", Level::Change, "Close the picture. The user is asked if there are changes.").no_undo("use picture_open"),
         Command::new("undo", Level::Change, "Take back the last file change (the user is asked), or the last layout change.").arg("what", Arg::choice(&["files", "layout"]), "Which.").no_undo("do the change again"),
         Command::new("open", Level::Change, "Open a file with its usual program. The user is asked.").arg("path", path(), "Full path.").no_undo("close the program"),
         Command::new("recycle", Level::Destructive, "Move files to the Recycle Bin.").arg("paths", paths(), "Full paths.").dry_run().undoable(),
@@ -142,6 +154,7 @@ impl AgentUi {
 
 const NOT_A_PATH: Refusal = Refusal::new("bad_path", "Give a full path, without \"..\".");
 const GONE: Refusal = Refusal::new("not_found", "There is nothing at that path.");
+const NO_PICTURE: Refusal = Refusal::new("no_picture", "No picture is open yet; see state.");
 const NO_SHELF: Refusal = Refusal::new("no_such_shelf", "There is no shelf with that name; see state.");
 const NO_TAB: Refusal = Refusal::new("no_such_tab", "There is no tab with that number; see state.");
 const QUESTION_OPEN: Refusal = Refusal::new("question_open", "The user is answering a question about files. Try again after that.");
@@ -419,6 +432,7 @@ impl Host for Hands<'_> {
             "pinned": a.settings.pinned,
             "tags": a.labels.tags.iter().map(|t| t.0.name.as_str()).collect::<Vec<_>>(),
             "shelves": a.settings.shelves.iter().map(|s| json!({"name": s.name, "folders": s.folders, "files": s.files, "tag": s.tag, "save_to": s.target()})).collect::<Vec<_>>(),
+            "picture": a.picture_state(),
             "running_jobs": a.jobs.len(),
             "can_undo": a.undo.last().map(|u| u.1.label()),
         })
@@ -635,6 +649,55 @@ impl Hands<'_> {
             "take_off_shelf" => {
                 let id = a.shelf_named(c.text("shelf").unwrap_or_default()).ok_or(NO_SHELF)?.id;
                 a.take_off_shelf(id, &paths, ctx);
+            }
+            "picture_open" => {
+                let p = first.ok_or(NOT_A_PATH)?;
+                there(&p)?;
+                if !App::opens_here(&p) || p.is_dir() {
+                    return Err(Refusal::new("not_a_picture", "trees can show JPG, PNG, GIF, WebP and BMP."));
+                }
+                a.open_picture(p, ctx);
+            }
+            "picture_change" => {
+                use crate::picture::Edit;
+                let f: fn(&mut Edit) = match c.text("change").unwrap_or_default() {
+                    "turn_left" => Edit::turn_left,
+                    "turn_right" => Edit::turn_right,
+                    "flip_across" => Edit::flip_across,
+                    "flip_down" => Edit::flip_down,
+                    "reset" => |e| *e = Edit::default(),
+                    back => {
+                        if !a.picture_history(back == "undo").ok_or(NO_PICTURE)? {
+                            return Err(Refusal::new("nothing_there", "There is nothing to undo or redo."));
+                        }
+                        return Ok(a.picture_state().into());
+                    }
+                };
+                let _ = a.change_picture(|e| { f(e); Ok(()) }).ok_or(NO_PICTURE)?;
+                return Ok(a.picture_state().into());
+            }
+            "picture_crop" | "picture_straighten" | "picture_resize" => {
+                let n = |k: &str| c.number(k).unwrap_or_default();
+                let side = |k: &str| c.int(k).and_then(|v| u32::try_from(v).ok()).unwrap_or_default();
+                a.change_picture(|e| match c.command.as_str() {
+                    "picture_crop" => e.crop([n("left") as f32, n("top") as f32, n("right") as f32, n("bottom") as f32]),
+                    "picture_resize" => e.resize(Some((side("width"), side("height")))),
+                    _ => {
+                        e.straighten(n("degrees") as f32);
+                        Ok(())
+                    }
+                })
+                .ok_or(NO_PICTURE)?
+                .map_err(|e| Refusal::new("bad_values", "Those values don't fit the picture.").detail(format!("{e:#}")))?;
+                return Ok(a.picture_state().into());
+            }
+            "picture_save_copy" => {
+                a.save_picture_copy(c.text("kind").unwrap_or_default(), ctx).ok_or(NO_PICTURE)?.map_err(|e| FAILED.detail(e))?;
+            }
+            "picture_close" => {
+                if !a.close_picture(ctx) {
+                    return Err(Refusal::new("unsaved_changes", "The picture has changes. The user is being asked about them."));
+                }
             }
             "undo" if c.text("what") == Some("layout") => {
                 a.agent.layout.value = a.agent.before.pop().ok_or(Refusal::new("nothing_to_undo", "There is nothing to undo."))?;

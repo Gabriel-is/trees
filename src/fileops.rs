@@ -440,6 +440,55 @@ fn without_verbatim(p: &Path) -> PathBuf {
 }
 
 /// Rename that never replaces something already at `to` (`fs::rename` would).
+/// A finished file under another name next to where it goes, so that one
+/// that's cut short never has the real name.
+fn write_part(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let part = dir.join(format!(".{name}.{}-{}.part", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+    let r = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = r {
+        let _ = fs::remove_file(&part);
+        return Err(e.into());
+    }
+    Ok(part)
+}
+
+/// A new file called `name`, or "name (2)" if that's taken.
+pub fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let part = write_part(dir, name, bytes)?;
+    for _ in 0..50 {
+        let to = unique_name(dir, name);
+        match rename_new(&part, &to) {
+            Ok(()) => return Ok(to),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(e.into());
+            }
+        }
+    }
+    let _ = fs::remove_file(&part);
+    bail!("no free name for {name}")
+}
+
+/// New contents for a file. The old file goes to the Recycle Bin; where
+/// there is none, nothing is changed.
+pub fn write_over(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no folder"))?;
+    if !bin::available(dir) {
+        bail!("this drive has no Recycle Bin to keep the old one in. Save a copy instead");
+    }
+    let part = write_part(dir, &display_name(path), bytes)?;
+    if let Err(e) = bin::delete(path) {
+        let _ = fs::remove_file(&part);
+        return Err(e);
+    }
+    rename_new(&part, path).map_err(|e| anyhow::anyhow!("the old one is in the Recycle Bin and the new one is {} ({e})", part.display()))
+}
+
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     if present(to) {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", to.display())));
@@ -1858,6 +1907,26 @@ mod tests {
             assert!(d.join("src/F/new.txt").exists(), "{kind:?}");
         }
         done(&d);
+    }
+
+    #[test]
+    fn saving_over_a_file_keeps_the_old_one_in_the_bin() {
+        let d = tmp("write-over");
+        let p = d.join("a.png");
+        fs::write(&p, "old").unwrap();
+        write_over(&p, b"new").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        assert!(bin::picks(&[p.clone()]).unwrap()[0].is_some());
+        assert_ne!(write_new(&d, "a.png", b"two").unwrap(), p);
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        // No bin there: nothing changes, and nothing is left over.
+        let n = d.join("nobin");
+        fs::create_dir(&n).unwrap();
+        fs::write(n.join("b.png"), "old").unwrap();
+        assert!(write_over(&n.join("b.png"), b"new").is_err());
+        assert_eq!(fs::read(n.join("b.png")).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&n).unwrap().count(), 1);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

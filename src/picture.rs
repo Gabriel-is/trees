@@ -7,8 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use image::codecs::{bmp::BmpEncoder, jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder};
-use image::{imageops, DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, Rgba, RgbaImage};
+use image::codecs::gif::GifDecoder;
+use image::codecs::{bmp::BmpEncoder, jpeg::JpegEncoder, png::{PngDecoder, PngEncoder}, webp::{WebPDecoder, WebPEncoder}};
+use image::{imageops, AnimationDecoder, DynamicImage, ExtendedColorType, ImageFormat, ImageDecoder, ImageEncoder, ImageReader, Rgba, RgbaImage};
 
 /// Longest side a picture can be saved with.
 pub const MAX_SIDE: u32 = 30_000;
@@ -19,6 +20,8 @@ pub struct Opened {
     pub pixels: Arc<RgbaImage>,
     /// What its colors mean (wide-color phones and cameras).
     icc: Option<Vec<u8>>,
+    /// More than one frame; only the first is here.
+    pub moving: bool,
 }
 
 pub fn open(path: &Path) -> Result<Opened> {
@@ -28,7 +31,22 @@ pub fn open(path: &Path) -> Result<Opened> {
     let icc = decoder.icc_profile().ok().flatten().filter(|p| p.get(16..20) == Some(b"RGB "));
     let mut img = DynamicImage::from_decoder(decoder).context("the picture is damaged")?;
     img.apply_orientation(turned);
-    Ok(Opened { pixels: Arc::new(img.into_rgba8()), icc })
+    Ok(Opened { pixels: Arc::new(img.into_rgba8()), icc, moving: moves(path) })
+}
+
+fn moves(path: &Path) -> bool {
+    let read = || -> Option<bool> {
+        let r = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let format = r.format()?;
+        let data = r.into_inner();
+        Some(match format {
+            ImageFormat::Gif => GifDecoder::new(data).ok()?.into_frames().take(2).filter(|f| f.is_ok()).count() > 1,
+            ImageFormat::WebP => WebPDecoder::new(data).ok()?.has_animation(),
+            ImageFormat::Png => PngDecoder::new(data).ok()?.is_apng().ok()?,
+            _ => false,
+        })
+    };
+    read().unwrap_or(false)
 }
 
 /// Everything changed about a picture. Applied in this order: mirrored,
@@ -84,6 +102,19 @@ impl Edit {
 
     pub fn straighten(&mut self, degrees: f32) {
         self.straighten = if degrees.is_finite() { degrees.clamp(-45.0, 45.0) } else { 0.0 };
+    }
+
+    pub fn straightened_by(&self) -> f32 {
+        self.straighten
+    }
+
+    pub fn cropped(&self) -> [f32; 4] {
+        self.crop
+    }
+
+    pub fn uncrop(&mut self) {
+        self.crop = WHOLE;
+        self.size = None;
     }
 
     /// Parts of the whole turned picture (not of the last crop).
@@ -228,6 +259,14 @@ impl History {
         }
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(e) = self.past.pop() else { return false };
         self.future.push(std::mem::replace(&mut self.now, e));
@@ -261,6 +300,15 @@ impl Format {
             "bmp" => Format::Bmp,
             _ => return None,
         })
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Jpeg(_) => "jpg",
+            Format::Png => "png",
+            Format::WebP => "webp",
+            Format::Bmp => "bmp",
+        }
     }
 
     pub fn keeps_see_through(self) -> bool {
@@ -328,7 +376,7 @@ mod tests {
     }
 
     fn opened(pixels: RgbaImage) -> Opened {
-        Opened { pixels: Arc::new(pixels), icc: None }
+        Opened { pixels: Arc::new(pixels), icc: None, moving: false }
     }
 
     #[test]
@@ -420,7 +468,7 @@ mod tests {
     fn color_meaning_is_kept() {
         let mut icc = vec![0u8; 200];
         icc[16..20].copy_from_slice(b"RGB ");
-        let pic = Opened { pixels: Arc::new(small()), icc: Some(icc.clone()) };
+        let pic = Opened { pixels: Arc::new(small()), icc: Some(icc.clone()), moving: false };
         let d = std::env::temp_dir().join(format!("trees-picture-icc-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         for name in ["a.png", "a.webp", "a.jpg"] {
