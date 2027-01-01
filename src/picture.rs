@@ -11,6 +11,7 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::{bmp::BmpEncoder, jpeg::JpegEncoder, png::{PngDecoder, PngEncoder}, webp::{WebPDecoder, WebPEncoder}};
 use image::{imageops, AnimationDecoder, DynamicImage, ExtendedColorType, ImageFormat, ImageDecoder, ImageEncoder, ImageReader, Rgba, RgbaImage};
 
+use crate::layers::{self, Layer};
 use crate::tone::Tone;
 
 /// Longest side a picture can be resized to, and the most pixels: resizing
@@ -87,7 +88,7 @@ fn moves(bytes: &[u8], pixels: u64) -> bool {
     read().unwrap_or(false)
 }
 
-/// Everything changed about a picture. Applied in this order: mirrored,
+/// Everything changed about a picture. Applied in this order: drawn on, mirrored,
 /// turned, straightened, cropped, resized, then light and color.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Edit {
@@ -100,13 +101,16 @@ pub struct Edit {
     crop: [f32; 4],
     size: Option<(u32, u32)>,
     pub tone: Tone,
+    /// What's drawn on it, the lowest first. They lie on the picture as it
+    /// was opened, so they turn and crop with it.
+    pub layers: Vec<Arc<Layer>>,
 }
 
 const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 impl Default for Edit {
     fn default() -> Self {
-        Edit { mirrored: false, turns: 0, straighten: 0.0, crop: WHOLE, size: None, tone: Tone::default() }
+        Edit { mirrored: false, turns: 0, straighten: 0.0, crop: WHOLE, size: None, tone: Tone::default(), layers: Vec::new() }
     }
 }
 
@@ -184,6 +188,68 @@ impl Edit {
         Ok(())
     }
 
+    pub fn layer(&mut self, id: u64, f: impl FnOnce(&mut Layer)) {
+        if let Some(l) = self.layers.iter_mut().find(|l| l.id == id) {
+            f(Arc::make_mut(l));
+        }
+    }
+
+    fn turned(&self, (w, h): (u32, u32)) -> (u32, u32) {
+        if self.turns % 2 == 1 { (h, w) } else { (w, h) }
+    }
+
+    /// From a part of the picture as it comes out (0 to 1) to the place on it
+    /// as it was opened, in parts of its longest side.
+    pub fn to_source(&self, whole: (u32, u32), [x, y]: [f32; 2]) -> [f32; 2] {
+        let turned = self.turned(whole);
+        let (l, t, cw, ch) = self.crop_pixels(turned);
+        let (mut x, mut y) = (l as f32 + x * cw as f32, t as f32 + y * ch as f32);
+        if self.straighten != 0.0 {
+            let (sin, cos, zoom) = tilt(turned, self.straighten);
+            let (mx, my) = (turned.0 as f32 / 2.0, turned.1 as f32 / 2.0);
+            let (dx, dy) = ((x - mx) / zoom, (y - my) / zoom);
+            (x, y) = (dx * cos + dy * sin + mx, dy * cos - dx * sin + my);
+        }
+        let (w, h) = (whole.0 as f32, whole.1 as f32);
+        (x, y) = match self.turns {
+            1 => (y, h - x),
+            2 => (w - x, h - y),
+            3 => (w - y, x),
+            _ => (x, y),
+        };
+        let long = w.max(h).max(1.0);
+        [if self.mirrored { w - x } else { x } / long, y / long]
+    }
+
+    /// The other way around.
+    pub fn to_shown(&self, whole: (u32, u32), [x, y]: [f32; 2]) -> [f32; 2] {
+        let (w, h) = (whole.0 as f32, whole.1 as f32);
+        let long = w.max(h).max(1.0);
+        let (x, y) = (if self.mirrored { w - x * long } else { x * long }, y * long);
+        let (mut x, mut y) = match self.turns {
+            1 => (h - y, x),
+            2 => (w - x, h - y),
+            3 => (y, w - x),
+            _ => (x, y),
+        };
+        let turned = self.turned(whole);
+        if self.straighten != 0.0 {
+            let (sin, cos, zoom) = tilt(turned, self.straighten);
+            let (mx, my) = (turned.0 as f32 / 2.0, turned.1 as f32 / 2.0);
+            let (dx, dy) = (x - mx, y - my);
+            (x, y) = ((dx * cos - dy * sin) * zoom + mx, (dx * sin + dy * cos) * zoom + my);
+        }
+        let (l, t, cw, ch) = self.crop_pixels(turned);
+        [(x - l as f32) / cw as f32, (y - t as f32) / ch as f32]
+    }
+
+    /// How a layer has to lie to be upright in what comes out: degrees to the
+    /// right, and mirrored.
+    pub fn upright(&self) -> (f32, bool) {
+        let turned = self.turns as f32 * 90.0 + self.straighten;
+        (if self.mirrored { turned } else { -turned }, self.mirrored)
+    }
+
     /// Whether the chosen size can be made from a picture of this size.
     pub fn fits(&self, whole: (u32, u32)) -> Result<()> {
         let mut e = self.clone();
@@ -207,7 +273,7 @@ impl Edit {
 
     /// How big a picture of this size comes out.
     pub fn size_of(&self, (w, h): (u32, u32)) -> (u32, u32) {
-        let turned = if self.turns % 2 == 1 { (h, w) } else { (w, h) };
+        let turned = self.turned((w, h));
         let (_, _, cw, ch) = self.crop_pixels(turned);
         self.size.unwrap_or((cw, ch))
     }
@@ -223,6 +289,13 @@ impl Edit {
 
     /// All but light and color.
     pub fn place(&self, pixels: &RgbaImage) -> RgbaImage {
+        let mut drawn = None;
+        if self.layers.iter().any(|l| !l.hidden) {
+            let mut img = pixels.clone();
+            layers::draw(&self.layers, &mut img);
+            drawn = Some(img);
+        }
+        let pixels = drawn.as_ref().unwrap_or(pixels);
         let mut img = if self.mirrored { imageops::flip_horizontal(pixels) } else { pixels.clone() };
         img = match self.turns {
             1 => imageops::rotate90(&img),
@@ -245,7 +318,7 @@ impl Edit {
 }
 
 /// See-through pixels must not bleed their hidden color into the edges.
-fn resized(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+pub fn resized(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     if img.pixels().all(|p| p[3] == 255) {
         return imageops::resize(img, w, h, imageops::FilterType::Lanczos3);
     }
@@ -262,15 +335,21 @@ fn resized(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     out
 }
 
+/// Sine, cosine and how much bigger, to leave no corner empty.
+fn tilt((w, h): (u32, u32), degrees: f32) -> (f32, f32, f32) {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    (sin, cos, cos + sin.abs() * (w / h).max(h / w))
+}
+
 /// Turned by a few degrees around the middle and zoomed in to fill the frame.
 fn straightened(img: &RgbaImage, degrees: f32) -> RgbaImage {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return img.clone();
     }
-    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (sin, cos, zoom) = tilt((w, h), degrees);
     let (fw, fh) = (w as f32, h as f32);
-    let zoom = cos + sin.abs() * (fw / fh).max(fh / fw);
     let mut out = RgbaImage::new(w, h);
     crate::tone::each_row(&mut out, w as usize * 4, |y, row| {
         for (x, to) in row.chunks_exact_mut(4).enumerate() {
@@ -284,7 +363,7 @@ fn straightened(img: &RgbaImage, degrees: f32) -> RgbaImage {
 }
 
 /// The color at a point between four pixels.
-fn between(img: &RgbaImage, x: f32, y: f32) -> Rgba<u8> {
+pub fn between(img: &RgbaImage, x: f32, y: f32) -> Rgba<u8> {
     let (x0, y0) = (x as u32, y as u32);
     let (x1, y1) = ((x0 + 1).min(img.width() - 1), (y0 + 1).min(img.height() - 1));
     let (fx, fy) = (x - x0 as f32, y - y0 as f32);

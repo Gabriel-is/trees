@@ -27,6 +27,7 @@ mod folderinfo;
 mod gl_procs;
 mod icons;
 mod labels;
+mod layers;
 mod mcp;
 mod mpv;
 #[cfg(test)]

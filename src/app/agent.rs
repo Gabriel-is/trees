@@ -115,6 +115,18 @@ fn commands(panels: &[Panel]) -> Vec<Command> {
             |c, s| c.opt(s.id(), Arg::Number { min: s.least() as f64, max: 100.0 }, s.label()),
         ).no_undo("use picture_change with undo"),
         Command::new("picture_resize", Level::Change, "Choose the size the picture is saved with.").arg("width", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").arg("height", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").no_undo("use picture_change with undo"),
+        Command::new("picture_draw", Level::Change, "Draw on the open picture, as a new layer. The corners are parts of the picture as it shows now: 0 is left or top, 1 right or bottom.")
+            .arg("shape", Arg::choice(&["line", "arrow", "box", "oval", "text", "black_out"]), "line and arrow go from left, top to right, bottom. black_out wipes what's under it in the saved picture.")
+            .arg("left", part(), "0 to 1.").arg("top", part(), "0 to 1.").arg("right", part(), "0 to 1.").arg("bottom", part(), "0 to 1.")
+            .opt("text", Arg::Text { max: 2000 }, "For text: what it says. It's as high as the box, in its middle.")
+            .opt("color", Arg::Text { max: 7 }, "Like #e62828, which is the usual.")
+            .opt("thickness", Arg::Number { min: 1.0, max: 100.0 }, "Of lines, in thousandths of the longest side. Usually 6.")
+            .opt("filled", Arg::Bool, "For box and oval.")
+            .opt("opacity", Arg::Number { min: 0.0, max: 100.0 }, "Usually 100.")
+            .opt("blend", Arg::choice(&["normal", "multiply", "screen", "overlay"]), "Usually normal.")
+            .no_undo("use picture_change with undo"),
+        Command::new("picture_add", Level::Change, "Put another picture on the open one, as a new layer in the middle. Read state until it's there.").arg("path", path(), "Full path of the picture to add.").no_undo("use picture_change with undo"),
+        Command::new("picture_layer", Level::Change, "Change one layer of the open picture; see state for their ids.").arg("id", Arg::Int { min: 1, max: i64::MAX }, "Which.").arg("change", Arg::choice(&["show", "hide", "up", "down", "remove"]), "up and down change what lies on what.").no_undo("use picture_change with undo"),
         Command::new("picture_save_copy", Level::Change, "Save the picture as a new file beside the original, which stays as it is. Read state for what came of it.").arg("path", path(), "Full path of the open picture.").arg("kind", Arg::choice(&["jpg", "png", "webp", "bmp"]), "The kind of file.").no_undo("recycle the copy"),
         Command::new("picture_close", Level::Change, "Close the picture. Refused while it has changes that aren't saved.").no_undo("use picture_open"),
         Command::new("undo", Level::Change, "Take back the last file change (the user is asked), or the last layout change.").arg("what", Arg::choice(&["files", "layout"]), "Which.").no_undo("do the change again"),
@@ -159,6 +171,13 @@ impl AgentUi {
 const NOT_A_PATH: Refusal = Refusal::new("bad_path", "Give a full path, without \"..\".");
 const GONE: Refusal = Refusal::new("not_found", "There is nothing at that path.");
 const UNSAVED: Refusal = Refusal::new("unsaved_changes", "The open picture has changes that aren't saved. Only the user can save or drop them.");
+/// A number box that was left open would put its old value back.
+fn forget_typed(ctx: &egui::Context) {
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.data_mut(|d| d.remove::<String>(id));
+    }
+}
+
 const NO_PICTURE: Refusal = Refusal::new("no_picture", "No picture is open yet; see state.");
 const NO_SHELF: Refusal = Refusal::new("no_such_shelf", "There is no shelf with that name; see state.");
 const NO_TAB: Refusal = Refusal::new("no_such_tab", "There is no tab with that number; see state.");
@@ -667,7 +686,56 @@ impl Hands<'_> {
                     return Err(UNSAVED);
                 }
             }
+            "picture_draw" => {
+                use super::pictures::drawing::{Style, Tool, Wanted};
+                let n = |k: &str| c.number(k).unwrap_or_default() as f32;
+                let mut style = Style::default();
+                if let Some(hex) = c.text("color") {
+                    let v = hex.strip_prefix('#').filter(|h| h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit())).and_then(|h| u32::from_str_radix(h, 16).ok());
+                    let v = v.ok_or(Refusal::new("bad_values", "A color looks like #e62828."))?;
+                    style.color = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+                }
+                style.thick = c.number("thickness").map_or(style.thick, |v| v as f32);
+                style.filled = c.flag("filled").unwrap_or(false);
+                let tool = match c.text("shape").unwrap_or_default() {
+                    "line" => Tool::Pen,
+                    "arrow" => Tool::Arrow,
+                    "box" => Tool::Box,
+                    "oval" => Tool::Oval,
+                    "text" => Tool::Text,
+                    _ => Tool::BlackOut,
+                };
+                let text = c.text("text").unwrap_or_default();
+                if tool == Tool::Text && text.trim().is_empty() {
+                    return Err(Refusal::new("no_text", "Say what the text is."));
+                }
+                let blend = c.text("blend").and_then(|b| crate::layers::BLENDS.into_iter().find(|x| x.label().eq_ignore_ascii_case(b))).unwrap_or(crate::layers::Blend::Normal);
+                let w = Wanted { tool, from: [n("left"), n("top")], to: [n("right"), n("bottom")], text, style, opacity: c.number("opacity").unwrap_or(100.0) as f32, blend };
+                a.draw_wanted(w).ok_or(NO_PICTURE)?.map_err(|e| Refusal::new("bad_values", e))?;
+                return Ok(a.picture_state().into());
+            }
+            "picture_add" => {
+                let p = first.ok_or(NOT_A_PATH)?;
+                there(&p)?;
+                if !App::opens_here(&p) || p.is_dir() {
+                    return Err(Refusal::new("not_a_picture", "trees can show JPG, PNG, GIF, WebP and BMP."));
+                }
+                if !a.add_picture_layer(p, ctx) {
+                    return Err(NO_PICTURE);
+                }
+            }
+            "picture_layer" => {
+                forget_typed(ctx);
+                let (id, what) = (c.int("id").unwrap_or_default() as u64, c.text("change").unwrap_or_default());
+                let mut there = false;
+                a.change_picture(|e| { there = super::pictures::drawing::arrange(e, id, what); Ok(()) }).ok_or(NO_PICTURE)?.ok();
+                if !there {
+                    return Err(Refusal::new("no_layer", "There is no layer with that id; see state."));
+                }
+                return Ok(a.picture_state().into());
+            }
             "picture_change" => {
+                forget_typed(ctx);
                 use crate::picture::Edit;
                 let auto = if c.text("change") == Some("auto_color") { a.picture_auto().ok_or(NO_PICTURE)? } else { Default::default() };
                 let f: &dyn Fn(&mut Edit) = match c.text("change").unwrap_or_default() {
@@ -689,6 +757,7 @@ impl Hands<'_> {
                 return Ok(a.picture_state().into());
             }
             "picture_crop" | "picture_straighten" | "picture_resize" | "picture_color" => {
+                forget_typed(ctx);
                 let n = |k: &str| c.number(k).unwrap_or_default();
                 let side = |k: &str| c.int(k).and_then(|v| u32::try_from(v).ok()).unwrap_or_default();
                 a.change_picture(|e| match c.command.as_str() {
