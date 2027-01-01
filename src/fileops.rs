@@ -85,11 +85,23 @@ pub struct Progress {
     pub merged: Mutex<Vec<PathBuf>>,
     /// What an undo really moved back: (from, to).
     pub back: Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// Cache and temp folders that couldn't go as a whole: what went from
+    /// inside them (also in `done`), and what stayed.
+    pub emptied: Mutex<Vec<Emptied>>,
     /// What a failed undo left to do, to try again.
     pub again: Mutex<Option<Undo>>,
     ask: Mutex<Ask>,
     cv: Condvar,
     pub started: std::time::Instant,
+}
+
+/// A cache or temp folder of which only a part could go.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Emptied {
+    pub folder: PathBuf,
+    pub went: u64,
+    pub stayed: u64,
+    pub files_stayed: u64,
 }
 
 impl Progress {
@@ -112,6 +124,7 @@ impl Progress {
             merged: Mutex::new(Vec::new()),
             back: Mutex::new(Vec::new()),
             replaced_for_good: AtomicU64::new(0),
+            emptied: Mutex::new(Vec::new()),
             again: Mutex::new(None),
             ask: Mutex::new(Ask::default()),
             cv: Condvar::new(),
@@ -257,6 +270,7 @@ impl Progress {
             self.skipped.clear_poison();
             self.kept.clear_poison();
             self.again.clear_poison();
+            self.emptied.clear_poison();
             self.ask.clear_poison();
             self.error("Something went wrong in trees, so this stopped early. Look at the folder to see what was done.");
         }
@@ -329,27 +343,199 @@ pub fn start_undo(u: Undo, after: Vec<Arc<Progress>>) -> Arc<Progress> {
     p
 }
 
+/// Moves items to the Recycle Bin. `done` gets only what really went.
+fn recycle(p: &Progress, sources: &[PathBuf]) {
+    p.total_items.store(sources.len() as u64, Ordering::Relaxed);
+    // One call for the batch: on Windows that's one shell operation,
+    // so Explorer's "Undo delete" and the Recycle Bin see it together.
+    *p.current.lock().unwrap() = format!("{} item{}", sources.len(), plural(sources.len()));
+    let there: Vec<&PathBuf> = sources.iter().filter(|s| present(s)).collect();
+    let went = |v: Vec<PathBuf>| {
+        p.done_items.fetch_add(v.len() as u64, Ordering::Relaxed);
+        p.done.lock().unwrap().extend(v.into_iter().map(|s| (s, PathBuf::new())));
+    };
+    let Err(first) = bin::delete_all(sources) else { return went(sources.to_vec()) };
+    // Some went, and can be undone. Each of the others has its own reason.
+    let (left, gone): (Vec<&PathBuf>, Vec<&PathBuf>) = there.into_iter().partition(|s| present(s));
+    went(gone.into_iter().cloned().collect());
+    if left.is_empty() {
+        p.error(format!("Couldn't move everything to the Recycle Bin: {first}"));
+    }
+    for s in left {
+        if p.cancelled() {
+            return;
+        }
+        *p.current.lock().unwrap() = display_name(s);
+        let Err(e) = bin::delete(s) else {
+            went(vec![s.clone()]);
+            continue;
+        };
+        let held = matches!(bin::why(&e), Some(Why::InUse | Why::Denied));
+        if held && is_folder(s) && is_cache(s) {
+            let mut part = Emptied { folder: s.clone(), ..Default::default() };
+            went(empty_inside(p, s, &mut part));
+            p.error(part.says());
+            p.emptied.lock().unwrap().push(part);
+        } else {
+            p.error(format!("{} wasn't moved to the Recycle Bin: {e}", display_name(s)));
+        }
+    }
+}
+
+fn is_folder(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+/// A folder whose files mean nothing to each other: some may go without the rest.
+fn is_cache(p: &Path) -> bool {
+    crate::space::categories::cache_dir(&crate::space::categories::norm(&p.to_string_lossy()), &display_name(p).to_lowercase()).is_some()
+}
+
+/// Files in and below it, and their size. Links aren't followed.
+fn weigh(p: &Path) -> (u64, u64) {
+    let mut all = (0, 0);
+    let mut todo = vec![p.to_path_buf()];
+    while let Some(q) = todo.pop() {
+        let Ok(m) = fs::symlink_metadata(&q) else { continue };
+        if is_folder(&q) {
+            todo.extend(fs::read_dir(&q).into_iter().flatten().flatten().map(|e| e.path()));
+        } else {
+            all = (all.0 + 1, all.1 + m.len());
+        }
+    }
+    all
+}
+
+/// Moves what it can from inside a folder that itself can't go. Returns what went.
+fn empty_inside(p: &Progress, dir: &Path, part: &mut Emptied) -> Vec<PathBuf> {
+    let inside: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).map(|k| (weigh(&k), k)).collect();
+    let paths: Vec<&PathBuf> = inside.iter().map(|k| &k.1).collect();
+    let all = paths.is_empty() || (!p.cancelled() && bin::delete_all(&paths).is_ok());
+    let mut went = Vec::new();
+    for ((files, bytes), k) in inside {
+        if all || !present(&k) {
+            part.went += bytes;
+            went.push(k);
+        } else if is_folder(&k) && !p.cancelled() {
+            went.extend(empty_inside(p, &k, part));
+        } else {
+            part.stayed += bytes;
+            part.files_stayed += files;
+        }
+    }
+    went
+}
+
+impl Emptied {
+    /// What a person needs to know: what went, what didn't, and what helps.
+    pub fn says(&self) -> String {
+        use crate::entries::human_size;
+        let name = display_name(&self.folder);
+        // "NVIDIA DXCache": many programs have a folder called Cache.
+        let of = self.folder.parent().map(display_name).filter(|o| !o.is_empty());
+        let name = of.map_or(name.clone(), |o| format!("{o} {name}"));
+        let shaders = matches!(display_name(&self.folder).to_lowercase().as_str(), "dxcache" | "glcache" | "shadercache");
+        let close = if shaders { "Close games and other programs that use the graphics card" } else { "Close the programs that use it" };
+        if self.went == 0 {
+            return format!("{name} couldn't be cleared: it's in use. {close}, then try again.");
+        }
+        if self.files_stayed == 0 {
+            return format!("{name}: {} moved to the Recycle Bin. The empty folder is in use, so it stayed.", human_size(self.went));
+        }
+        let n = self.files_stayed as usize;
+        format!("{name}: {} moved to the Recycle Bin. {} stayed, in {n} file{} in use. {close}, then try again.", human_size(self.went), human_size(self.stayed), plural(n))
+    }
+}
+
+/// Why something couldn't go to the Recycle Bin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    InUse,
+    Denied,
+    /// No bin there, or it won't take this item.
+    NoRoom,
+    Gone,
+}
+
+impl Why {
+    /// From Windows' own number for it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn of(code: i32) -> Option<Why> {
+        Some(match code as u32 {
+            // COPYENGINE_E_SHARING_VIOLATION_*, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+            0x8027_0027 | 0x8027_0028 | 0x8007_0020 | 0x8007_0021 => Why::InUse,
+            // COPYENGINE_E_ACCESS_DENIED_*, ..._READONLY, ERROR_ACCESS_DENIED
+            0x8027_0021 | 0x8027_0022 | 0x8027_003F | 0x8007_0005 => Why::Denied,
+            // COPYENGINE_E_PATH_NOT_FOUND_*, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+            0x8027_0023 | 0x8027_0024 | 0x8007_0002 | 0x8007_0003 => Why::Gone,
+            _ => return None,
+        })
+    }
+
+    fn says(self) -> &'static str {
+        match self {
+            Why::InUse => "it's in use. Close the program that has it open and try again.",
+            Why::Denied => "Windows doesn't allow it. It may belong to another user or to Windows itself.",
+            Why::NoRoom => "the Recycle Bin there can't take it: there is none, or it's too big for it.",
+            Why::Gone => "it isn't there any more.",
+        }
+    }
+}
+
+/// An error from the Recycle Bin in words, with the reason where it's known.
+#[derive(Debug)]
+struct BinError {
+    why: Option<Why>,
+    text: String,
+}
+
+impl std::fmt::Display for BinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for BinError {}
+
+/// The crate's own message is a debug print.
+#[cfg_attr(test, allow(dead_code))]
+fn in_words(e: trash::Error) -> BinError {
+    let why = match &e {
+        #[cfg(windows)]
+        trash::Error::Os { code, .. } if no_room(*code) => Some(Why::NoRoom),
+        trash::Error::Os { code, .. } => Why::of(*code),
+        // The shell gave up without naming an item or a reason.
+        trash::Error::Unknown { .. } if cfg!(windows) => Some(Why::NoRoom),
+        _ => None,
+    };
+    let text = match (&e, why) {
+        // "No bin" is a guess there.
+        (trash::Error::Unknown { .. }, _) if cfg!(windows) => "Windows didn't say why.".into(),
+        (trash::Error::Unknown { description }, _) => description.clone(),
+        (_, Some(w)) => w.says().into(),
+        (trash::Error::Os { description, .. }, _) => {
+            // "windows error: <path>: <what happened> (0x…)"
+            let d = description.trim_start_matches("windows error: ");
+            let d = d.rfind(": ").map_or(d, |i| &d[i + 2..]);
+            d.split(" (0x").next().unwrap_or(d).to_string()
+        }
+        (trash::Error::CouldNotAccess { target }, _) => format!("{target} can't be read"),
+        _ => std::error::Error::source(&e).map_or("it didn't work".into(), |s| s.to_string()),
+    };
+    BinError { why, text }
+}
+
+/// The bin wouldn't take the item (no bin on that drive, or too big for it).
+#[cfg(windows)]
+fn no_room(code: i32) -> bool {
+    use windows::Win32::UI::Shell::{COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG};
+    [COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG].iter().any(|c| c.0 == code)
+}
+
 fn run(p: &Progress, kind: OpKind, sources: &[PathBuf], dest: Option<&Path>) {
     match kind {
         OpKind::Recycle => {
-            p.total_items.store(sources.len() as u64, Ordering::Relaxed);
-            // One call for the batch: on Windows that's one shell operation,
-            // so Explorer's "Undo delete" and the Recycle Bin see it together.
-            *p.current.lock().unwrap() = format!("{} items", sources.len());
-            let there: Vec<&PathBuf> = sources.iter().filter(|s| present(s)).collect();
-            match bin::delete_all(sources) {
-                Ok(()) => {
-                    p.done_items.store(sources.len() as u64, Ordering::Relaxed);
-                    p.done.lock().unwrap().extend(sources.iter().map(|s| (s.clone(), PathBuf::new())));
-                }
-                Err(e) => {
-                    // Some may have gone before it stopped: those can be undone.
-                    let went: Vec<_> = there.iter().filter(|s| !present(s)).map(|s| (s.to_path_buf(), PathBuf::new())).collect();
-                    p.done_items.store(went.len() as u64, Ordering::Relaxed);
-                    p.done.lock().unwrap().extend(went);
-                    p.error(format!("Couldn't move to the Recycle Bin: {e}"));
-                }
-            }
+            recycle(p, sources);
         }
         OpKind::Delete => {
             p.total_items.store(sources.len() as u64, Ordering::Relaxed);
@@ -1454,12 +1640,12 @@ mod bin {
         pub type Pick = super::super::TrashPick;
 
         pub fn delete_all<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Result<()> {
-            trash::delete_all(paths)?;
+            trash::delete_all(paths).map_err(in_words)?;
             Ok(())
         }
 
         pub fn delete(path: &Path) -> Result<()> {
-            trash::delete(path)?;
+            trash::delete(path).map_err(in_words)?;
             Ok(())
         }
 
@@ -1479,21 +1665,12 @@ mod bin {
 
         /// Whether `delete` failed because the bin wouldn't take the item (no
         /// bin on that drive, or too big for it), not because of the item.
-        #[cfg(windows)]
         pub fn refused(e: &anyhow::Error) -> bool {
-            use windows::Win32::UI::Shell::{COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG};
-            let codes = [COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG];
-            match e.downcast_ref::<trash::Error>() {
-                Some(trash::Error::Os { code, .. }) => codes.iter().any(|c| c.0 == *code),
-                // The shell gave up without naming an item or a reason.
-                Some(trash::Error::Unknown { .. }) => true,
-                _ => false,
-            }
+            why(e) == Some(Why::NoRoom)
         }
 
-        #[cfg(not(windows))]
-        pub fn refused(_e: &anyhow::Error) -> bool {
-            false
+        pub fn why(e: &anyhow::Error) -> Option<Why> {
+            e.downcast_ref::<BinError>()?.why
         }
 
         pub fn restore(picks: Vec<Pick>) -> Result<()> {
@@ -1523,10 +1700,13 @@ mod bin {
         }
 
         pub fn delete_all<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Result<()> {
+            // As Windows does: one that's refused doesn't stop the others.
+            let mut first = Ok(());
             for p in paths {
-                delete(p.as_ref())?;
+                let r = delete(p.as_ref());
+                first = first.and(r);
             }
-            Ok(())
+            first
         }
 
         pub fn delete(path: &Path) -> Result<()> {
@@ -1540,6 +1720,12 @@ mod bin {
             if name.contains("toobig") {
                 bail!("REFUSED: too big for the bin");
             }
+            // A file called "held" is open in another program; then no folder
+            // around it can go either.
+            let held = |p: &Path| display_name(p).contains("held");
+            if held(path) || files_below(path).iter().any(|f| held(f)) {
+                return Err(BinError { why: Some(Why::InUse), text: Why::InUse.says().into() }.into());
+            }
             fs::create_dir_all(store())?;
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let stored = store().join(seq.to_string());
@@ -1550,6 +1736,14 @@ mod bin {
                 fs::write(path, "squatter")?;
             }
             Ok(())
+        }
+
+        /// Every file below a folder.
+        fn files_below(p: &Path) -> Vec<PathBuf> {
+            if !is_folder(p) {
+                return vec![p.to_path_buf()];
+            }
+            fs::read_dir(p).into_iter().flatten().flatten().flat_map(|e| files_below(&e.path())).collect()
         }
 
         pub fn picks(paths: &[PathBuf]) -> Result<Vec<Option<Pick>>> {
@@ -1568,6 +1762,10 @@ mod bin {
 
         pub fn refused(e: &anyhow::Error) -> bool {
             e.to_string().starts_with("REFUSED")
+        }
+
+        pub fn why(e: &anyhow::Error) -> Option<Why> {
+            e.downcast_ref::<BinError>()?.why
         }
 
         pub fn restore(picks: Vec<Pick>) -> Result<()> {
@@ -1608,7 +1806,7 @@ type TrashPick = trash::TrashItem;
 #[cfg_attr(test, allow(dead_code))]
 fn trash_picks(paths: &[PathBuf]) -> Result<Vec<Option<TrashPick>>> {
     let mut newest: HashMap<String, TrashPick> = HashMap::new();
-    for it in trash::os_limited::list()? {
+    for it in trash::os_limited::list().map_err(in_words)? {
         let k = path_key(&it.original_path());
         if newest.get(&k).is_none_or(|old| it.time_deleted >= old.time_deleted) {
             newest.insert(k, it);
@@ -1641,7 +1839,7 @@ fn pick_path(_pick: &TrashPick) -> PathBuf {
 #[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 #[cfg_attr(test, allow(dead_code))]
 fn restore_picks(picks: Vec<TrashPick>) -> Result<()> {
-    trash::os_limited::restore_all(picks)?;
+    trash::os_limited::restore_all(picks).map_err(in_words)?;
     Ok(())
 }
 
@@ -1678,8 +1876,8 @@ pub fn recycle_bin_summary() -> Option<(u64, usize)> {
 
 #[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub fn empty_recycle_bin() -> Result<()> {
-    let items = trash::os_limited::list()?;
-    trash::os_limited::purge_all(items)?;
+    let items = trash::os_limited::list().map_err(in_words)?;
+    trash::os_limited::purge_all(items).map_err(in_words)?;
     Ok(())
 }
 
@@ -2118,7 +2316,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recycle_that_stops_halfway_offers_undo_for_what_went() {
+    fn a_recycle_that_half_works_offers_undo_for_what_went() {
         let d = tmp("halfbin");
         for n in ["a.txt", "toobig.txt", "z.txt"] {
             fs::write(d.join(n), n).unwrap();
@@ -2126,12 +2324,71 @@ mod tests {
         let p = start(OpKind::Recycle, vec![d.join("a.txt"), d.join("toobig.txt"), d.join("z.txt")], None);
         finish(&p);
         assert_eq!(errors(&p).len(), 1);
-        assert_eq!(names(&d), ["toobig.txt", "z.txt"]);
+        assert_eq!(names(&d), ["toobig.txt"], "one that can't go doesn't stop the others");
         let u = Undo::for_job(&p).unwrap();
-        assert_eq!(u.label(), "Restore 1 item from the Recycle Bin");
+        assert_eq!(u.label(), "Restore 2 items from the Recycle Bin");
         u.apply().unwrap();
         assert_eq!(names(&d), ["a.txt", "toobig.txt", "z.txt"]);
         done(&d);
+    }
+
+    /// A 9 GB shader cache with a few files held open was reported as cleared
+    /// when nothing had gone.
+    #[test]
+    fn a_cache_in_use_gives_up_what_it_can_and_says_so() {
+        let d = tmp("cachehalf");
+        let dir = d.join("AppData/Local/Maker/DXCache");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for (n, size) in [("a.bin", 3000), ("held.bin", 100), ("sub/b.bin", 2000), ("sub/held.bin", 50)] {
+            fs::write(dir.join(n), vec![0; size]).unwrap();
+        }
+        let p = start(OpKind::Recycle, vec![dir.clone()], None);
+        finish(&p);
+        assert_eq!(names(&dir), ["held.bin", "sub"]);
+        assert_eq!(names(&dir.join("sub")), ["held.bin"]);
+        let e = p.emptied.lock().unwrap().clone();
+        assert_eq!(e, [Emptied { folder: dir.clone(), went: 5000, stayed: 150, files_stayed: 2 }]);
+        let gone: Vec<_> = p.done.lock().unwrap().iter().map(|x| x.0.clone()).collect();
+        assert!(!gone.contains(&dir) && gone.len() == 2, "{gone:?}");
+        let says = &errors(&p)[0];
+        assert!(says.starts_with("Maker DXCache: ") && says.contains("2 files in use") && says.contains("graphics card"), "{says}");
+        Undo::for_job(&p).unwrap().apply().unwrap();
+        assert_eq!(names(&dir), ["a.bin", "held.bin", "sub"]);
+        assert_eq!(names(&dir.join("sub")), ["b.bin", "held.bin"]);
+        done(&d);
+    }
+
+    #[test]
+    fn a_folder_of_yours_in_use_stays_whole() {
+        let d = tmp("wholeheld");
+        fs::create_dir(d.join("trip")).unwrap();
+        for n in ["trip/a.jpg", "trip/held.jpg", "b.txt"] {
+            fs::write(d.join(n), "x").unwrap();
+        }
+        let p = start(OpKind::Recycle, vec![d.join("trip"), d.join("b.txt")], None);
+        finish(&p);
+        assert_eq!(names(&d), ["trip"]);
+        assert_eq!(names(&d.join("trip")), ["a.jpg", "held.jpg"]);
+        assert_eq!(errors(&p), ["trip wasn't moved to the Recycle Bin: it's in use. Close the program that has it open and try again."]);
+        assert!(p.emptied.lock().unwrap().is_empty());
+        done(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn errors_from_windows_are_in_words() {
+        let os = |code: u32, d: &str| in_words(trash::Error::Os { code: code as i32, description: d.into() });
+        // What a shader cache in use really gave.
+        let e = os(0x8027_0028, r"windows error: C:\Users\x\DXCache: the destination is in use by another process (0x80270028)");
+        assert_eq!((e.why, e.to_string().as_str()), (Some(Why::InUse), Why::InUse.says()));
+        assert_eq!(os(0x8027_0021, "").why, Some(Why::Denied));
+        assert_eq!(os(windows::Win32::UI::Shell::COPYENGINE_E_RECYCLE_SIZE_TOO_BIG.0 as u32, "").why, Some(Why::NoRoom));
+        let other = os(0x8007_0017, r"windows error: C:\x: Data error (cyclic redundancy check). (0x80070017)");
+        assert_eq!((other.why, other.to_string().as_str()), (None, "Data error (cyclic redundancy check)."));
+        for e in [trash::Error::Unknown { description: "x".into() }, trash::Error::TargetedRoot] {
+            let t = in_words(e).to_string();
+            assert!(!t.contains('{') && !t.contains("trash"), "{t}");
+        }
     }
 
     #[cfg(windows)]

@@ -55,8 +55,15 @@ pub struct SpaceState {
     pub samples: Vec<DriveSample>,
     pub tips: Vec<Tip>,
     pub open_tip: Option<&'static str>,
-    /// Recycled from these screens since the scan.
+    /// Recycled or deleted since the scan, and really gone.
     pub gone: HashSet<PathBuf>,
+    /// On their way to the Recycle Bin.
+    pub moving: HashSet<PathBuf>,
+    /// Caches that could only go in part: how much went.
+    pub partly: std::collections::HashMap<PathBuf, u64>,
+    /// In the Recycle Bin since the scan: still taking space.
+    pub binned: u64,
+    /// Space that's really back since the scan.
     pub freed: u64,
     pub note: Option<String>,
     /// Scans of other folders this session, so switching back is instant.
@@ -200,20 +207,15 @@ impl SpaceState {
         if self.result.as_ref().is_none_or(|old| old.root != r.root) {
             self.snapshots.clear(); // another folder's
         }
-        let (tx, rx) = channel();
-        let c = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::fileops::recycle_bin_summary());
-            c.request_repaint();
-        });
-        self.recycle_rx = Some(rx);
+        self.count_bin(ctx);
         self.tips = tips::plan(&r.analysis, self.recycle);
         // A refresh keeps you where you were on the map, if that's still there.
         if r.tree.at(&self.path).is_none() {
             self.path.clear();
         }
         self.gone.clear();
-        self.freed = 0;
+        self.partly.clear();
+        (self.binned, self.freed) = (0, 0);
         self.stale = false;
         if let Some(old) = self.result.replace(r) {
             // Millions of nodes take a while to free.
@@ -221,8 +223,20 @@ impl SpaceState {
         }
     }
 
+    /// Looks at what's in the Recycle Bin, on a thread: every drive has one.
+    pub fn count_bin(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::fileops::recycle_bin_summary());
+            c.request_repaint();
+        });
+        self.recycle_rx = Some(rx);
+    }
+
     /// The bin is empty now.
     pub fn bin_emptied(&mut self) {
+        self.freed += std::mem::take(&mut self.binned);
         self.recycle = None;
         self.recycle_rx = None;
         if let Some(r) = &self.result {
@@ -321,14 +335,48 @@ impl SpaceState {
         self.result.iter().chain(self.cache.values()).flat_map(|r| r.analysis.dupes.iter()).find(|d| d.paths.iter().any(|x| x == p)).cloned()
     }
 
-    /// Forget a recycled path everywhere on these screens.
-    pub fn removed(&mut self, p: &Path) {
+    /// The cleanup ideas without what has gone since the scan.
+    pub fn live_tips(&self) -> Vec<Tip> {
+        let live = |t: &Tip| {
+            if t.items.is_empty() {
+                return Some(t.clone());
+            }
+            let items: Vec<_> = t.items.iter().filter(|i| !self.gone.contains(&i.0)).map(|(p, b, why)| (p.clone(), b.saturating_sub(self.partly.get(p).copied().unwrap_or(0)), why.clone())).collect();
+            let bytes = items.iter().map(|i| i.1).sum::<u64>().min(t.bytes);
+            (!items.is_empty()).then(|| Tip { items, bytes, ..t.clone() })
+        };
+        self.tips.iter().filter_map(live).collect()
+    }
+
+    /// A recycle or delete has finished: takes out what has really gone, and
+    /// nothing that was refused. True if anything went.
+    pub fn job_done(&mut self, j: &crate::fileops::Progress, map: &mut crate::app::treemap::TreeMapUi) -> bool {
+        let parts = j.emptied.lock().unwrap().clone();
+        // What went from inside those is counted with them.
+        let gone: Vec<PathBuf> = j.done.lock().unwrap().iter().map(|d| d.0.clone()).filter(|p| !parts.iter().any(|e| p.starts_with(&e.folder))).collect();
+        map.forget(&gone, j.kind == crate::fileops::OpKind::Recycle, self);
+        parts.iter().for_each(|e| self.emptied(e));
+        !gone.is_empty() || parts.iter().any(|e| e.went > 0)
+    }
+
+    /// A part of a cache folder went to the Recycle Bin; the rest is in use.
+    pub fn emptied(&mut self, e: &crate::fileops::Emptied) {
+        if self.result.as_ref().is_some_and(|r| e.folder.starts_with(&r.root)) {
+            self.binned += e.went;
+            *self.partly.entry(e.folder.clone()).or_default() += e.went;
+        }
+    }
+
+    /// Takes a path that's gone from these screens, and counts its size:
+    /// to the Recycle Bin (`to_bin`) or as space that's back. Only for what
+    /// has really gone.
+    pub fn removed(&mut self, p: &Path, to_bin: bool) {
         self.gone.insert(p.to_path_buf());
         if let Some(r) = &mut self.result {
             if let Ok(rel) = p.strip_prefix(&r.root) {
                 let names: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
                 if let Some(n) = Arc::make_mut(r).tree.remove(&names) {
-                    self.freed += n;
+                    *(if to_bin { &mut self.binned } else { &mut self.freed }) += n;
                 }
                 // Don't leave the map drilled into something that's gone.
                 if self.path.starts_with(&names) {
@@ -424,7 +472,7 @@ Shift+click reads everything again.");
             for (t, label) in [(SpaceTab::Map, "Map"), (SpaceTab::Using, "By type"), (SpaceTab::Time, "Over time"), (SpaceTab::Clean, "Get space back"), (SpaceTab::Largest, "Largest files")] {
                 let on = self.space.tab == t;
                 let text = if t == SpaceTab::Clean {
-                    let total: u64 = self.space.tips.iter().map(|x| x.bytes).sum();
+                    let total: u64 = self.space.live_tips().iter().map(|x| x.bytes).sum();
                     if total > 0 { format!("{label}  ·  {}", human_size(total)) } else { label.to_string() }
                 } else {
                     label.to_string()
@@ -482,8 +530,13 @@ Shift+click reads everything again.");
             ui.horizontal(|ui| {
                 stat(ui, &th, "Scanned", &human_size(r.tree.size));
                 stat(ui, &th, "Files", &group(r.tree.files));
-                if let Some((cap, free)) = r.volume {
+                // As it is now, not when it was scanned.
+                let now = self.drives.iter().filter(|d| r.root.starts_with(&d.mount)).max_by_key(|d| d.mount.as_os_str().len()).map(|d| (d.total, d.free));
+                if let Some((cap, free)) = r.volume.map(|v| now.unwrap_or(v)) {
                     stat(ui, &th, "Drive free", &format!("{} of {}", human_size(free), human_size(cap)));
+                }
+                if self.space.binned > 0 {
+                    stat(ui, &th, "In the Recycle Bin (empty it to get this back)", &human_size(self.space.binned));
                 }
                 if self.space.freed > 0 {
                     stat(ui, &th, "Cleared here", &human_size(self.space.freed));
@@ -589,8 +642,7 @@ Shift+click reads everything again.");
                 }
                 MapEvent::Recycle(names) => {
                     let p = join(&names);
-                    self.actions.push(Action::Recycle(vec![p.clone()]));
-                    self.space.removed(&p);
+                    self.actions.push(Action::Recycle(vec![p]));
                 }
                 MapEvent::Reveal(names) => self.actions.push(Action::Reveal(join(&names))),
                 MapEvent::Open(names) => self.actions.push(Action::Open(join(&names))),
@@ -726,9 +778,15 @@ Shift+click reads everything again.");
 
     // ------------------------------------------------------------ clean up
 
+    /// True when it's clicked. While the item is on its way it can't be.
+    fn recycle_button(&self, ui: &mut egui::Ui, p: &Path) -> bool {
+        let moving = self.space.moving.contains(p);
+        ui.add_enabled(!moving, egui::Button::new(if moving { "Moving…" } else { "Recycle" }).small()).clicked()
+    }
+
     fn clean_tab(&mut self, ui: &mut egui::Ui) {
         let th = self.theme;
-        let tips = self.space.tips.clone();
+        let tips = self.space.live_tips();
         let mut recycle: Vec<PathBuf> = Vec::new();
         let mut reveal: Option<PathBuf> = None;
         let root = self.space.result.as_ref().map(|r| r.root.clone()).unwrap_or_default();
@@ -738,8 +796,7 @@ Shift+click reads everything again.");
                 ui.label(RichText::new("Ideas, biggest first").color(th.text_weak).small().strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(w) = agentcopy::buttons(ui, th.text_faint) {
-                        let live: Vec<Tip> = tips.iter().map(|t| Tip { items: t.items.iter().filter(|i| !self.space.gone.contains(&i.0)).cloned().collect(), ..t.clone() }).collect();
-                        copied = Some(agentcopy::copy(ui.ctx(), &agentcopy::cleanup_tips(&root, &live), w));
+                        copied = Some(agentcopy::copy(ui.ctx(), &agentcopy::cleanup_tips(&root, &tips), w));
                     }
                 });
             });
@@ -748,17 +805,13 @@ Shift+click reads everything again.");
                 ui.label(RichText::new("Nothing obvious to clear out here. Check the map and the largest files for big things you no longer need.").color(th.text_weak));
             }
             for t in &tips {
-                let items: Vec<&(PathBuf, u64, String)> = t.items.iter().filter(|i| !self.space.gone.contains(&i.0)).collect();
-                if t.id != "recycle" && items.is_empty() && !t.items.is_empty() {
-                    continue;
-                }
-                let left: u64 = if t.items.is_empty() { t.bytes } else { items.iter().map(|i| i.1).sum::<u64>().min(t.bytes) };
+                let items: Vec<&(PathBuf, u64, String)> = t.items.iter().collect();
                 egui::Frame::new().fill(th.card).corner_radius(12).inner_margin(14).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&t.title).size(15.0).strong().color(th.text));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{}{}", if t.estimate { "≈ " } else { "" }, human_size(left))).size(15.0).color(th.accent));
+                            ui.label(RichText::new(format!("{}{}", if t.estimate { "≈ " } else { "" }, human_size(t.bytes))).size(15.0).color(th.accent));
                         });
                     });
                     ui.label(RichText::new(&t.detail).color(th.text_weak));
@@ -817,7 +870,7 @@ Shift+click reads everything again.");
                                         reveal = Some(p.clone());
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("Recycle").clicked() {
+                                        if self.recycle_button(ui, p) {
                                             recycle.push(p.clone());
                                         }
                                         if ui.small_button("Show").clicked() {
@@ -830,9 +883,10 @@ Shift+click reads everything again.");
                         }
                     } else if self.space.open_tip == Some(t.id) {
                         ui.add_space(6.0);
-                        for (p, b, note) in items.iter().take(200) {
+                        for i in items.iter().take(200) {
+                            let (p, _, note) = i;
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(human_size(*b)).color(th.text_weak).monospace());
+                                ui.label(RichText::new(human_size(i.1)).color(th.text_weak).monospace());
                                 let name = p.display().to_string();
                                 let r = ui.add(egui::Label::new(RichText::new(truncate(&name, 90)).color(th.text)).sense(Sense::click())).on_hover_text(&name);
                                 if crate::clickguard::double_clicked(&r, ("tip-item", p)) {
@@ -842,7 +896,7 @@ Shift+click reads everything again.");
                                     ui.label(RichText::new(note).color(th.text_faint).small());
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("Recycle").clicked() {
+                                    if self.recycle_button(ui, p) {
                                         recycle.push(p.clone());
                                     }
                                     if ui.small_button("Show").clicked() {
@@ -863,9 +917,6 @@ Shift+click reads everything again.");
             self.actions.push(Action::Reveal(p));
         }
         if !recycle.is_empty() {
-            for p in &recycle {
-                self.space.removed(p);
-            }
             self.actions.push(Action::Recycle(recycle));
         }
     }
@@ -928,7 +979,6 @@ Shift+click reads everything again.");
             }
         });
         if let Some(p) = recycle {
-            self.space.removed(&p);
             self.actions.push(Action::Recycle(vec![p]));
         }
         if let Some((p, at)) = popup {
@@ -1347,6 +1397,27 @@ mod tests {
         assert!(s.loading.is_none());
     }
 
+    /// Nothing counts as cleared because it was clicked: only what went.
+    #[test]
+    fn what_windows_refused_is_not_counted_as_cleared() {
+        let d = std::env::temp_dir().join(format!("trees-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (n, size) in [("held.bin", 900), ("b.bin", 20)] {
+            std::fs::write(d.join(n), vec![0; size]).unwrap();
+        }
+        let file = |n: &str, size| Node { name: n.into(), size, files: 1, ..Default::default() };
+        let tree = Node { name: "r".into(), is_dir: true, size: 920, files: 2, children: vec![file("held.bin", 900), file("b.bin", 20)], ..Default::default() };
+        let mut s = SpaceState { result: Some(Arc::new(ScanResult { root: d.clone(), tree, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, index: Default::default() })), ..Default::default() };
+        let j = crate::fileops::start(crate::fileops::OpKind::Recycle, vec![d.join("held.bin"), d.join("b.bin")], None);
+        while !j.finished.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(s.job_done(&j, &mut Default::default()));
+        assert_eq!((s.binned, s.freed, s.result.as_ref().unwrap().tree.size), (20, 0, 900));
+        assert!(!s.gone.contains(&d.join("held.bin")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn removing_a_recycled_folder_updates_the_tree() {
         let mut s = SpaceState::default();
@@ -1356,12 +1427,23 @@ mod tests {
         root.children = vec![a, b];
         s.result = Some(Arc::new(ScanResult { root: PathBuf::from("/x"), tree: root, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, index: Default::default() }));
         s.path = vec!["a".into()];
-        s.removed(Path::new("/x/a"));
+        s.removed(Path::new("/x/a"), true);
         let r = s.result.as_ref().unwrap();
         assert_eq!(r.tree.size, 10);
         assert_eq!(r.tree.children.len(), 1);
         assert!(s.path.is_empty());
-        assert_eq!(s.freed, 20);
+        assert_eq!((s.binned, s.freed), (20, 0), "in the Recycle Bin it still takes space");
+        s.removed(Path::new("/x/b"), false);
+        assert_eq!((s.binned, s.freed), (20, 10));
+        s.emptied(&crate::fileops::Emptied { folder: "/x/c".into(), went: 5, ..Default::default() });
+        s.emptied(&crate::fileops::Emptied { folder: "/other/c".into(), went: 7, ..Default::default() });
+        assert_eq!((s.binned, s.partly[Path::new("/x/c")]), (25, 5));
+        let item = |p: &str, b| (PathBuf::from(p), b, String::new());
+        s.tips = vec![Tip { id: "cache", title: String::new(), bytes: 60, estimate: false, detail: String::new(), how: String::new(), items: vec![item("/x/a", 20), item("/x/c", 40)], bulk_ok: false }];
+        let t = s.live_tips();
+        assert_eq!((t[0].bytes, t[0].items.len(), t[0].items[0].1), (35, 1, 35), "only what's left to clear");
+        s.bin_emptied();
+        assert_eq!((s.binned, s.freed), (0, 35));
         assert!(s.gone.contains(Path::new("/x/a")));
     }
 }
