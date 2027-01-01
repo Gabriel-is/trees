@@ -331,10 +331,11 @@ fn update_state(f: impl FnOnce(&mut State)) {
     f(g.get_or_insert_with(State::default));
 }
 
+static LOOKING: AtomicBool = AtomicBool::new(false);
+
 /// Starts the automatic check when it's time. When the last one was is read
 /// from a file, so on a thread: the window asks every minute.
 pub fn check_if_due(newest: bool, download: bool, ctx: eframe::egui::Context) {
-    static LOOKING: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     // A slow disk may still be at the last one.
     if LOOKING.swap(true, Ordering::SeqCst) {
@@ -347,7 +348,7 @@ pub fn check_if_due(newest: bool, download: bool, ctx: eframe::egui::Context) {
         }
         LOOKING.store(false, Ordering::SeqCst);
     };
-    if std::thread::Builder::new().name("trees-update-due".into()).spawn(look).is_err() {
+    if !crate::saver::start("trees-update-due", look) {
         LOOKING.store(false, Ordering::SeqCst); // again in a minute
     }
 }
@@ -366,7 +367,8 @@ pub fn start_check(newest: bool, download: bool, manual: bool, ctx: eframe::egui
     if !taken {
         return;
     }
-    std::thread::spawn(move || {
+    let c = ctx.clone();
+    checking(c, move || {
         let r = (|| -> Result<Option<Release>, String> {
             let body = get(RELEASES_API)?.into_string().map_err(|e| format!("couldn't read GitHub's answer ({})", e.kind()))?;
             let list = parse_releases(&body)?;
@@ -400,6 +402,21 @@ pub fn start_check(newest: bool, download: bool, manual: bool, ctx: eframe::egui
         }
         ctx.request_repaint();
     });
+}
+
+/// Does the check on a thread. However that ends, it isn't still checking:
+/// no other check would ever start.
+fn checking(ctx: eframe::egui::Context, work: impl FnOnce() + Send + 'static) {
+    let failed = |why: &str| update_state(|s| s.phase = Phase::Failed(why.into()));
+    let run = move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+            failed("trees had a problem");
+            ctx.request_repaint();
+        }
+    };
+    if !crate::saver::start("trees-update", run) {
+        failed("the computer is too busy right now");
+    }
 }
 
 /// The installer, saved and checked, and its SHA-256.
@@ -664,6 +681,28 @@ mod tests {
         assert!(open_verified(&f, sum).is_err(), "changed since the download");
         assert!(open_verified(&d.join("gone.exe"), sum).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_check_that_cannot_run_doesnt_block_the_next() {
+        let ctx = eframe::egui::Context::default;
+        crate::saver::tests::NO_THREADS.set(true);
+        check_if_due(false, false, ctx());
+        assert!(!LOOKING.load(Ordering::SeqCst), "never looked at again");
+        for manual in [false, true] {
+            start_check(false, false, manual, ctx());
+            let s = state();
+            assert!(matches!(s.phase, Phase::Failed(_)) && s.manual == manual, "{:?}", s.phase);
+        }
+        crate::saver::tests::NO_THREADS.set(false);
+        update_state(|s| s.phase = Phase::Checking);
+        checking(ctx(), || panic!("for the test"));
+        let t = std::time::Instant::now();
+        while state().phase == Phase::Checking {
+            assert!(t.elapsed() < Duration::from_secs(10), "checking forever");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        update_state(|s| *s = State::default());
     }
 
     #[test]

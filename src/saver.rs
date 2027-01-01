@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_surface::watch::{Change, Watched};
@@ -18,11 +18,16 @@ struct Waiting {
     failed: Vec<String>,
 }
 
-static WAITING: Mutex<Waiting> = Mutex::new(Waiting { files: Vec::new(), writing: false, started: false, failed: Vec::new() });
-static CHANGED: Condvar = Condvar::new();
+struct Saver {
+    waiting: Mutex<Waiting>,
+    changed: Condvar,
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+static SAVER: Saver = Saver::new();
 
 /// False if the system has no thread to give; `f` is dropped then.
-fn start(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
+pub fn start(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
     #[cfg(test)]
     if tests::NO_THREADS.get() {
         return false;
@@ -30,55 +35,91 @@ fn start(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
     std::thread::Builder::new().name(name.into()).spawn(f).is_ok()
 }
 
-/// Writes the file soon; `failed` says if it couldn't be. Of several versions waiting, only the newest is.
+/// Called when there's something for `failed`, so that the window looks.
+pub fn when_failed(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = SAVER.wake.set(Box::new(wake));
+}
+
+/// Writes the file soon; `failed` says if it couldn't be. Of several versions
+/// waiting, only the newest is.
 pub fn write(path: PathBuf, bytes: Vec<u8>) {
-    let mut w = WAITING.lock().unwrap();
-    match w.files.iter_mut().find(|f| f.0 == path) {
-        Some(f) => f.1 = bytes,
-        None => w.files.push((path, bytes)),
-    }
-    if !w.started {
-        w.started = start("trees-saver", writer);
-        if !w.started {
-            // No thread to be had: here, then. Nobody else would.
-            for (path, bytes) in std::mem::take(&mut w.files) {
-                let r = put(&path, &bytes);
-                w.failed.extend(r.err());
-            }
-            return;
-        }
-    }
-    CHANGED.notify_all();
+    SAVER.write(path, bytes);
 }
 
 /// A file that couldn't be written, and why. Each is told once.
 pub fn failed() -> Option<String> {
-    WAITING.lock().unwrap().failed.pop()
+    SAVER.failed()
 }
 
 /// Waits until everything is written or has failed, however long the disk takes.
 pub fn finish() {
-    let w = WAITING.lock().unwrap();
-    drop(CHANGED.wait_while(w, |w| w.writing || !w.files.is_empty()).unwrap());
+    SAVER.finish();
 }
 
-fn writer() {
-    let mut w = WAITING.lock().unwrap();
-    loop {
-        if w.files.is_empty() {
-            w = CHANGED.wait(w).unwrap();
-            continue;
-        }
-        let (path, bytes) = w.files.remove(0);
-        w.writing = true;
-        drop(w);
-        // `finish` would wait forever for a thread that's gone.
-        let r = std::panic::catch_unwind(|| put(&path, &bytes)).unwrap_or_else(|_| Err(not_saved(&path, "trees had a problem")));
-        w = WAITING.lock().unwrap();
-        w.failed.extend(r.err());
-        w.writing = false;
-        CHANGED.notify_all();
+impl Saver {
+    const fn new() -> Saver {
+        Saver { waiting: Mutex::new(Waiting { files: Vec::new(), writing: false, started: false, failed: Vec::new() }), changed: Condvar::new(), wake: OnceLock::new() }
     }
+
+    fn write(&'static self, path: PathBuf, bytes: Vec<u8>) {
+        let mut w = self.waiting.lock().unwrap();
+        match w.files.iter_mut().find(|f| f.0 == path) {
+            Some(f) => f.1 = bytes,
+            None => w.files.push((path, bytes)),
+        }
+        if !w.started {
+            w.started = start("trees-saver", || self.writer());
+            if !w.started {
+                // No thread to be had: here, then. Nobody else would.
+                for (path, bytes) in std::mem::take(&mut w.files) {
+                    self.done(&mut w, try_put(&path, &bytes));
+                }
+                return;
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    fn failed(&self) -> Option<String> {
+        self.waiting.lock().unwrap().failed.pop()
+    }
+
+    fn finish(&self) {
+        let w = self.waiting.lock().unwrap();
+        drop(self.changed.wait_while(w, |w| w.writing || !w.files.is_empty()).unwrap());
+    }
+
+    fn done(&self, w: &mut Waiting, r: Result<(), String>) {
+        if let Err(e) = r {
+            w.failed.push(e);
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
+        }
+    }
+
+    fn writer(&self) {
+        let mut w = self.waiting.lock().unwrap();
+        loop {
+            if w.files.is_empty() {
+                w = self.changed.wait(w).unwrap();
+                continue;
+            }
+            let (path, bytes) = w.files.remove(0);
+            w.writing = true;
+            drop(w);
+            let r = try_put(&path, &bytes);
+            w = self.waiting.lock().unwrap();
+            w.writing = false;
+            self.done(&mut w, r);
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// A panic here would leave `finish` waiting forever, or the lock unusable.
+fn try_put(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::panic::catch_unwind(|| put(path, bytes)).unwrap_or_else(|_| Err(not_saved(path, "trees had a problem")))
 }
 
 /// Beside it first, then in its place: never half a file.
@@ -88,7 +129,8 @@ fn put(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let tmp = path.with_extension("json.tmp");
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
     std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| not_saved(path, e))
 }
 
@@ -250,7 +292,7 @@ impl<T: Serialize + DeserializeOwned + Clone + Send + 'static> Followed<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::cell::Cell;
 
@@ -266,6 +308,7 @@ mod tests {
 
     /// Stands in for a disk that's busy or waking up.
     pub fn slow_disk(p: &Path) {
+        assert!(!p.to_string_lossy().contains("panics"), "for the test");
         if p.to_string_lossy().contains("slowdisk") {
             PUTS.lock().unwrap().push(p.to_path_buf());
             std::thread::sleep(SLOW);
@@ -364,6 +407,49 @@ mod tests {
         assert!(l.poll().is_none());
         std::fs::write(&p, "n = 55").unwrap();
         assert!(matches!(next(&mut l), News::Loaded(v) if v == map(55)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn saver() -> &'static Saver {
+        Box::leak(Box::new(Saver::new()))
+    }
+
+    #[test]
+    fn without_a_thread_files_are_written_all_the_same() {
+        let (d, s) = (folder("here"), saver());
+        NO_THREADS.set(true);
+        s.write(d.join("a.json"), b"1".to_vec());
+        s.write(d.join("a.toml"), b"2".to_vec());
+        s.write(d.join("panics.json"), b"3".to_vec());
+        NO_THREADS.set(false);
+        assert_eq!((std::fs::read(d.join("a.json")).unwrap(), std::fs::read(d.join("a.toml")).unwrap()), (b"1".to_vec(), b"2".to_vec()));
+        assert!(s.failed().is_some_and(|f| f.starts_with("panics.json wasn't saved: ")));
+        // A thread now: everything still works.
+        s.write(d.join("a.json"), b"4".to_vec());
+        s.finish();
+        assert_eq!((std::fs::read(d.join("a.json")).unwrap(), s.failed()), (b"4".to_vec(), None));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_write_wakes_the_window_and_closing_doesnt_hang() {
+        let (d, s) = (folder("wakes"), saver());
+        let (tell, woken) = channel();
+        let _ = s.wake.set(Box::new(move || {
+            let _ = tell.send(());
+        }));
+        s.write(d.join("a.json"), b"1".to_vec());
+        s.finish();
+        assert!(woken.try_recv().is_err(), "nothing to say");
+        s.write(d.join("panics.json"), b"2".to_vec());
+        woken.recv_timeout(Duration::from_secs(10)).expect("the window isn't told");
+        assert!(s.failed().is_some());
+        let (done, wait) = channel();
+        std::thread::spawn(move || {
+            s.finish();
+            let _ = done.send(());
+        });
+        wait.recv_timeout(Duration::from_secs(10)).expect("closing waits forever");
         let _ = std::fs::remove_dir_all(&d);
     }
 
