@@ -584,6 +584,7 @@ impl Hands<'_> {
                 let new = fileops::rename(&p, c.text("name").unwrap_or_default().trim()).map_err(|e| Refusal::new("cant_rename", "It can't have that name: the name is taken or not allowed, or the file is in use.").detail(format!("{e:#}")))?;
                 a.thumbs.forget(&p);
                 if new != p {
+                    a.shelves_follow(vec![(p.clone(), new.clone())], ctx);
                     a.undo.push(Undo::Renamed { from: p, to: new.clone() });
                 }
                 a.refresh_tabs();

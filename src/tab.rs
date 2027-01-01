@@ -1147,6 +1147,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shelves_are_saved_by_number_and_removed_ones_dont_come_back() {
+        let s = crate::shelf::Shelf { id: 7, name: "S".into(), ..Default::default() };
+        let p = Location::Shelf(s.clone()).saved().unwrap();
+        assert_eq!(Location::saved_shelf(&p, &[s.clone()]), Some(Location::Shelf(s)));
+        assert_eq!(Location::saved_shelf(&p, &[]), None);
+        assert_eq!(Location::saved_shelf(Path::new("/x/shelf:7"), &[]), None);
+        assert_eq!(Location::Computer.saved(), None);
+    }
+
+    #[test]
     fn a_shelf_sees_its_folder_go_and_come_back() {
         let d = std::env::temp_dir().join(format!("trees-shelf-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -1162,7 +1172,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
-        let mut read = |t: &mut Tab| {
+        let read = |t: &mut Tab| {
             t.reload(&ctx);
             wait("read", &mut || { t.poll(&ctx, Sort::default(), false, 0.0); t.loading.is_none() });
             wait("watched", &mut || t.watcher.as_ref().is_some_and(|w| w.left.load(Ordering::Acquire) == 0));
