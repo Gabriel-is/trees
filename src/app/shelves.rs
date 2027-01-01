@@ -16,7 +16,7 @@ pub(super) struct Follow {
 pub(super) struct Found {
     undo: u64,
     undone: bool,
-    back: Vec<shelf::Change>,
+    back: Vec<(shelf::Change, PathBuf)>,
     went: Vec<(PathBuf, PathBuf)>,
 }
 

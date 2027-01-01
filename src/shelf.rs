@@ -209,42 +209,88 @@ pub fn follow(shelves: &mut [Shelf], moved: &[(PathBuf, PathBuf)], undo: u64) ->
 }
 
 /// The changes of undo entry `undo` that `back` (what really moved back:
-/// from, to) took back. Something else may have the old name by now.
-pub fn returned(changes: &[Change], undo: u64, back: &[(PathBuf, PathBuf)]) -> Vec<Change> {
-    let took = |c: &Change| {
-        back.iter().any(|(from, to)| {
-            // It, or a folder around it; or, of a merged folder, something in it.
-            rebased(&c.new, from, to).is_some_and(|p| same(&p, &c.old)) || (c.which == Which::Folders && rebased(from, &c.new, &c.old).is_some_and(|p| same(&p, to)))
-        })
+/// from, to) took back, and where to: the old name may be something else's by
+/// now, and then it came back beside it under another one.
+pub fn returned(changes: &[Change], undo: u64, back: &[(PathBuf, PathBuf)]) -> Vec<(Change, PathBuf)> {
+    let mut by_from: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    for (from, to) in back {
+        by_from.entry(norm_path(from)).or_default().push(to);
+    }
+    let place = |c: &Change| -> Option<PathBuf> {
+        let mut beside = None;
+        // It, or a folder around it.
+        for (up, a) in c.new.ancestors().enumerate() {
+            let Some(was) = c.old.ancestors().nth(up) else { break };
+            for to in by_from.get(&norm_path(a)).into_iter().flatten() {
+                if same(was, to) {
+                    return Some(c.old.clone());
+                }
+                if was.parent().zip(to.parent()).is_some_and(|(x, y)| same(x, y)) {
+                    beside = beside.or_else(|| rebased(&c.new, a, to));
+                }
+            }
+        }
+        // Of a merged folder, something in it.
+        let inside = || c.which == Which::Folders && back.iter().any(|(from, to)| rebased(from, &c.new, &c.old).is_some_and(|p| same(&p, to)));
+        beside.or_else(|| inside().then(|| c.old.clone()))
     };
-    changes.iter().filter(|c| c.undo == undo && took(c) && there(&c.old)).cloned().collect()
+    changes.iter().filter(|c| c.undo == undo).filter_map(|c| place(c).filter(|p| there(p)).map(|p| (c.clone(), p))).collect()
 }
 
-/// Puts the shelves back as they were before these changes. `log`: every
-/// change so far; the undone ones leave it.
-pub fn unfollow(shelves: &mut [Shelf], back: &[Change], log: &mut Vec<Change>) -> Vec<u64> {
+/// Whether to wait long for a shelf's slow folders.
+#[derive(Default)]
+pub struct Slow(std::sync::atomic::AtomicBool);
+
+impl Slow {
+    /// For the next reading. Once a folder was slow, wait for it while the
+    /// last list stays up: its files mustn't go and come back at every change.
+    pub fn patience(&self) -> Duration {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) { Duration::from_secs(60) } else { PATIENCE }
+    }
+
+    /// A folder answered after `waited` had run out. Whether to read again
+    /// (not again and again).
+    pub fn answered_late(&self, waited: Duration) -> bool {
+        let first = waited <= PATIENCE;
+        if first {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        first
+    }
+
+    /// A reading ended after `took`: awake again, or not answering at all.
+    pub fn read(&self, patience: Duration, took: Duration) {
+        if patience > PATIENCE && (took < PATIENCE || took >= patience) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Puts the shelves back as they were before these changes (see [`returned`]).
+/// `log`: every change so far; the undone ones leave it.
+pub fn unfollow(shelves: &mut [Shelf], back: &[(Change, PathBuf)], log: &mut Vec<Change>) -> Vec<u64> {
     let is = |a: &Change, b: &Change| a.undo == b.undo && a.shelf == b.shelf && a.which == b.which && a.old == b.old;
-    log.retain(|c| !back.iter().any(|b| is(b, c)));
+    log.retain(|c| !back.iter().any(|b| is(&b.0, c)));
     let mut ids = Vec::new();
     for s in shelves {
         for which in [Which::Folders, Which::Files] {
-            let mine: Vec<&Change> = back.iter().filter(|c| c.shelf == s.id && c.which == which).collect();
+            let mine: Vec<&(Change, PathBuf)> = back.iter().filter(|(c, _)| c.shelf == s.id && c.which == which).collect();
             // Each goes before the place it went to, so they keep their order.
-            for (n, c) in mine.iter().enumerate() {
+            for (n, (c, to)) in mine.iter().enumerate() {
                 let id = s.id;
                 let list = s.list(which);
                 // Taken off since: it stays off.
                 let Some(at) = list.iter().position(|p| same(p, &c.new)) else { continue };
-                list.insert(at, c.old.clone());
+                list.insert(at, to.clone());
                 // The last of those that went there takes it away, unless
                 // it was there before or some of them still are.
-                let more = mine[n + 1..].iter().any(|o| same(&o.new, &c.new)) || log.iter().any(|o| o.undo == c.undo && o.shelf == id && o.which == which && same(&o.new, &c.new));
+                let more = mine[n + 1..].iter().any(|(o, _)| same(&o.new, &c.new)) || log.iter().any(|o| o.undo == c.undo && o.shelf == id && o.which == which && same(&o.new, &c.new));
                 if !more && !c.had {
                     let at = list.iter().rposition(|p| same(p, &c.new)).unwrap_or(at + 1);
                     list.remove(at);
                 }
                 if c.saves && s.save_to.as_deref().is_some_and(|p| same(p, &c.new)) {
-                    s.save_to = Some(c.old.clone());
+                    s.save_to = Some(to.clone());
                 }
                 ids.push(s.id);
             }
@@ -538,6 +584,45 @@ mod tests {
         assert_eq!(s[0].folders, was.folders);
         assert_eq!(s[0].files, [d.join("a/one.txt"), d.join("b/extra.txt")]);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_name_that_was_taken_again_isnt_mixed_up() {
+        let d = dir("replace");
+        // a/one replaced b/one; something new took the name a/one; undone.
+        for had in [false, true] {
+            let (a, b, beside) = (d.join("a/one.txt"), d.join("b/one.txt"), d.join("a/one (2).txt"));
+            let mut files = vec![a.clone()];
+            files.extend(had.then(|| b.clone()));
+            let mut s = vec![Shelf { id: 1, files, ..Default::default() }];
+            let mut log = follow(&mut s, &[(a.clone(), b.clone())], 1);
+            assert_eq!(s[0].files, [b.clone()]);
+            std::fs::write(&beside, "the moved one").unwrap();
+            let back = returned(&log, 1, &[(b.clone(), beside.clone())]);
+            unfollow(&mut s, &back, &mut log);
+            // b/one is the old one again: here only if it was before.
+            let want = if had { vec![beside, b] } else { vec![beside] };
+            assert_eq!(s[0].files, want);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_always_slow_shelf_is_read_twice_and_no_more() {
+        let s = Slow::default();
+        // 5 s each time: given up on, then waited for, and then it's there.
+        let first = s.patience();
+        assert_eq!(first, PATIENCE);
+        s.read(first, first);
+        assert!(s.answered_late(first));
+        let second = s.patience();
+        assert!(second > Duration::from_secs(5));
+        s.read(second, Duration::from_secs(5));
+        assert_eq!(s.patience(), second, "still slow: the next change waits too");
+        // Longer than that: no third reading.
+        s.read(second, second);
+        assert!(!s.answered_late(second));
+        assert_eq!(s.patience(), PATIENCE);
     }
 
     #[test]

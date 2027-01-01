@@ -346,7 +346,7 @@ pub struct Tab {
     pub rename_after_load: Option<PathBuf>,
     watcher: Option<Arc<Watching>>,
     /// One of the shelf's folders answered too late: the next read waits for it.
-    slow: Arc<AtomicBool>,
+    slow: Arc<crate::shelf::Slow>,
     dirty: Arc<AtomicBool>,
     pub dirty_since: Option<f64>,
     /// Rubber-band selection start (screen position).
@@ -503,7 +503,7 @@ impl Tab {
             select_after_load: Vec::new(),
             rename_after_load: None,
             watcher: None,
-            slow: Arc::new(AtomicBool::new(false)),
+            slow: Default::default(),
             dirty: Arc::new(AtomicBool::new(false)),
             dirty_since: None,
             band: None,
@@ -572,30 +572,22 @@ impl Tab {
     fn reload_shelf(&mut self, s: Shelf, ctx: &egui::Context) {
         let (tx, rx) = channel();
         let (c, dirty, slow) = (ctx.clone(), self.dirty.clone(), self.slow.clone());
-        // Once a folder was slow, wait for it while the last list stays up:
-        // its files mustn't go and come back at every change.
-        let long = slow.load(Ordering::Relaxed) && !self.entries.is_empty();
-        let patience = if long { std::time::Duration::from_secs(60) } else { crate::shelf::PATIENCE };
+        let patience = slow.patience();
         let (sort, prev) = (self.sort_hint, self.fingerprint.clone());
         let late = {
             let (c, slow) = (ctx.clone(), slow.clone());
             move || {
-                if long {
-                    return; // not again and again
+                if slow.answered_late(patience) {
+                    dirty.store(true, Ordering::Relaxed);
+                    c.request_repaint();
                 }
-                slow.store(true, Ordering::Relaxed);
-                dirty.store(true, Ordering::Relaxed);
-                c.request_repaint();
             }
         };
         self.watch(&s.folders, &s.files, ctx);
         std::thread::spawn(move || {
             let began = std::time::Instant::now();
             let l = crate::shelf::read(&s, sort, prev.as_deref(), patience, late);
-            // Awake again, or not answering at all.
-            if long && (began.elapsed() < crate::shelf::PATIENCE || began.elapsed() >= patience) {
-                slow.store(false, Ordering::Relaxed);
-            }
+            slow.read(patience, began.elapsed());
             let _ = tx.send(Ok(l));
             c.request_repaint();
         });
@@ -649,7 +641,7 @@ impl Tab {
             }
         }
         let before = before.filter(|b| b.0 == all).map(|b| b.1).unwrap_or_default();
-        let had = !before.is_empty();
+        let had: HashSet<String> = before.iter().map(|b| b.0.clone()).collect();
         let new = Arc::new(Watching {
             dirs: all,
             on: Default::default(),
@@ -659,6 +651,7 @@ impl Tab {
         });
         self.watcher = Some(new.clone());
         for (drive, dirs) in drives {
+            let had = had.contains(&drive);
             let (new, on_event, changed) = (new.clone(), on_event.clone(), changed.clone());
             std::thread::spawn(move || {
                 use notify::Watcher;
@@ -703,7 +696,8 @@ impl Tab {
             for (_, mut o) in on {
                 release(&mut o, &w.dirs);
             }
-            while w.setting_up.lock().unwrap().iter().any(|d| drives.contains(d)) {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < until && w.setting_up.lock().unwrap().iter().any(|d| drives.contains(d)) {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             let _ = tx.send(());

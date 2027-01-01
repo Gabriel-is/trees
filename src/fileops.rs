@@ -1299,7 +1299,9 @@ fn put_back(now: &Path, orig: &Path, vacate: bool, kept: &HashSet<String>, probl
                 for e in rd.flatten() {
                     put_back(&e.path(), &orig.join(e.file_name()), false, kept, problems, back);
                 }
-                let _ = fs::remove_dir(now); // only if it's now empty
+                if fs::remove_dir(now).is_ok() {
+                    back.push((now.to_path_buf(), orig.to_path_buf())); // it was empty by now
+                }
             }
             Err(e) => problems.push(format!("{name}: {e}")),
         }
