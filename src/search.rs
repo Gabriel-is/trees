@@ -396,6 +396,9 @@ fn folder_walk(dir: &Path) -> Using {
 /// The walk for a shelf's folders: the drives' list if it has them all, else
 /// one of their own. Never in the place of the drives' list.
 fn shelf_walk(roots: &[PathBuf]) -> Using {
+    if roots.is_empty() {
+        return Using::new(Walk::start(Vec::new())); // only files put there: nothing to walk
+    }
     let mut c = CACHE.lock().unwrap();
     if let Some(w) = c.pc.as_ref().filter(|w| !w.stale() && roots.iter().all(|r| w.covers(r))) {
         return Using::new(w.clone());
@@ -545,7 +548,7 @@ pub fn start_shelf(m: Matcher, roots: Vec<PathBuf>, by_hand: &[Entry], tx: Sende
         .filter_map(|e| Some(Chunk { dir: e.path.parent()?.to_path_buf(), items: vec![item_of(e)] }))
         .collect();
     let walk = shelf_walk(&roots);
-    run_in(m, walk, None, roots, extra, MAX_RESULTS, tx, cancel, ctx)
+    run_in(m, walk, None, Some(roots), extra, MAX_RESULTS, tx, cancel, ctx)
 }
 
 /// Chunks filtered per round: a finished walk of every drive holds millions of
@@ -554,12 +557,12 @@ const CHUNKS_PER_ROUND: usize = 2048;
 
 /// Match `walk` (running or done) against `m`, at most `cap` results.
 fn run(m: Matcher, hold: Using, scope: Option<PathBuf>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
-    run_in(m, hold, scope, Vec::new(), Vec::new(), cap, tx, cancel, ctx)
+    run_in(m, hold, scope, None, Vec::new(), cap, tx, cancel, ctx)
 }
 
-/// `run`, only below `within` (when there are any), plus the `extra` items.
+/// `run`, only below `within` if that's given, plus the `extra` items.
 #[allow(clippy::too_many_arguments)]
-fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Vec<PathBuf>, extra: Vec<Chunk>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Option<Vec<PathBuf>>, extra: Vec<Chunk>, cap: usize, tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
     let done = Arc::new(AtomicBool::new(false));
     let took_ms = Arc::new(AtomicU64::new(0));
     let capped = Arc::new(AtomicBool::new(false));
@@ -575,7 +578,7 @@ fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Vec<PathB
         if let Some(s) = &scope {
             revalidate(walk, s);
         }
-        for r in &within {
+        for r in within.iter().flatten() {
             revalidate(walk, r);
         }
         let mut seen = 0;
@@ -601,7 +604,7 @@ fn run_in(mut m: Matcher, hold: Using, scope: Option<PathBuf>, within: Vec<PathB
             seen += new.len();
             let mut batch: Vec<Entry> = new
                 .par_iter()
-                .filter(|c| scope.as_ref().is_none_or(|s| c.dir.starts_with(s)) && (within.is_empty() || within.iter().any(|r| c.dir.starts_with(r))))
+                .filter(|c| scope.as_ref().is_none_or(|s| c.dir.starts_with(s)) && within.as_ref().is_none_or(|w| w.iter().any(|r| c.dir.starts_with(r))))
                 .flat_map_iter(|c| {
                     let rel = match &scope {
                         Some(s) => c.dir.strip_prefix(s).unwrap_or(&c.dir),
@@ -750,6 +753,16 @@ mod tests {
         let mut names: Vec<String> = rx.try_iter().flatten().map(|e| e.name).collect();
         names.sort();
         assert_eq!(names, ["needle1.txt", "needle2.txt", "needle3.txt"]);
+        // No folders, and every drive's list at hand: still only the shelf's own files.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let walk = Using::new(walk_of(&d));
+        let extra = vec![Chunk { dir: d.join("c"), items: vec![item_of(&by_hand[0])] }];
+        let p = run_in(Matcher::new("needle"), walk, None, Some(Vec::new()), extra, 100, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rx.try_iter().flatten().map(|e| e.name).collect::<Vec<_>>(), ["needle3.txt"]);
+        assert!(shelf_walk(&[]).0.roots.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 

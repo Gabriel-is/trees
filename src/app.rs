@@ -116,7 +116,7 @@ pub enum Action {
     AskClaude(Vec<PathBuf>),
     /// Open a tab listing these files (all copies of a duplicate...).
     ShowFiles { title: String, paths: Vec<PathBuf> },
-    /// Folders join the shelf; files are labelled onto it. None: a new shelf.
+    /// Nothing moves on disk. None: a new shelf.
     PutOnShelf { shelf: Option<u64>, paths: Vec<PathBuf> },
     TakeOffShelf { shelf: u64, paths: Vec<PathBuf> },
     /// A sidebar tag, person or Favourites: list their files.
@@ -257,6 +257,10 @@ pub struct App {
     pub group_edit: Option<(usize, String)>,
     /// The shelf being named: (id, text).
     shelf_edit: Option<(u64, String)>,
+    /// Being put on shelves: which are folders and which files is asked on a thread.
+    shelf_puts: Vec<(u64, Receiver<shelves::Put>)>,
+    /// Undos under way, and what each takes back where (shelves follow).
+    undo_moves: Vec<(Arc<Progress>, Vec<(PathBuf, PathBuf)>)>,
     /// When to start the search typed so far (search-as-you-type, debounced).
     pub search_due: Option<f64>,
     pub image_preview: Option<(PathBuf, Option<egui::TextureHandle>)>,
@@ -364,12 +368,12 @@ impl App {
                 tabs.push(t);
             }
         } else {
-            let saved: Vec<PathBuf> = settings.tabs.iter().filter(|p| p.is_dir()).cloned().collect();
+            let saved: Vec<PathBuf> = settings.tabs.iter().filter(|p| Location::saved_shelf(p, &settings.shelves).is_some() || p.is_dir()).cloned().collect();
             // Pinned tabs first, as they were.
             let (order, pins) = crate::tabstrip::pinned_first(&saved, &settings.pinned_tabs);
             tab_pins = pins;
             for i in order {
-                tabs.push(Tab::new(Location::Folder(saved[i].clone())));
+                tabs.push(Tab::new(Location::saved_shelf(&saved[i], &settings.shelves).unwrap_or_else(|| Location::Folder(saved[i].clone()))));
             }
         }
         if tabs.is_empty() {
@@ -437,6 +441,8 @@ impl App {
             update_seen: crate::update::Phase::Idle,
             group_edit: None,
             shelf_edit: None,
+            shelf_puts: Vec::new(),
+            undo_moves: Vec::new(),
             search_due: None,
             image_preview: None,
             text_preview: None,
@@ -541,7 +547,11 @@ impl App {
     /// Undo on a worker: a big folder or a slow drive mustn't freeze the window.
     fn start_undo(&mut self, u: Undo) -> Arc<Progress> {
         let running = self.jobs.iter().filter(|j| j.kind == OpKind::Undo).cloned().collect();
+        let back = u.way_back();
         let j = fileops::start_undo(u, running);
+        if !back.is_empty() && !self.settings.shelves.is_empty() {
+            self.undo_moves.push((j.clone(), back));
+        }
         self.jobs.push(j.clone());
         // No button for a change that's being undone already.
         let undo = &self.undo;
@@ -645,9 +655,10 @@ impl App {
     }
 
     /// Where pasted, dropped and new files go: the folder, or a shelf's save folder.
-    fn target_dir(&self) -> Option<PathBuf> {
-        let t = self.tab_ref().loc.target().map(Path::to_path_buf);
-        t
+    pub(crate) fn target_dir(&self) -> Option<PathBuf> {
+        let t = self.tab_ref();
+        // A shelf narrowed to one of its folders: that one.
+        t.lib_folder.as_deref().filter(|d| t.loc.shelf().is_some_and(|s| s.holds(d))).or(t.loc.target()).map(Path::to_path_buf)
     }
 
     fn current_dir(&self) -> Option<PathBuf> {
@@ -661,10 +672,10 @@ impl App {
             match ev {
                 tags::LabelEvent::Files { title, paths } => self.show_label_files(title, paths, ctx),
                 tags::LabelEvent::Error(e) => self.toast(e),
-                tags::LabelEvent::Changed => self.labels_changed(ctx),
-                tags::LabelEvent::TagRenamed { from, to } => self.shelf_tag_renamed(&from, &to, ctx),
+                tags::LabelEvent::Changed => self.labels_changed(),
             }
         }
+        self.poll_shelf_puts(ctx);
         self.poll_update(ctx);
         let (sort, hidden, now) = (self.settings.sort, self.settings.show_hidden, self.now);
         for t in &mut self.tabs {
@@ -707,6 +718,17 @@ impl App {
             } else if j.replaced_for_good.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                 // Everything was replaced for good: done, but nothing to undo.
                 self.toast(if j.kind == OpKind::Move { "Moved; the old items were replaced permanently" } else { "Copied; the old items were replaced permanently" });
+            }
+            if j.kind == OpKind::Move {
+                let went = j.done.lock().unwrap().iter().filter(|(_, t)| !t.as_os_str().is_empty()).cloned().collect();
+                self.shelves_follow(went, ctx);
+            }
+            if let Some(i) = self.undo_moves.iter().position(|(u, _)| Arc::ptr_eq(u, &j)) {
+                let (_, back) = self.undo_moves.swap_remove(i);
+                let stopped = j.cancel.load(std::sync::atomic::Ordering::Relaxed) && j.done.lock().unwrap().is_empty();
+                if errors.is_empty() && !stopped {
+                    self.shelves_follow(back, ctx);
+                }
             }
             if matches!(j.kind, OpKind::Copy | OpKind::Move) && !done.is_empty() {
                 let dir = done[0].parent().map(Path::to_path_buf);
@@ -1040,6 +1062,7 @@ impl App {
                 match fileops::rename(&r.path, r.text.trim()) {
                     Ok(newp) => {
                         self.thumbs.forget(&r.path);
+                        self.shelves_follow(vec![(r.path.clone(), newp.clone())], ctx);
                         self.undo.push(Undo::Renamed { from: r.path, to: newp.clone() });
                         let t = self.tab();
                         t.select_after_load = vec![newp];
@@ -1306,7 +1329,7 @@ impl App {
                     continue;
                 }
                 (Key::L, true, _, _) | (Key::D, false, false, true) | (Key::F4, false, false, false) => {
-                    self.address_edit = self.current_dir().map(|d| d.display().to_string());
+                    self.address_edit = self.target_dir().map(|d| d.display().to_string());
                     continue;
                 }
                 (Key::Slash, true, _, _) => {
@@ -1663,7 +1686,7 @@ impl App {
             if icons::button(ui, Icon::Pie, 30.0, space_on, true, "What's using space here").clicked() {
                 if space_on {
                     self.tab().view = TabView::Files;
-                } else if let Some(d) = self.current_dir() {
+                } else if let Some(d) = self.target_dir() {
                     self.actions.push(Action::Analyze(d));
                 } else if let Some(d) = self.drives.first() {
                     self.actions.push(Action::Analyze(d.mount.clone()));
@@ -1698,7 +1721,7 @@ impl App {
             if ui.button("What's using space here").clicked() {
                 if self.tab_ref().view == TabView::Space {
                     self.tab().view = TabView::Files;
-                } else if let Some(d) = self.current_dir().or_else(|| self.drives.first().map(|d| d.mount.clone())) {
+                } else if let Some(d) = self.target_dir().or_else(|| self.drives.first().map(|d| d.mount.clone())) {
                     self.actions.push(Action::Analyze(d));
                 }
                 ui.close_menu();
@@ -1814,7 +1837,7 @@ impl App {
             }
         }
         if resp.clicked() {
-            self.address_edit = self.current_dir().map(|d| d.display().to_string());
+            self.address_edit = self.target_dir().map(|d| d.display().to_string());
         }
     }
 
@@ -1988,7 +2011,7 @@ impl App {
             section(ui, th, "Groups");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::button(ui, Icon::Plus, 20.0, false, true, "Save the open tabs as a group").clicked() {
-                    let paths: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+                    let paths: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.loc.saved()).collect();
                     let name = format!("Group {}", self.settings.groups.len() + 1);
                     self.settings.groups.push(crate::settings::Group { name: name.clone(), paths });
                     self.group_edit = Some((self.settings.groups.len() - 1, name));
@@ -2021,7 +2044,7 @@ impl App {
                 }
             }
             let r = side_item(ui, th, Icon::Folder, &format!("{}  ·  {}", g.name, g.paths.len()), false, None);
-            let tip = g.paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+            let tip = g.paths.iter().map(|p| self.saved_name(p)).collect::<Vec<_>>().join("\n");
             let r = r.on_hover_text(format!("Opens these as tabs:\n{tip}"));
             if r.clicked() {
                 self.open_group(&g, false);
@@ -2057,13 +2080,13 @@ impl App {
                     }
                 }
                 if ui.button("Replace with the open tabs").clicked() {
-                    self.settings.groups[gi].paths = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+                    self.settings.groups[gi].paths = self.tabs.iter().filter_map(|t| t.loc.saved()).collect();
                     self.save_soon();
                     ui.close_menu();
                 }
                 ui.menu_button("Remove a folder", |ui| {
                     for p in &g.paths {
-                        if ui.button(p.display().to_string()).clicked() {
+                        if ui.button(self.saved_name(p)).clicked() {
                             self.settings.groups[gi].paths.retain(|x| x != p);
                             self.save_soon();
                             ui.close_menu();
@@ -2110,12 +2133,13 @@ impl App {
             self.tab_pins = 0;
         }
         let mut first = None;
-        for p in g.paths.iter().filter(|p| self.dirs.is_dir(p)) {
-            if let Some(i) = self.tabs.iter().position(|t| t.loc.folder() == Some(p.as_path())) {
+        for p in &g.paths {
+            let Some(loc) = Location::saved_shelf(p, &self.settings.shelves).or_else(|| self.dirs.is_dir(p).then(|| Location::Folder(p.clone()))) else { continue };
+            if let Some(i) = self.tabs.iter().position(|t| t.loc.saved() == loc.saved()) {
                 first.get_or_insert(i);
                 continue;
             }
-            let mut t = Tab::new(Location::Folder(p.clone())).sorted_by(self.settings.sort);
+            let mut t = Tab::new(loc).sorted_by(self.settings.sort);
             t.reload(&ctx);
             self.tabs.push(t);
             first.get_or_insert(self.tabs.len() - 1);
@@ -2746,9 +2770,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.settings.keep_saved_tabs {
-            self.settings.pinned_tabs = self.tabs[..self.tab_pins.min(self.tabs.len())].iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+            self.settings.pinned_tabs = self.tabs[..self.tab_pins.min(self.tabs.len())].iter().filter_map(|t| t.loc.saved()).collect();
         }
-        self.settings.tabs = self.settings.tabs_on_exit(self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect());
+        self.settings.tabs = self.settings.tabs_on_exit(self.tabs.iter().filter_map(|t| t.loc.saved()).collect());
         self.save_layout_now();
         self.settings.save();
         self.feedback.save();

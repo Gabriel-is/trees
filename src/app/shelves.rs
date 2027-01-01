@@ -4,6 +4,29 @@
 use super::*;
 use crate::shelf::{self, Shelf};
 
+/// What's being put on a shelf.
+pub(super) struct Put {
+    folders: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+    /// Not there, or not answering.
+    lost: usize,
+}
+
+impl Put {
+    /// Looks at the disk.
+    pub(super) fn sort(paths: Vec<PathBuf>) -> Put {
+        let mut put = Put { folders: Vec::new(), files: Vec::new(), lost: 0 };
+        for p in paths {
+            match std::fs::metadata(&p) {
+                Ok(m) if m.is_dir() => put.folders.push(p),
+                Ok(_) => put.files.push(p),
+                Err(_) => put.lost += 1,
+            }
+        }
+        put
+    }
+}
+
 impl App {
     fn shelf_index(&self, id: u64) -> Option<usize> {
         self.settings.shelves.iter().position(|s| s.id == id)
@@ -13,27 +36,38 @@ impl App {
     fn shelf_changed(&mut self, id: u64, ctx: &egui::Context) {
         let now = self.shelf_index(id).map(|i| self.settings.shelves[i].clone());
         for t in &mut self.tabs {
-            if t.shelf_changed(id, now.as_ref()) {
+            // Search results stay; the shelf is read again after them.
+            if t.shelf_changed(id, now.as_ref()) && (t.search.is_none() || now.is_none()) {
                 t.reload(ctx);
             }
         }
         self.save_soon();
     }
 
-    /// A label came or went: shelves that go by one read again.
-    pub(super) fn labels_changed(&mut self, ctx: &egui::Context) {
-        for t in &mut self.tabs {
+    /// A label came or went: shelves that show a tag read again.
+    pub(super) fn labels_changed(&mut self) {
+        for t in &self.tabs {
             if t.search.is_none() && t.loc.shelf().is_some_and(|s| s.tag.is_some()) {
-                t.reload(ctx);
+                t.mark_dirty();
             }
         }
     }
 
-    pub(super) fn shelf_tag_renamed(&mut self, from: &str, to: &str, ctx: &egui::Context) {
-        let ids: Vec<u64> = self.settings.shelves.iter_mut().filter(|s| s.tag.as_deref() == Some(from)).map(|s| { s.tag = Some(to.to_string()); s.id }).collect();
+    /// trees moved or renamed these (from, to).
+    pub(super) fn shelves_follow(&mut self, pairs: Vec<(PathBuf, PathBuf)>, ctx: &egui::Context) {
+        if self.settings.shelves.is_empty() || pairs.is_empty() {
+            return;
+        }
+        let moves = shelf::moves(pairs);
+        let ids: Vec<u64> = self.settings.shelves.iter_mut().filter_map(|s| s.follow(&moves).then_some(s.id)).collect();
         for id in ids {
             self.shelf_changed(id, ctx);
         }
+    }
+
+    /// A saved tab's or group's path as the person knows it.
+    pub(super) fn saved_name(&self, p: &Path) -> String {
+        Location::saved_shelf(p, &self.settings.shelves).map_or_else(|| p.display().to_string(), |l| format!("Shelf: {}", l.title()))
     }
 
     pub(super) fn no_target(&mut self) {
@@ -57,73 +91,81 @@ impl App {
     }
 
     /// Made by hand: open it, with its name ready to type.
-    fn start_shelf(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
+    fn start_shelf(&mut self, ctx: &egui::Context) -> u64 {
         let id = self.new_shelf("Shelf");
-        if let Err(e) = self.put_on_shelf(id, paths, ctx) {
-            self.toast(e);
-        }
         self.shelf_edit = self.shelf_index(id).map(|i| (id, self.settings.shelves[i].name.clone()));
         self.open_shelf(id, true, ctx);
+        id
     }
 
     pub(super) fn put_on_shelf_asked(&mut self, id: Option<u64>, paths: &[PathBuf], ctx: &egui::Context) {
-        let Some(id) = id else { return self.start_shelf(paths, ctx) };
-        let text = match self.put_on_shelf(id, paths, ctx) {
-            Ok(0) => "Already there".to_string(),
-            Ok(n) => format!("Put {n} item{} on {}", if n == 1 { "" } else { "s" }, self.shelf_index(id).map_or("", |i| &self.settings.shelves[i].name)),
-            Err(e) => e,
-        };
-        self.toast(text);
+        let id = id.unwrap_or_else(|| self.start_shelf(ctx));
+        let (tx, rx) = channel();
+        let (paths, c) = (paths.to_vec(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Put::sort(paths));
+            c.request_repaint();
+        });
+        self.shelf_puts.push((id, rx));
+    }
+
+    pub(super) fn poll_shelf_puts(&mut self, ctx: &egui::Context) {
+        let mut ready = Vec::new();
+        self.shelf_puts.retain(|(id, rx)| match rx.try_recv() {
+            Ok(p) => {
+                ready.push((*id, p));
+                false
+            }
+            Err(e) => e == std::sync::mpsc::TryRecvError::Empty,
+        });
+        for (id, put) in ready {
+            let lost = put.lost;
+            let n = self.put_on_shelf(id, put, ctx);
+            let name = self.shelf_index(id).map_or("", |i| &self.settings.shelves[i].name);
+            let text = match (n, lost) {
+                (0, 0) => "Already there".to_string(),
+                (0, _) => "Couldn't find that (drive or server asleep?)".to_string(),
+                _ => format!("Put {n} item{} on {name}", if n == 1 { "" } else { "s" }),
+            };
+            self.toast(text);
+        }
     }
 
     /// How many were put on.
-    pub(super) fn put_on_shelf(&mut self, id: u64, paths: &[PathBuf], ctx: &egui::Context) -> Result<usize, String> {
-        let Some(i) = self.shelf_index(id) else { return Ok(0) };
-        let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| p.is_dir());
-        let mut n = files.len();
-        if !files.is_empty() {
-            let tag = self.settings.shelves[i].tag.clone().unwrap_or_else(|| {
-                // Not one that is there already, for something else or from
-                // another shelf that once had this name.
-                let mut used: Vec<Shelf> = self.settings.shelves.iter().filter_map(|s| s.tag.clone()).map(|name| Shelf { name, ..Default::default() }).collect();
-                used.extend(self.labels.tags.iter().map(|t| Shelf { name: t.0.name.clone(), ..Default::default() }));
-                shelf::free_name(&used, &self.settings.shelves[i].name)
-            });
-            self.labels.tag_named(files, tag.clone(), true)?;
-            self.settings.shelves[i].tag = Some(tag);
+    pub(super) fn put_on_shelf(&mut self, id: u64, put: Put, ctx: &egui::Context) -> usize {
+        let Some(i) = self.shelf_index(id) else { return 0 };
+        let s = &mut self.settings.shelves[i];
+        let n = put.folders.iter().filter(|p| s.add(p)).count() + put.files.iter().filter(|p| s.add_file(p)).count();
+        if n > 0 {
+            self.shelf_changed(id, ctx);
         }
-        for d in &dirs {
-            n += usize::from(self.settings.shelves[i].add(d));
-        }
-        self.shelf_changed(id, ctx);
-        Ok(n)
+        n
     }
 
     pub(super) fn take_off_shelf_asked(&mut self, id: u64, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        let text = match self.take_off_shelf(id, paths, ctx) {
-            Ok((off, 0)) => format!("Took {off} item{} off the shelf. Nothing was deleted.", if off == 1 { "" } else { "s" }),
-            Ok((off, kept)) => format!("Took {off} off the shelf. {kept} stay, because their folder is on it."),
-            Err(e) => e,
-        };
+        let n = self.take_off_shelf(id, &paths, ctx);
+        let kept = paths.len() - n;
+        let mut text = format!("Took {n} item{} off the shelf. Nothing was deleted.", if n == 1 { "" } else { "s" });
+        if kept > 0 {
+            text.push_str(&format!(" {kept} still show, because of their folder or tag."));
+        }
         self.toast(text);
     }
 
-    /// (taken off, still there because their folder is on the shelf).
-    pub(super) fn take_off_shelf(&mut self, id: u64, paths: Vec<PathBuf>, ctx: &egui::Context) -> Result<(usize, usize), String> {
-        let Some(i) = self.shelf_index(id) else { return Ok((0, 0)) };
-        let s = self.settings.shelves[i].clone();
-        let (folders, rest): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| s.holds(p));
-        let (inside, by_hand): (Vec<PathBuf>, Vec<PathBuf>) = rest.into_iter().partition(|p| p.parent().is_some_and(|d| s.holds(d)));
-        let mut off = folders.len();
-        if let (false, Some(tag)) = (by_hand.is_empty(), &s.tag) {
-            off += by_hand.len();
-            self.labels.tag_named(by_hand, tag.clone(), false)?;
+    /// How many came off.
+    pub(super) fn take_off_shelf(&mut self, id: u64, paths: &[PathBuf], ctx: &egui::Context) -> usize {
+        let Some(i) = self.shelf_index(id) else { return 0 };
+        let s = &mut self.settings.shelves[i];
+        let mut n = 0;
+        for p in paths.iter().filter(|p| s.has_file(p) || s.holds(p)).collect::<Vec<_>>() {
+            s.remove(p);
+            s.remove_file(p);
+            n += 1;
         }
-        if !folders.is_empty() {
-            folders.iter().for_each(|f| self.settings.shelves[i].remove(f));
+        if n > 0 {
             self.shelf_changed(id, ctx);
         }
-        Ok((off, inside.len()))
+        n
     }
 
     pub(super) fn open_shelf(&mut self, id: u64, new_tab: bool, ctx: &egui::Context) {
@@ -146,7 +188,7 @@ impl App {
             section(ui, th, "Shelves");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icons::button(ui, Icon::Plus, 20.0, false, true, "New shelf: folders and files from anywhere in one view").clicked() {
-                    self.start_shelf(&[], &ctx);
+                    self.start_shelf(&ctx);
                 }
             });
         });
@@ -170,10 +212,6 @@ impl App {
                     if !name.is_empty() && !keep && name != s.name {
                         let others: Vec<Shelf> = self.settings.shelves.iter().filter(|x| x.id != s.id).cloned().collect();
                         let name = shelf::free_name(&others, &name);
-                        if let Some(t) = &s.tag {
-                            // Done once the store says so; until then it's under the old name.
-                            self.labels.rename_tag(t.clone(), name.clone());
-                        }
                         self.settings.shelves[i].name = name;
                         changed = Some(s.id);
                     }
@@ -223,6 +261,22 @@ impl App {
                         }
                     });
                 }
+                ui.menu_button("Also show a tag", |ui| {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        if ui.selectable_label(s.tag.is_none(), "None").clicked() {
+                            self.settings.shelves[i].tag = None;
+                            changed = Some(s.id);
+                            ui.close_menu();
+                        }
+                        for (t, n) in &self.labels.tags {
+                            if ui.selectable_label(s.tag.as_ref() == Some(&t.name), format!("{}  ·  {n}", t.name)).clicked() {
+                                self.settings.shelves[i].tag = Some(t.name.clone());
+                                changed = Some(s.id);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
                 if ui.button("Rename").clicked() {
                     self.shelf_edit = Some((s.id, s.name.clone()));
                     ui.close_menu();
@@ -276,7 +330,10 @@ impl App {
                         pick = Some(if on { None } else { Some(f.clone()) });
                     }
                 }
-                if let Some(d) = s.target() {
+                if let Some(tag) = &s.tag {
+                    ui.label(RichText::new(format!("+ tagged {}", truncate(tag, 20))).color(th.text_weak).small());
+                }
+                if let Some(d) = self.target_dir().filter(|d| !notes.iter().any(|n| n.starts_with(&format!("{}: ", d.display())))) {
                     let name = d.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string());
                     ui.label(RichText::new(format!("New files go to {}", truncate(&name, 24))).color(th.text_faint).small()).on_hover_text(format!("{}\nChange it: right-click the shelf → Save new files to", d.display()));
                 }

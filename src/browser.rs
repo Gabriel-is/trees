@@ -1271,7 +1271,7 @@ impl App {
         let mut out: Vec<Action> = Vec::new();
         let dir = self.tab_ref().loc.folder().map(Path::to_path_buf);
         // On a shelf: its save folder.
-        let into = self.tab_ref().loc.target().map(Path::to_path_buf);
+        let into = self.target_dir();
         let on_shelf = self.tab_ref().loc.shelf().cloned();
         let shelves: Vec<(u64, String)> = self.settings.shelves.iter().map(|s| (s.id, s.name.clone())).collect();
         let first = paths.first().cloned();
@@ -1367,7 +1367,7 @@ impl App {
                                 }
                                 Row::Item(Item::Shelf) => {
                                     // Off this one, for what was put here by hand.
-                                    if let Some(s) = on_shelf.as_ref().filter(|s| paths.iter().any(|p| !p.parent().is_some_and(|d| s.holds(d)))) {
+                                    if let Some(s) = on_shelf.as_ref().filter(|s| paths.iter().any(|p| s.has_file(p) || s.holds(p))) {
                                         if row(ui, &format!("Take off {}", truncate(&s.name, 24)), "", th.text, true) {
                                             out.push(Action::TakeOffShelf { shelf: s.id, paths: paths.to_vec() });
                                             close = true;

@@ -1120,6 +1120,15 @@ impl Undo {
         }
     }
 
+    /// Where undoing this takes items back to: (where they are, where they go).
+    pub fn way_back(&self) -> Vec<(PathBuf, PathBuf)> {
+        match self {
+            Undo::Renamed { from, to } => vec![(to.clone(), from.clone())],
+            Undo::Transferred { moved: true, steps, .. } => steps.iter().filter(|s| s.arrived).map(|s| (s.to.clone(), s.from.clone())).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn paths(&self) -> Vec<&Path> {
         match self {
             Undo::Renamed { from, to } => vec![from, to],

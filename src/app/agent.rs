@@ -418,7 +418,7 @@ impl Host for Hands<'_> {
             "drives": a.drives.iter().map(|d| d.mount.display().to_string()).collect::<Vec<_>>(),
             "pinned": a.settings.pinned,
             "tags": a.labels.tags.iter().map(|t| t.0.name.as_str()).collect::<Vec<_>>(),
-            "shelves": a.settings.shelves.iter().map(|s| json!({"name": s.name, "folders": s.folders, "save_to": s.target()})).collect::<Vec<_>>(),
+            "shelves": a.settings.shelves.iter().map(|s| json!({"name": s.name, "folders": s.folders, "files": s.files, "tag": s.tag, "save_to": s.target()})).collect::<Vec<_>>(),
             "running_jobs": a.jobs.len(),
             "can_undo": a.undo.last().map(|u| u.1.label()),
         })
@@ -474,8 +474,8 @@ impl Hands<'_> {
                 None => Verdict::Refuse(Refusal::new("nothing_to_undo", "There is nothing to undo.")),
             };
         }
-        if c.command == "open_shelf" && self.0.shelf_named(c.text("shelf").unwrap_or_default()).is_some_and(|s| s.folders.iter().any(|f| elsewhere(f))) {
-            return Verdict::Ask(Some("A folder on this shelf is on another computer. Opening it sends your Windows sign-in there.".into()));
+        if c.command == "open_shelf" && self.0.shelf_named(c.text("shelf").unwrap_or_default()).is_some_and(|s| s.any_path(elsewhere)) {
+            return Verdict::Ask(Some("Something on this shelf is on another computer. Opening it sends your Windows sign-in there.".into()));
         }
         judge(c)
     }
@@ -628,11 +628,11 @@ impl Hands<'_> {
                     Some(s) => s.id,
                     None => a.new_shelf(name),
                 };
-                a.put_on_shelf(id, &paths, ctx).map_err(|e| FAILED.detail(e))?;
+                a.put_on_shelf(id, shelves::Put::sort(paths), ctx);
             }
             "take_off_shelf" => {
                 let id = a.shelf_named(c.text("shelf").unwrap_or_default()).ok_or(NO_SHELF)?.id;
-                a.take_off_shelf(id, paths, ctx).map_err(|e| FAILED.detail(e))?;
+                a.take_off_shelf(id, &paths, ctx);
             }
             "undo" if c.text("what") == Some("layout") => {
                 a.agent.layout.value = a.agent.before.pop().ok_or(Refusal::new("nothing_to_undo", "There is nothing to undo."))?;

@@ -73,7 +73,6 @@ pub enum LabelQuery {
 pub enum LabelEvent {
     /// The store changed (here or in scrub).
     Changed,
-    TagRenamed { from: String, to: String },
     Files { title: String, paths: Vec<PathBuf> },
     Error(String),
 }
@@ -85,9 +84,6 @@ enum Job {
     /// Tag/untag picker items (hash known) or loose paths (hashed here).
     Tag { items: Vec<(PathBuf, Option<String>)>, tag: i64, on: bool },
     TagPaths { paths: Vec<PathBuf>, tag: i64, on: bool },
-    /// Tag/untag by name, making the tag if it's new (shelves).
-    TagNamed { paths: Vec<PathBuf>, name: String, on: bool },
-    RenameTag { from: String, to: String },
     Fav { hashes: Vec<String>, on: bool },
     NewTag { name: String, items: Vec<(PathBuf, Option<String>)> },
 }
@@ -98,7 +94,6 @@ enum Reply {
     Sel(SelLabels),
     Picker(Result<Picker, String>),
     Files { title: String, paths: Vec<PathBuf> },
-    TagRenamed { from: String, to: String },
     NewTag(i64),
     Error(String),
 }
@@ -302,21 +297,6 @@ fn worker(open: impl FnOnce() -> anyhow::Result<Labels>, stamp: impl Fn() -> Opt
                         Err(e) => Reply::Error(e),
                     }
                 }
-                Job::RenameTag { from, to } => {
-                    changed = true;
-                    match db.rename_tag(&from, &to) {
-                        Ok(true) => Reply::TagRenamed { from, to },
-                        Ok(false) => continue, // keeps its name
-                        Err(e) => Reply::Error(format!("{e:#}")),
-                    }
-                }
-                Job::TagNamed { paths, name, on } => {
-                    changed = true;
-                    match db.ensure_tag(&name).map_err(|e| format!("{e:#}")).and_then(|id| tag_paths(&db, &paths, id, on)) {
-                        Ok(()) => continue,
-                        Err(e) => Reply::Error(e),
-                    }
-                }
                 Job::Fav { hashes, on } => {
                     changed = true;
                     match hashes.iter().try_for_each(|h| db.set_favorite(h, on)) {
@@ -402,28 +382,12 @@ impl LabelsUi {
                     pk.have.insert(id, pk.items.len());
                 }
             }
-            Reply::TagRenamed { from, to } => self.events.push(LabelEvent::TagRenamed { from, to }),
             Reply::Error(e) => self.events.push(LabelEvent::Error(e)),
         }
     }
 
     fn send(&self, j: Job) -> bool {
         self.jobs.as_ref().is_some_and(|tx| tx.send(j).is_ok())
-    }
-
-    pub fn rename_tag(&self, from: String, to: String) {
-        self.send(Job::RenameTag { from, to });
-    }
-
-    /// Put these files on (or take them off) the tag called `name`.
-    pub fn tag_named(&self, paths: Vec<PathBuf>, name: String, on: bool) -> Result<(), String> {
-        if self.open == Some(true) {
-            return Err("A newer scrub changed the labels store's format; update trees to put files on shelves.".into());
-        }
-        if !self.is_open() || !self.send(Job::TagNamed { paths, name, on }) {
-            return Err(self.not_open());
-        }
-        Ok(())
     }
 
     /// The store is open for writing.
