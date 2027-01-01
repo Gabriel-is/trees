@@ -113,6 +113,9 @@ fn cache_file(root: &Path) -> PathBuf {
 const CACHE_VERSION: u32 = 3;
 
 pub fn save_scan(r: &ScanResult) -> std::io::Result<()> {
+    // One at a time: two of the same folder would write the same temporary file.
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let f = cache_file(&r.root);
     std::fs::create_dir_all(f.parent().unwrap())?;
     let tmp = f.with_extension("tmp");
@@ -218,8 +221,20 @@ impl SpaceState {
         }
     }
 
+    /// The bin is empty now.
+    pub fn bin_emptied(&mut self) {
+        self.recycle = None;
+        self.recycle_rx = None;
+        if let Some(r) = &self.result {
+            self.tips = tips::plan(&r.analysis, None);
+        }
+    }
+
     /// Empty the Recycle Bin on a thread: it waits for every drive.
     pub fn empty_bin(&mut self, ctx: &egui::Context) {
+        if self.emptying.is_some() {
+            return;
+        }
         let (tx, rx) = channel();
         let c = ctx.clone();
         std::thread::spawn(move || {

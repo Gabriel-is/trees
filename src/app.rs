@@ -749,8 +749,7 @@ impl App {
             match r {
                 Ok(()) => {
                     self.toast("Recycle Bin emptied");
-                    self.space.recycle = None;
-                    self.space.recycle_rx = None;
+                    self.space.bin_emptied();
                 }
                 Err(e) => self.toast(e),
             }
@@ -2361,7 +2360,10 @@ impl App {
                         self.tm.forget(&p, &mut self.space);
                         self.apply(Action::Recycle(p), ctx);
                     }
-                    Some(Confirm::EmptyBin) => self.space.empty_bin(ctx),
+                    Some(Confirm::EmptyBin) => {
+                        self.toast("Emptying the Recycle Bin…");
+                        self.space.empty_bin(ctx);
+                    }
                     None => {}
                 }
             } else if close {
