@@ -1320,8 +1320,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sub")).unwrap();
         // One more than the map names, so the two smallest are lumped.
+        // Whole blocks apart: on Linux the scan counts the space used on disk.
         for i in 0..49usize {
-            std::fs::write(d.join(format!("f{i:02}.bin")), vec![0u8; 100 - i]).unwrap();
+            std::fs::write(d.join(format!("f{i:02}.bin")), vec![1u8; (50 - i) * 4096]).unwrap();
         }
         let r = scan::run(&scan::test_job(d.clone())).unwrap();
         let lump = r.tree.children.iter().find(|c| c.aggregate).expect("lumped");
