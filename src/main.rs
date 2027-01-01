@@ -49,6 +49,7 @@ mod tsniff;
 mod update;
 mod theme;
 mod thumbs;
+mod tone;
 
 use std::path::PathBuf;
 

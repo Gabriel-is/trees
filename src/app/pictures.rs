@@ -7,13 +7,32 @@ use std::sync::mpsc::TryRecvError;
 use super::*;
 use crate::labels::Labels;
 use crate::picture::{self, Edit, Format, History, Opened};
+use crate::tone::{Slider, Tone, SLIDERS};
 
 /// Longest side of the copy that's shown while editing.
 const SHOWN_SIDE: u32 = 4096;
+/// And while a slider moves, to keep up with it.
+const ROUGH_SIDE: u32 = 1400;
 /// How near the mouse has to be to an edge to take it.
 const GRIP: f32 = 12.0;
 
-type Loaded = (Opened, Arc<image::RgbaImage>);
+/// The picture, the copy that's shown, and the rough one.
+type Loaded = (Opened, Arc<image::RgbaImage>, Arc<image::RgbaImage>);
+
+/// What was drawn: the changes, and whether from the rough copy.
+type Drawn = (Edit, bool);
+
+/// The picture turned and cropped, before light and color.
+type Placed = (Drawn, Arc<image::RgbaImage>);
+
+fn no_bigger(img: &Arc<image::RgbaImage>, side: u32) -> Arc<image::RgbaImage> {
+    let (w, h) = img.dimensions();
+    if w.max(h) <= side {
+        return img.clone();
+    }
+    let by = side as f32 / w.max(h) as f32;
+    Arc::new(image::imageops::thumbnail(&**img, ((w as f32 * by) as u32).max(1), ((h as f32 * by) as u32).max(1)))
+}
 
 pub(super) struct PictureUi {
     path: PathBuf,
@@ -32,8 +51,20 @@ pub(super) struct PictureUi {
     saved: Edit,
     /// While a slider moves: shown, not in the history yet.
     draft: Option<Edit>,
-    texture: Option<(Edit, egui::TextureHandle)>,
-    drawing: Option<Receiver<(Edit, egui::ColorImage)>>,
+    /// A slider is held this frame.
+    held: bool,
+    /// The same, as of the last frame.
+    holding: bool,
+    /// The slider the draft is from.
+    drafted: Option<egui::Id>,
+    /// The slider clicked last, and where.
+    clicked: Option<(egui::Id, egui::Pos2)>,
+    /// Light and color are left out while the button is down.
+    before: bool,
+    color_open: bool,
+    texture: Option<(Drawn, egui::TextureHandle)>,
+    placed: Option<Placed>,
+    drawing: Option<Receiver<(Drawn, Placed, egui::ColorImage)>>,
     /// The crop being chosen, and the shape it keeps (width to height).
     crop: Option<[f32; 4]>,
     shape: Option<f32>,
@@ -52,6 +83,68 @@ pub(super) struct PictureUi {
 }
 
 impl PictureUi {
+    /// Light and color the picture could do with.
+    fn auto(&self, e: &Edit) -> Tone {
+        let Some((_, _, rough)) = &self.picture else { return e.tone };
+        let mut place = e.clone();
+        let _ = place.resize(None);
+        // Small enough to do here, at once.
+        e.tone.auto(&place.place(&no_bigger(rough, 600)))
+    }
+
+    fn color_panel(&mut self, ui: &mut egui::Ui, th: &Theme) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut now = None;
+            ui.horizontal_wrapped(|ui| {
+                let e = self.history.now();
+                if ui.button("Auto").on_hover_text("Light and contrast, from the picture itself").clicked() {
+                    now = Some(self.auto(e));
+                }
+                if ui.button("Black and white").clicked() {
+                    let mut t = e.tone;
+                    t.set(Slider::Saturation, -100.0);
+                    t.set(Slider::Sepia, 0.0);
+                    now = Some(t);
+                }
+                let some = e.tone != Tone::default();
+                if ui.add_enabled(some, egui::Button::new("Reset")).clicked() {
+                    now = Some(Tone::default());
+                }
+                self.before = ui.add_enabled(some, egui::Button::new("Before")).on_hover_text("Hold to see it without these").is_pointer_button_down_on();
+            });
+            if let Some(t) = now {
+                self.change(|e| e.tone = t);
+            }
+            ui.add_space(6.0);
+            ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(60.0);
+            for s in SLIDERS {
+                let mut v = self.draft.as_ref().unwrap_or(self.history.now()).tone.get(s);
+                ui.label(RichText::new(s.label()).color(th.text_weak));
+                let r = ui.add(egui::Slider::new(&mut v, s.least()..=100.0).fixed_decimals(0).step_by(1.0)).on_hover_text("Double-click: back to 0");
+                // The slider itself only knows about dragging.
+                let (click, double, at) = ui.input(|i| (i.pointer.primary_clicked(), i.pointer.button_double_clicked(egui::PointerButton::Primary), i.pointer.interact_pos()));
+                let mut twice = false;
+                if let Some(at) = at.filter(|at| click && r.contains_pointer() && r.rect.contains(*at)) {
+                    // Two quick clicks at different places are two values.
+                    twice = double && self.clicked.is_some_and(|(id, was)| id == r.id && was.distance(at) < 6.0);
+                    self.clicked = Some((r.id, at));
+                }
+                if twice {
+                    v = 0.0;
+                    // Or the number's box would put back what it shows.
+                    r.surrender_focus();
+                    ui.data_mut(|d| d.remove::<String>(r.id));
+                }
+                if r.changed() || twice {
+                    let mut e = self.drafting(r.id);
+                    e.tone.set(s, v);
+                    self.draft = Some(e);
+                }
+                self.held |= r.dragged() || r.has_focus();
+            }
+        });
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui, th: &Theme) {
         let p = self;
         let (area, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -61,7 +154,7 @@ impl PictureUi {
         if let Some(e) = &p.error {
             return middle(&format!("Can't show this picture: {e}"));
         }
-        let Some((drawn, tex)) = &p.texture else { return middle("Opening…") };
+        let Some(((drawn, _), tex)) = &p.texture else { return middle("Opening…") };
         // Sizes come from what's drawn, which may be a moment behind.
         let mut shape = drawn.clone();
         if p.crop.is_none() {
@@ -231,6 +324,10 @@ impl PictureUi {
         let wanted = Arc::new(());
         let still = Arc::downgrade(&wanted);
         std::thread::spawn(move || {
+            // Passed by while an arrow key was held.
+            if still.strong_count() == 0 {
+                return;
+            }
             let bytes = picture::read(&p);
             // One at a time: holding an arrow key mustn't fill the memory.
             // Not while reading: a slow drive would hold up the others.
@@ -240,14 +337,9 @@ impl PictureUi {
                 return;
             }
             let r = bytes.and_then(|b| picture::decode(&b)).map(|o| {
-                let (w, h) = o.pixels.dimensions();
-                let small = if w.max(h) > SHOWN_SIDE {
-                    let by = SHOWN_SIDE as f32 / w.max(h) as f32;
-                    Arc::new(image::imageops::thumbnail(&*o.pixels, ((w as f32 * by) as u32).max(1), ((h as f32 * by) as u32).max(1)))
-                } else {
-                    o.pixels.clone()
-                };
-                (o, small)
+                let small = no_bigger(&o.pixels, SHOWN_SIDE);
+                let rough = no_bigger(&small, ROUGH_SIDE);
+                (o, small, rough)
             });
             let _ = tx.send(r.map_err(|e| format!("{e:#}")));
             c.request_repaint();
@@ -264,7 +356,14 @@ impl PictureUi {
             history: History::default(),
             saved: Edit::default(),
             draft: None,
+            held: false,
+            holding: false,
+            drafted: None,
+            clicked: None,
+            before: false,
+            color_open: false,
             texture: None,
+            placed: None,
             drawing: None,
             crop: None,
             shape: None,
@@ -288,8 +387,19 @@ impl PictureUi {
         self.changed() && self.kept.as_ref() != Some(self.history.now())
     }
 
+    /// What a slider changes. Another slider than before: a step of its own
+    /// to undo.
+    fn drafting(&mut self, slider: egui::Id) -> Edit {
+        if self.drafted.is_some_and(|d| d != slider) {
+            self.settle();
+        }
+        self.drafted = Some(slider);
+        self.draft.as_ref().unwrap_or(self.history.now()).clone()
+    }
+
     /// A slider that's still held counts as let go.
     fn settle(&mut self) {
+        self.drafted = None;
         if let Some(e) = self.draft.take() {
             self.history.change(e);
         }
@@ -297,7 +407,7 @@ impl PictureUi {
 
     /// In the middle of something by hand.
     fn busy(&self) -> bool {
-        self.crop.is_some() || self.draft.is_some() || self.size.is_some() || self.leaving.is_some()
+        self.holding || self.crop.is_some() || self.draft.is_some() || self.size.is_some() || self.leaving.is_some()
     }
 
     /// What's on screen: with the crop tool open, all of the picture.
@@ -306,6 +416,9 @@ impl PictureUi {
         let _ = e.resize(None);
         if self.crop.is_some() {
             e.uncrop();
+        }
+        if self.before {
+            e.tone = Tone::default();
         }
         e
     }
@@ -332,18 +445,26 @@ impl PictureUi {
             self.error = Some("it couldn't be drawn".into());
             None
         });
-        if let Some((edit, img)) = drawn {
-            self.texture = Some((edit, ctx.load_texture("picture", img, egui::TextureOptions::LINEAR)));
+        if let Some((what, placed, img)) = drawn {
+            self.placed = Some(placed);
+            self.texture = Some((what, ctx.load_texture("picture", img, egui::TextureOptions::LINEAR)));
         }
-        let want = self.showing();
-        if let (Some((_, small)), None, None) = (&self.picture, &self.drawing, &self.error) {
+        let want = (self.showing(), self.draft.is_some());
+        if let (Some((_, small, rough)), None, None) = (&self.picture, &self.drawing, &self.error) {
             if self.texture.as_ref().is_none_or(|t| t.0 != want) {
                 let (tx, rx) = channel();
-                let (small, c) = (small.clone(), ctx.clone());
+                let (from, c) = (if want.1 { rough } else { small }.clone(), ctx.clone());
+                let mut place = want.clone();
+                place.0.tone = Tone::default();
+                // Only light or color changed: the rest is there already.
+                let ready = self.placed.clone().filter(|p| p.0 == place);
                 std::thread::spawn(move || {
-                    let img = want.apply(&small);
+                    let placed = ready.unwrap_or_else(|| (place.clone(), Arc::new(place.0.place(&from))));
+                    let mut img = (*placed.1).clone();
+                    let long = img.width().max(img.height()) as f32;
+                    want.0.tone.apply(&mut img, long);
                     let size = [img.width() as usize, img.height() as usize];
-                    let _ = tx.send((want, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+                    let _ = tx.send((want, placed, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
                     c.request_repaint();
                 });
                 self.drawing = Some(rx);
@@ -360,7 +481,7 @@ impl PictureUi {
         if copy.is_none() && !self.changed() {
             return Ok(());
         }
-        let Some((opened, _)) = &self.picture else { return Err("The picture isn't open yet.".into()) };
+        let Some((opened, _, _)) = &self.picture else { return Err("The picture isn't open yet.".into()) };
         if self.saving.is_some() {
             return Err("It's being saved already.".into());
         }
@@ -479,6 +600,13 @@ impl App {
         }
     }
 
+    /// Starts with the sliders open (captures).
+    pub(super) fn color_picture(&mut self) {
+        if let Some(p) = &mut self.picture {
+            p.color_open = true;
+        }
+    }
+
     /// True: it's closed, or there was none. Else the person is asked.
     fn leave_picture(&mut self, how: Leave, ctx: &egui::Context) -> bool {
         if let Some(p) = &mut self.picture {
@@ -585,6 +713,20 @@ impl App {
             self.picture_keys(ctx);
         }
         egui::TopBottomPanel::top("picture-bar").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin::symmetric(10, 8))).show(ctx, |ui| self.picture_bar(ui, ctx));
+        if let Some(p) = &mut self.picture {
+            p.before = false;
+        }
+        if let Some(p) = self.picture.as_mut().filter(|p| p.color_open && p.crop.is_none() && p.picture.is_some()) {
+            let wide = 250.0_f32.min(ctx.screen_rect().width() * 0.45);
+            let frame = egui::Frame::new().fill(th.panel).inner_margin(egui::Margin::same(12));
+            egui::SidePanel::right("picture-color").resizable(false).exact_width(wide).frame(frame).show(ctx, |ui| p.color_panel(ui, &th));
+        }
+        if let Some(p) = &mut self.picture {
+            p.holding = std::mem::take(&mut p.held);
+            if !p.holding {
+                p.settle();
+            }
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(th.extreme)).show(ctx, |ui| {
             if let Some(p) = &mut self.picture {
                 p.canvas(ui, &th);
@@ -630,7 +772,7 @@ impl App {
                 }
                 (Key::Enter, _) if p.crop.is_some() => self.finish_crop(),
                 (Key::S, true) => self.save_picture(None, ctx),
-                _ if typing || p.crop.is_some() => {}
+                _ if typing || p.crop.is_some() || p.draft.is_some() => {}
                 (Key::Z, true) if m.shift => {
                     p.history.redo();
                 }
@@ -723,18 +865,21 @@ impl App {
                         ui.close_menu();
                     }
                 });
-                let mut e = p.draft.as_ref().unwrap_or(p.history.now()).clone();
-                let mut deg = e.straightened_by();
+                let mut deg = p.draft.as_ref().unwrap_or(p.history.now()).straightened_by();
                 ui.spacing_mut().slider_width = 110.0;
+                // A slider doesn't wrap by itself: it would be cut off.
+                if ui.available_size_before_wrap().x < 270.0 {
+                    ui.end_row();
+                }
                 let r = ui.add(egui::Slider::new(&mut deg, -45.0..=45.0).suffix("°").fixed_decimals(1).text("Straighten"));
                 if r.changed() {
+                    let mut e = p.drafting(r.id);
                     e.straighten(deg);
                     p.draft = Some(e);
                 }
-                if !r.dragged() && !r.has_focus() {
-                    if let Some(e) = p.draft.take() {
-                        p.history.change(e);
-                    }
+                p.held |= r.dragged() || r.has_focus();
+                if ui.add(egui::Button::new("Color").selected(p.color_open)).clicked() {
+                    p.color_open = !p.color_open;
                 }
                 if p.size.is_none() {
                     if ui.button("Resize").clicked() {
@@ -856,6 +1001,7 @@ impl App {
         let (w, h) = p.history.now().size_of(p.pixels());
         serde_json::json!({
             "path": p.path, "opening": p.opening.is_some(), "error": p.error, "width": w, "height": h,
+            "color": SLIDERS.iter().map(|s| (s.id().to_string(), p.history.now().tone.get(*s).into())).filter(|(_, v): &(String, serde_json::Value)| v.as_f64() != Some(0.0)).collect::<serde_json::Map<_, _>>(),
             "unsaved_changes": p.changed(), "last_saved": p.last.as_ref().and_then(|l| l.as_ref().ok()), "save_error": p.last.as_ref().and_then(|l| l.as_ref().err()), "can_undo": p.history.can_undo(), "can_redo": p.history.can_redo(), "saving": p.saving.is_some(),
         })
     }
@@ -870,6 +1016,11 @@ impl App {
             p.history.change(e);
         }
         Some(r)
+    }
+
+    /// What Auto would do to the open picture.
+    pub(super) fn picture_auto(&self) -> Option<Tone> {
+        self.picture.as_ref().filter(|p| p.picture.is_some()).map(|p| p.auto(p.history.now()))
     }
 
     /// Back or forward in the picture's own history.
