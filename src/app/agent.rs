@@ -107,9 +107,13 @@ fn commands(panels: &[Panel]) -> Vec<Command> {
         Command::new("put_on_shelf", Level::Change, "Put folders (their contents show) or files on a shelf. Nothing moves on disk.").arg("paths", paths(), "Full paths.").arg("shelf", Arg::Text { max: 100 }, "Its name. A new shelf is made if there is none.").no_undo("use take_off_shelf"),
         Command::new("take_off_shelf", Level::Change, "Take folders or files off a shelf. They stay where they are on disk.").arg("paths", paths(), "Full paths.").arg("shelf", Arg::Text { max: 100 }, "Its name; see state.").no_undo("use put_on_shelf"),
         Command::new("picture_open", Level::Change, "Show a picture, with its editor. Read state until it's open.").arg("path", path(), "Full path of a JPG, PNG, GIF, WebP or BMP.").no_undo("use picture_close"),
-        Command::new("picture_change", Level::Change, "Change the open picture. Nothing is saved until picture_save_copy.").arg("change", Arg::choice(&["turn_left", "turn_right", "flip_across", "flip_down", "reset", "undo", "redo"]), "flip_across swaps left and right, flip_down top and bottom; reset takes every change back.").no_undo("use the change undo"),
+        Command::new("picture_change", Level::Change, "Change the open picture. Nothing is saved until picture_save_copy.").arg("change", Arg::choice(&["turn_left", "turn_right", "flip_across", "flip_down", "auto_color", "reset_color", "reset", "undo", "redo"]), "flip_across swaps left and right, flip_down top and bottom; auto_color sets light and contrast from the picture itself; reset takes every change back.").no_undo("use the change undo"),
         Command::new("picture_crop", Level::Change, "Crop the open picture to a part of the whole.").arg("left", part(), "0 is the left edge, 1 the right.").arg("top", part(), "0 is the top, 1 the bottom.").arg("right", part(), "More than left.").arg("bottom", part(), "More than top.").no_undo("use picture_change with undo"),
         Command::new("picture_straighten", Level::Change, "Turn the open picture a little.").arg("degrees", Arg::Number { min: -45.0, max: 45.0 }, "To the right; 0 is as it was.").no_undo("use picture_change with undo"),
+        crate::tone::SLIDERS.iter().fold(
+            Command::new("picture_color", Level::Change, "Set light and color of the open picture. 0 does nothing; what isn't given stays as it is."),
+            |c, s| c.opt(s.id(), Arg::Number { min: s.least() as f64, max: 100.0 }, s.label()),
+        ).no_undo("use picture_change with undo"),
         Command::new("picture_resize", Level::Change, "Choose the size the picture is saved with.").arg("width", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").arg("height", Arg::Int { min: 1, max: crate::picture::MAX_SIDE as i64 }, "Pixels.").no_undo("use picture_change with undo"),
         Command::new("picture_save_copy", Level::Change, "Save the picture as a new file beside the original, which stays as it is. Read state for what came of it.").arg("path", path(), "Full path of the open picture.").arg("kind", Arg::choice(&["jpg", "png", "webp", "bmp"]), "The kind of file.").no_undo("recycle the copy"),
         Command::new("picture_close", Level::Change, "Close the picture. Refused while it has changes that aren't saved.").no_undo("use picture_open"),
@@ -665,12 +669,15 @@ impl Hands<'_> {
             }
             "picture_change" => {
                 use crate::picture::Edit;
-                let f: fn(&mut Edit) = match c.text("change").unwrap_or_default() {
-                    "turn_left" => Edit::turn_left,
-                    "turn_right" => Edit::turn_right,
-                    "flip_across" => Edit::flip_across,
-                    "flip_down" => Edit::flip_down,
-                    "reset" => |e| *e = Edit::default(),
+                let auto = if c.text("change") == Some("auto_color") { a.picture_auto().ok_or(NO_PICTURE)? } else { Default::default() };
+                let f: &dyn Fn(&mut Edit) = match c.text("change").unwrap_or_default() {
+                    "turn_left" => &Edit::turn_left,
+                    "turn_right" => &Edit::turn_right,
+                    "flip_across" => &Edit::flip_across,
+                    "flip_down" => &Edit::flip_down,
+                    "auto_color" => &|e: &mut Edit| e.tone = auto,
+                    "reset_color" => &|e: &mut Edit| e.tone = Default::default(),
+                    "reset" => &|e: &mut Edit| *e = Edit::default(),
                     back => {
                         if !a.picture_history(back == "undo").ok_or(NO_PICTURE)? {
                             return Err(Refusal::new("nothing_there", "There is nothing to undo or redo."));
@@ -681,11 +688,19 @@ impl Hands<'_> {
                 a.change_picture(|e| { f(e); Ok(()) }).ok_or(NO_PICTURE)?.map_err(|e| FAILED.detail(format!("{e:#}")))?;
                 return Ok(a.picture_state().into());
             }
-            "picture_crop" | "picture_straighten" | "picture_resize" => {
+            "picture_crop" | "picture_straighten" | "picture_resize" | "picture_color" => {
                 let n = |k: &str| c.number(k).unwrap_or_default();
                 let side = |k: &str| c.int(k).and_then(|v| u32::try_from(v).ok()).unwrap_or_default();
                 a.change_picture(|e| match c.command.as_str() {
                     "picture_crop" => e.crop([n("left") as f32, n("top") as f32, n("right") as f32, n("bottom") as f32]),
+                    "picture_color" => {
+                        for s in crate::tone::SLIDERS {
+                            if let Some(v) = c.number(s.id()) {
+                                e.tone.set(s, v as f32);
+                            }
+                        }
+                        Ok(())
+                    }
                     "picture_resize" => e.resize(Some((side("width"), side("height")))),
                     _ => {
                         e.straighten(n("degrees") as f32);

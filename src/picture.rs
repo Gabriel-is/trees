@@ -11,6 +11,8 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::{bmp::BmpEncoder, jpeg::JpegEncoder, png::{PngDecoder, PngEncoder}, webp::{WebPDecoder, WebPEncoder}};
 use image::{imageops, AnimationDecoder, DynamicImage, ExtendedColorType, ImageFormat, ImageDecoder, ImageEncoder, ImageReader, Rgba, RgbaImage};
 
+use crate::tone::Tone;
+
 /// Longest side a picture can be resized to, and the most pixels: resizing
 /// needs several times that in memory.
 pub const MAX_SIDE: u32 = 16_000;
@@ -86,7 +88,7 @@ fn moves(bytes: &[u8], pixels: u64) -> bool {
 }
 
 /// Everything changed about a picture. Applied in this order: mirrored,
-/// turned, straightened, cropped, resized.
+/// turned, straightened, cropped, resized, then light and color.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Edit {
     mirrored: bool,
@@ -97,13 +99,14 @@ pub struct Edit {
     /// Left, top, right and bottom as parts of the turned picture.
     crop: [f32; 4],
     size: Option<(u32, u32)>,
+    pub tone: Tone,
 }
 
 const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 impl Default for Edit {
     fn default() -> Self {
-        Edit { mirrored: false, turns: 0, straighten: 0.0, crop: WHOLE, size: None }
+        Edit { mirrored: false, turns: 0, straighten: 0.0, crop: WHOLE, size: None, tone: Tone::default() }
     }
 }
 
@@ -212,6 +215,14 @@ impl Edit {
     /// The picture with the changes. A smaller copy of it gives the same
     /// picture, smaller, if no size was chosen: for showing it while editing.
     pub fn apply(&self, pixels: &RgbaImage) -> RgbaImage {
+        let mut img = self.place(pixels);
+        let long = img.width().max(img.height()) as f32;
+        self.tone.apply(&mut img, long);
+        img
+    }
+
+    /// All but light and color.
+    pub fn place(&self, pixels: &RgbaImage) -> RgbaImage {
         let mut img = if self.mirrored { imageops::flip_horizontal(pixels) } else { pixels.clone() };
         img = match self.turns {
             1 => imageops::rotate90(&img),
@@ -253,7 +264,6 @@ fn resized(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
 
 /// Turned by a few degrees around the middle and zoomed in to fill the frame.
 fn straightened(img: &RgbaImage, degrees: f32) -> RgbaImage {
-    use rayon::prelude::*;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return img.clone();
@@ -262,7 +272,7 @@ fn straightened(img: &RgbaImage, degrees: f32) -> RgbaImage {
     let (fw, fh) = (w as f32, h as f32);
     let zoom = cos + sin.abs() * (fw / fh).max(fh / fw);
     let mut out = RgbaImage::new(w, h);
-    out.par_chunks_mut(w as usize * 4).enumerate().for_each(|(y, row)| {
+    crate::tone::each_row(&mut out, w as usize * 4, |y, row| {
         for (x, to) in row.chunks_exact_mut(4).enumerate() {
             let (dx, dy) = ((x as f32 + 0.5 - fw / 2.0) / zoom, (y as f32 + 0.5 - fh / 2.0) / zoom);
             let sx = (dx * cos + dy * sin + fw / 2.0 - 0.5).clamp(0.0, fw - 1.0);
