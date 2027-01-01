@@ -167,7 +167,7 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
     if !hub.on.load(Ordering::SeqCst) {
         return json_reply(503, json!({"error": "sharing is off"}));
     }
-    if hub.guard.lock().is_ok_and(|g| g.blocked(ip, Instant::now())) {
+    if hub.guard().blocked(ip, Instant::now()) {
         return json_reply(429, json!({"error": "too many wrong tries; wait a while"}));
     }
     if !host_ok(req.header("Host"), req.local_addr()) {
@@ -183,7 +183,7 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
         if !matches!(req.method(), Method::Get | Method::Head) {
             return Response::new(405, Vec::new()).with_header("Allow", "GET, HEAD");
         }
-        if hub.guard.lock().is_ok_and(|g| g.links_blocked(ip, Instant::now())) {
+        if hub.guard().links_blocked(ip, Instant::now()) {
             return json_reply(429, json!({"error": "too many links that don't exist; wait a while"}));
         }
         let (token, file) = match rest.split_once('/') {
@@ -194,9 +194,7 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
         let link = hub.links.lock().ok().and_then(|l| l.get(token, links::now_secs()).cloned());
         let Some(link) = link.filter(|l| l.path.is_file()) else {
             // A dead or mistyped link locks only links, and leniently.
-            if let Ok(mut g) = hub.guard.lock() {
-                g.link_miss(ip, Instant::now());
-            }
+            hub.guard().link_miss(ip, Instant::now());
             return html_reply(404, pages::gone_page());
         };
         if file {
@@ -299,6 +297,8 @@ fn handle(hub: &Hub, req: &mut Request<'_>) -> Response {
         _ => false,
     };
     // Everything else needs the home key. One that's easy to guess opens nothing.
+    // That's asked here too: the settings file can hold any key, and an empty one
+    // (also what's left if it can't be read above) would match an empty header.
     let by_key = || get_header(req, KEY_HEADER).is_some_and(|k| super::key_problem(&key).is_none() && super::same(k.trim(), &key));
     if !by_phone && !by_key() {
         if req.header(KEY_HEADER).is_none() && cookie(req, COOKIE).is_some() {
@@ -374,9 +374,7 @@ fn take_offer(hub: &Hub, args: &Value, ip: IpAddr) -> Response {
 }
 
 fn fail(hub: &Hub, ip: IpAddr) {
-    if let Ok(mut g) = hub.guard.lock() {
-        g.fail(ip, Instant::now());
-    }
+    hub.guard().fail(ip, Instant::now());
 }
 
 /// Turns a trees' request down. Only what a trees that means well never
@@ -640,7 +638,7 @@ mod tests {
         assert_eq!(status(put(&cookie).set(PHONE_HEADER, "1").set("Origin", &base).send_bytes(b"x")), 200);
         assert_eq!(status(put("trees_phone=0123456789abcdef0123456789abcdef").set(PHONE_HEADER, "1").send_bytes(b"x")), 401);
         assert_eq!(status(put("trees_key=TESTKEY234").set(PHONE_HEADER, "1").send_bytes(b"x")), 401, "an older version's cookie");
-        *hub.guard.lock().unwrap() = Default::default();
+        *hub.guard() = Default::default();
 
         // Forgetting one phone leaves the other; a new home key ends all.
         let other = sign_in(&hub, &base);
@@ -775,7 +773,7 @@ mod tests {
         let r = raw(addr, "GET /api/info HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n", b"", Duration::ZERO);
         assert!(r.contains("429"), "{r}");
         // Still alive, nothing left behind, nothing held.
-        *hub.guard.lock().unwrap() = Default::default();
+        *hub.guard() = Default::default();
         assert_eq!(ureq::get(&format!("http://{addr}/api/info")).set(KEY_HEADER, "TESTKEY234").call().unwrap().status(), 200);
         assert!(leftovers(&hub).is_empty(), "{:?}", leftovers(&hub));
         assert_eq!(*hub.reserved.lock().unwrap(), 0);
@@ -852,6 +850,25 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_out_address_stays_out_after_a_panic() {
+        let (hub, server, addr, dir) = start_test_hub("panic");
+        let ask = |path: &str| status(ureq::get(&format!("http://{addr}{path}")).call());
+        hub.panic_in_guard();
+        // Counted after it too: links first, they lock only themselves.
+        for _ in 0..crate::share::MAX_LINK_MISSES {
+            assert_eq!(ask("/s/nothing"), 404);
+        }
+        assert_eq!(ask("/s/nothing"), 429);
+        assert_eq!(ask("/api/links"), 401);
+        for _ in 0..crate::share::MAX_FAILS {
+            fail(&hub, "127.0.0.1".parse().unwrap());
+        }
+        assert_eq!(ask("/api/links"), 429);
+        server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn web_pages_cant_ask_for_a_pairing() {
         let (hub, server, addr, dir) = start_test_hub("origin");
         for route in ["pair/hello", "pair/reveal", "peer/prove", "offer"] {
@@ -859,7 +876,7 @@ mod tests {
                 assert_eq!(status(ureq::post(&format!("http://{addr}/api/{route}")).set("Origin", "http://other.example").send_string("{}")), 403);
             }
         }
-        assert!(!hub.guard.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
+        assert!(!hub.guard().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
         server.unblock();
         std::fs::remove_dir_all(&dir).ok();
     }

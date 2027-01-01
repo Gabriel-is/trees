@@ -71,7 +71,8 @@ pub struct Hub {
     pub downloads: PathBuf,
     /// Offers from other trees waiting for Accept / Decline.
     pub offers: Mutex<Vec<Offer>>,
-    pub guard: Mutex<Guard>,
+    /// Through `guard()` only.
+    strikes: Mutex<Guard>,
     /// Short messages for the app to show (an upload arrived...).
     pub notes: Mutex<Vec<String>>,
     pub repaint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -129,6 +130,24 @@ impl Drop for Reservation<'_> {
 }
 
 impl Hub {
+    /// Who is locked out. It's asked and counted in even if a thread panicked
+    /// while it held this: skipping the question would let everyone in, and
+    /// what it holds makes sense after any single step.
+    pub fn guard(&self) -> std::sync::MutexGuard<'_, Guard> {
+        self.strikes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn panic_in_guard(&self) {
+        std::thread::scope(|s| {
+            let held = s.spawn(|| {
+                let _held = self.guard();
+                panic!("on purpose");
+            });
+            held.join().unwrap_err();
+        });
+    }
+
     pub fn new(links: links::LinkStore, downloads: PathBuf, key: &str, name: &str) -> Hub {
         Hub {
             name: Mutex::new(name.to_string()),
@@ -136,7 +155,7 @@ impl Hub {
             links: Mutex::new(links),
             downloads,
             offers: Mutex::new(Vec::new()),
-            guard: Mutex::new(Guard::default()),
+            strikes: Mutex::new(Guard::default()),
             notes: Mutex::new(Vec::new()),
             repaint: Mutex::new(None),
             on: AtomicBool::new(true),
@@ -1704,7 +1723,7 @@ mod tests {
         // Asking every 50 ms (in tests): far more often than MAX_FAILS.
         std::thread::sleep(Duration::from_secs(2));
         assert!(!t.is_finished());
-        assert!(!b.guard.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
+        assert!(!b.guard().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
         pair::answer(&b, &vb, true);
         t.join().unwrap().unwrap();
         assert_eq!(b.offers.lock().unwrap().len(), 1);
@@ -1735,7 +1754,7 @@ mod tests {
         pair::answer(&a, &pair::view(&a).unwrap(), true);
         assert!(t.join().unwrap().unwrap_err().contains("didn't press Pair"));
         assert!(a.peers.lock().unwrap().list().is_empty(), "no half pairing left: the next send pairs again");
-        assert!(!b.guard.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
+        assert!(!b.guard().blocked("127.0.0.1".parse().unwrap(), Instant::now()));
         sa.unblock();
         sb.unblock();
         std::fs::remove_dir_all(&d).ok();
