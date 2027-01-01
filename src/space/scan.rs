@@ -959,7 +959,7 @@ mod tests {
     }
 
     fn job_from(root: &Path, prev: Option<ScanResult>) -> ScanJob {
-        let mut j = test_job(root.to_path_buf());
+        let j = test_job(root.to_path_buf());
         if let Some(p) = prev {
             let _ = j.prev.set(p);
         }

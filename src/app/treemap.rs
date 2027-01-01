@@ -196,6 +196,8 @@ impl App {
             if j.done.load(Ordering::Acquire) {
                 self.tm.job = None;
                 match j.result.lock().unwrap().take() {
+                    // It couldn't read the folder: nothing to show.
+                    Some(r) if r.tree.denied => self.tm.failed = true,
                     Some(r) => {
                         self.space.cache.insert(r.root.clone(), r);
                         self.tm.mixes.clear();
@@ -218,13 +220,11 @@ impl App {
             }
             match self.tm.loading.as_ref().and_then(|l| l.take()) {
                 None => {} // still reading
-                Some(Some(r)) => {
+                Some(Some(r)) if !r.tree.denied => {
                     self.tm.loading = None;
-                    // One that couldn't read the folder would be loaded again and again.
-                    self.tm.failed = r.tree.denied;
                     self.space.cache.insert(r.root.clone(), Arc::new(r));
                 }
-                Some(None) => {
+                Some(_) => {
                     self.tm.loading = None;
                     self.tm.job = Some(scan::start(root.clone(), None));
                 }
