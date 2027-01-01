@@ -400,6 +400,7 @@ fn drawn_at(text: &str, wanted: f32) -> f32 {
 /// Letters too big for that are made smaller and stretched: a little softer,
 /// but all there, as the small copy on the screen shows them.
 fn written(text: &str, wanted: f32) -> Written {
+    // Never asked for: a layer's height and a picture's sides have limits.
     if !wanted.is_finite() || wanted <= 0.0 {
         return Written { wide: 0, high: 0, ink: Vec::new(), by: 1.0 };
     }

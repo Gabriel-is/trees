@@ -85,6 +85,8 @@ pub(super) struct PictureUi {
     /// What the person already has in a copy.
     kept: Option<Edit>,
     leaving: Option<Leave>,
+    /// The shared tags (`labels::db_path`).
+    labels: PathBuf,
 }
 
 impl PictureUi {
@@ -357,6 +359,7 @@ impl PictureUi {
             c.request_repaint();
         });
         PictureUi {
+            labels: crate::labels::db_path(),
             stamp,
             path,
             others,
@@ -540,10 +543,10 @@ impl PictureUi {
             None if opened.moving => return Err("This picture moves, and saving would keep only its first frame. Save a copy instead.".into()),
             None => Format::of(&self.path).ok_or("trees can't save this kind. Save a copy as JPG or PNG instead.")?,
         };
-        let (opened, edit, path, was, c) = (opened.clone(), self.history.now().clone(), self.path.clone(), self.stamp, ctx.clone());
+        let (opened, edit, path, was, labels, c) = (opened.clone(), self.history.now().clone(), self.path.clone(), self.stamp, self.labels.clone(), ctx.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &crate::labels::db_path()).map(|(at, note)| Saved { by_agent, stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, soft: edit.soft_text(opened.pixels.dimensions()), edit, note });
+            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &labels).map(|(at, note)| Saved { by_agent, stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, soft: edit.soft_text(opened.pixels.dimensions()), edit, note });
             let _ = tx.send(r.map_err(|e| format!("{e:#}")));
             c.request_repaint();
         });
@@ -1278,6 +1281,49 @@ mod tests {
             assert_eq!(told.iter().any(|t| t.contains("softer")), soft, "{wide}: {told:?}");
             assert_eq!(p.state()["saved_text_is_softer"], soft, "{wide}");
             assert_eq!(told[0], format!("Saved a copy: {wide} (edited).png"));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The file as it was is in the Recycle Bin, but only who reads this knows
+    /// to look.
+    #[test]
+    fn what_didnt_come_along_is_said() {
+        let d = std::env::temp_dir().join(format!("trees-picture-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ctx = egui::Context::default();
+        for (case, said) in [("tags", None), ("people", Some("have to be named again")), ("broken", Some("tags couldn't be moved"))] {
+            let (path, db) = (d.join(format!("{case}.png")), d.join(format!("{case}.db")));
+            image::RgbaImage::from_pixel(20, 10, image::Rgba([1, 2, 3, 255])).save(&path).unwrap();
+            if case == "broken" {
+                std::fs::write(&db, "not a store ".repeat(500)).unwrap();
+            } else {
+                let l = Labels::open_at(&db).unwrap();
+                let h = l.hash_for(&path).unwrap();
+                l.set_tag(&h, l.ensure_tag("trip").unwrap(), true).unwrap();
+                if case == "people" {
+                    let c = rusqlite::Connection::open(&db).unwrap();
+                    c.execute("INSERT INTO people (id,name,created,updated) VALUES (1,'Ann',0,0)", []).unwrap();
+                    c.execute("INSERT INTO faces (h,x,y,w,hgt,person_id,source,updated) VALUES (?1,0,0,5,5,1,'t',0)", [&h]).unwrap();
+                }
+            }
+            let mut p = PictureUi::open(path, Vec::new(), &ctx);
+            p.labels = db;
+            for _ in 0..1000 {
+                p.poll(&ctx);
+                if p.picture.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            p.change(Edit::turn_right);
+            p.save(None, false, &ctx).unwrap();
+            let s = p.saving.take().unwrap().recv().unwrap().unwrap();
+            let told = p.was_saved(s);
+            assert_eq!(told[0], format!("Saved {case}.png. The one before is in the Recycle Bin."));
+            assert_eq!(told.len(), 1 + said.iter().len(), "{told:?}");
+            assert!(said.is_none_or(|t| told[1].contains(t)), "{case}: {told:?}");
         }
         std::fs::remove_dir_all(&d).unwrap();
     }
