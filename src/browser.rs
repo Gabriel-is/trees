@@ -121,12 +121,14 @@ impl App {
                     icons::paint(ui.painter(), Rect::from_min_size(rect.min + vec2(14.0, 16.0), vec2(30.0, 30.0)), Icon::Drive, th.accent);
                     let x = rect.left() + 56.0;
                     ui.painter().text(pos2(x, rect.top() + 18.0), Align2::LEFT_CENTER, truncate(&d.label, 30), FontId::proportional(14.0), th.text);
-                    let used = 1.0 - d.free as f32 / d.total.max(1) as f32;
+                    let used = d.used().unwrap_or(0.0);
                     let br = Rect::from_min_size(pos2(x, rect.top() + 34.0), vec2(rect.right() - x - 14.0, 6.0));
-                    ui.painter().rect_filled(br, CornerRadius::same(3), th.line);
+                    if d.same_as.is_none() {
+                        ui.painter().rect_filled(br, CornerRadius::same(3), th.line);
+                    }
                     let col = if used > 0.9 { th.danger } else if used > 0.75 { th.warn } else { th.accent };
                     ui.painter().rect_filled(Rect::from_min_size(br.min, vec2(br.width() * used, 6.0)), CornerRadius::same(3), col);
-                    ui.painter().text(pos2(x, rect.top() + 56.0), Align2::LEFT_CENTER, format!("{} free of {}", human_size(d.free), human_size(d.total)), FontId::proportional(12.0), th.text_weak);
+                    ui.painter().text(pos2(x, rect.top() + 56.0), Align2::LEFT_CENTER, d.space_text(), FontId::proportional(12.0), th.text_weak);
                     if resp.clicked() {
                         self.actions.push(Action::Open(d.mount.clone()));
                     }
@@ -954,7 +956,7 @@ impl App {
         let files: u64 = self.tab_ref().entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
         let mut rows = vec![("Items".to_string(), n.to_string()), ("Files here".to_string(), human_size(files))];
         if crate::space::scan::is_volume_root(&dir) {
-            if let Some(d) = self.drives.iter().find(|d| d.mount == dir) {
+            if let Some(d) = self.drives.iter().find(|d| d.mount == dir && d.total > 0) {
                 rows.push(("Free".into(), format!("{} of {}", human_size(d.free), human_size(d.total))));
             }
         } else {

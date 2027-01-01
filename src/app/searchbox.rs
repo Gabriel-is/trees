@@ -82,7 +82,7 @@ impl App {
     }
 
     pub(super) fn start_typed_search(&mut self, ctx: &egui::Context) {
-        let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
+        let roots = shell::search_roots(&self.drives);
         let q = self.tab_ref().filter.trim().to_string();
         if q.is_empty() {
             return;
@@ -133,7 +133,7 @@ impl App {
         let th = self.theme;
         let id = egui::Id::new(BOX_ID);
         let focus = std::mem::take(&mut self.focus_search);
-        let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
+        let roots = shell::search_roots(&self.drives);
         let listing = self.tab_ref().search.as_ref().is_some_and(|s| s.listing);
         let own_scope = self.tab_ref().search.as_ref().filter(|s| !s.listing).map(|s| s.everywhere);
         let loc = self.tab_ref().loc.clone();
