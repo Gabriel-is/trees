@@ -641,7 +641,7 @@ impl App {
                         let all = pk.favs == pk.items.iter().filter(|(_, h)| h.is_some()).count() && pk.favs > 0;
                         let mut on = all;
                         let label = if pk.favs > 0 && !all { "Favourite (some)" } else { "Favourite" };
-                        if ui.checkbox(&mut on, label).changed() {
+                        if crate::theme::tick_box(ui, &mut on, label).changed() {
                             fav = Some(on);
                         }
                         ui.separator();
@@ -650,7 +650,7 @@ impl App {
                         let have = pk.have.get(&t.id).copied().unwrap_or(0);
                         let mut on = have == n;
                         let label = if have > 0 && have < n { format!("{} (some)", t.name) } else { t.name.clone() };
-                        if ui.checkbox(&mut on, label).changed() {
+                        if crate::theme::tick_box(ui, &mut on, label).changed() {
                             toggle = Some((t.id, on));
                         }
                     }

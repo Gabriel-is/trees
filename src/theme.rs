@@ -294,6 +294,26 @@ impl Theme {
     }
 }
 
+/// A box to tick. egui fills it with the color of the window it's in, so it
+/// needs an edge to be seen while it's empty.
+pub fn tick_box(ui: &mut egui::Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
+    tick_box_if(ui, true, on, text)
+}
+
+/// The same, grayed out unless `can`.
+pub fn tick_box_if(ui: &mut egui::Ui, can: bool, on: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let was = ui.visuals().widgets.clone();
+    let edge = was.noninteractive.fg_stroke;
+    let w = &mut ui.visuals_mut().widgets;
+    for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        v.bg_stroke = edge;
+        v.corner_radius = CornerRadius::same(3); // rounder is a radio button
+    }
+    let r = ui.add_enabled(can, egui::Checkbox::new(on, text));
+    ui.visuals_mut().widgets = was;
+    r
+}
+
 /// Use the system's UI font: Segoe UI Variable / Segoe UI on Windows,
 /// Ubuntu / Cantarell / Inter on Linux. egui's own fonts stay as fallbacks
 /// (they carry the symbols and emoji).
@@ -380,4 +400,63 @@ pub fn ring_color(i: usize, depth: usize, dark: bool) -> Color32 {
         (c as f32 * (1.0 - t) + target * t) as u8
     };
     Color32::from_rgb(mix(r), mix(g), mix(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apart(a: Color32, b: Color32) -> f32 {
+        let light = |c: Color32| 0.2126 * egui::Rgba::from(c).r() + 0.7152 * egui::Rgba::from(c).g() + 0.0722 * egui::Rgba::from(c).b() + 0.05;
+        light(a).max(light(b)) / light(a).min(light(b))
+    }
+
+    /// Empty and ticked, resting and under the mouse, in every theme.
+    #[test]
+    fn a_tick_box_can_be_seen() {
+        for th in Theme::all() {
+            for (mut on, hover) in [(false, false), (false, true), (true, false)] {
+                let ctx = egui::Context::default();
+                th.apply(&ctx);
+                let (mut shapes, mut at, mut after) = (Vec::new(), egui::Pos2::ZERO, Stroke::NONE);
+                for _ in 0..3 {
+                    let events = if hover { vec![egui::Event::PointerMoved(at)] } else { vec![] };
+                    let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0))), events, ..Default::default() };
+                    shapes = ctx.run(input, |ctx| {
+                        egui::Window::new("w").fade_in(false).show(ctx, |ui| {
+                            at = tick_box(ui, &mut on, "Words").rect.left_center() + egui::vec2(8.0, 0.0);
+                            after = ui.visuals().widgets.inactive.bg_stroke;
+                        });
+                    }).shapes;
+                }
+                let (edge, round) = shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect.contains(at) && r.rect.width() < 24.0 => Some((r.stroke, r.corner_radius)),
+                    _ => None,
+                }).unwrap();
+                assert!(edge.width >= 1.0 && [th.card, th.panel, th.bg, th.extreme].iter().all(|b| apart(edge.color, *b) >= 3.0), "{} {on} {hover}: {edge:?}", th.name);
+                assert_eq!(round, CornerRadius::same(3));
+                assert_eq!(after, Stroke::NONE, "only the box gets one");
+            }
+        }
+    }
+
+    /// egui's own is one nobody sees. However it's made, its name is there:
+    /// `ui.checkbox`, `Checkbox::new`, `Checkbox::without_text`.
+    #[test]
+    fn every_box_is_a_tick_box() {
+        let (mut left, mut found) = (vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))], Vec::new());
+        while let Some(d) = left.pop() {
+            for p in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                if p.is_dir() {
+                    left.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let n = std::fs::read_to_string(&p).unwrap().to_lowercase().matches(concat!("check", "box")).count();
+                    if n > 0 {
+                        found.push(p.file_name().unwrap().to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        assert_eq!(found, ["theme.rs"]);
+    }
 }

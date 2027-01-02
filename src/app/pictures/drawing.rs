@@ -508,7 +508,7 @@ impl PictureUi {
                         Some(Kind::Box { line, .. } | Kind::Oval { line, .. }) => line.is_none(),
                         _ => self.draw.style.filled,
                     };
-                    if ui.checkbox(&mut filled, "Filled").changed() {
+                    if crate::theme::tick_box(ui, &mut filled, "Filled").changed() {
                         self.draw.style.filled = filled;
                         let wide = self.draw.style.thick * THICK;
                         if let Some(l) = &one {
@@ -578,7 +578,7 @@ impl PictureUi {
         for (i, l) in layers.iter().enumerate().rev() {
             ui.push_id(l.id, |ui| ui.horizontal(|ui| {
                 let mut on = !l.hidden;
-                if ui.checkbox(&mut on, "").on_hover_text("Show it").changed() {
+                if crate::theme::tick_box(ui, &mut on, "").on_hover_text("Show it").changed() {
                     act = Some((l.id, if on { "show" } else { "hide" }));
                 }
                 let room = (ui.available_width() - 96.0).max(40.0);

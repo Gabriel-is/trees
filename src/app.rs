@@ -1803,7 +1803,7 @@ impl App {
     fn toolbar_more(&mut self, ui: &mut egui::Ui) {
         ui.menu_button(RichText::new("…").size(16.0), |ui| {
             let mut hidden = self.settings.show_hidden;
-            if ui.checkbox(&mut hidden, "Show hidden items").changed() {
+            if crate::theme::tick_box(ui, &mut hidden, "Show hidden items").changed() {
                 self.settings.show_hidden = hidden;
                 for t in &mut self.tabs {
                     t.refilter(hidden);
@@ -1811,7 +1811,7 @@ impl App {
                 self.save_soon();
             }
             let mut pane = self.settings.preview_pane;
-            if ui.checkbox(&mut pane, "Preview pane").changed() {
+            if crate::theme::tick_box(ui, &mut pane, "Preview pane").changed() {
                 self.settings.preview_pane = pane;
                 self.save_soon();
             }
@@ -2446,7 +2446,7 @@ impl App {
                 // Its own tick for deleting for good: never carried over from Replace.
                 let all_id = egui::Id::new(("conflict-all", for_good, j.started));
                 let mut all = ui.ctx().data_mut(|d| *d.get_temp_mut_or(all_id, false));
-                ui.checkbox(&mut all, "Do this for all remaining conflicts");
+                crate::theme::tick_box(ui, &mut all, "Do this for all remaining conflicts");
                 ui.ctx().data_mut(|d| d.insert_temp(all_id, all));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {

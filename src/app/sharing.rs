@@ -203,7 +203,7 @@ impl App {
     /// The Tools menu's sharing items.
     pub(super) fn share_menu_items(&mut self, ui: &mut egui::Ui) {
         let mut on = self.settings.share_on;
-        if ui.checkbox(&mut on, "Share on home network").on_hover_text("Share links, Send to other computers running trees, and the phone page. Off: nothing on the network can reach trees.").changed() {
+        if crate::theme::tick_box(ui, &mut on, "Share on home network").on_hover_text("Share links, Send to other computers running trees, and the phone page. Off: nothing on the network can reach trees.").changed() {
             self.set_sharing(on);
         }
         self.share_here_button(ui);
@@ -355,7 +355,7 @@ impl App {
         let th = self.theme;
         ui.horizontal_wrapped(|ui| {
             let mut on = self.settings.share_on;
-            if ui.checkbox(&mut on, "Share on home network").changed() {
+            if crate::theme::tick_box(ui, &mut on, "Share on home network").changed() {
                 self.set_sharing(on);
             }
             if let Some(base) = share::base_url() {

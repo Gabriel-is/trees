@@ -175,17 +175,17 @@ impl App {
                 }
                 ui.separator();
                 let mut pane = self.settings.preview_pane;
-                if ui.checkbox(&mut pane, "Preview pane").changed() {
+                if crate::theme::tick_box(ui, &mut pane, "Preview pane").changed() {
                     self.settings.preview_pane = pane;
                     self.save_soon();
                 }
                 self.panels_menu(ui);
                 let mut ins = self.settings.insights;
-                if ui.checkbox(&mut ins, "Folder insights (Ctrl+I)").on_hover_text("With nothing selected, the right pane shows what's in the folder you're in").changed() {
+                if crate::theme::tick_box(ui, &mut ins, "Folder insights (Ctrl+I)").on_hover_text("With nothing selected, the right pane shows what's in the folder you're in").changed() {
                     self.toggle_insights();
                 }
                 let mut peek = self.settings.folder_peek;
-                if ui.checkbox(&mut peek, "Folder peek on hover").on_hover_text("Rest the mouse on a folder to see its size, types and first few items").changed() {
+                if crate::theme::tick_box(ui, &mut peek, "Folder peek on hover").on_hover_text("Rest the mouse on a folder to see its size, types and first few items").changed() {
                     self.settings.folder_peek = peek;
                     self.save_soon();
                 }
@@ -199,7 +199,7 @@ impl App {
                     self.extra_cols_menu(ui);
                 });
                 let mut hidden = self.settings.show_hidden;
-                if ui.checkbox(&mut hidden, "Hidden items").changed() {
+                if crate::theme::tick_box(ui, &mut hidden, "Hidden items").changed() {
                     self.settings.show_hidden = hidden;
                     for t in &mut self.tabs {
                         t.refilter(hidden);
@@ -207,12 +207,12 @@ impl App {
                     self.save_soon();
                 }
                 let mut ext = self.settings.show_extensions;
-                if ui.checkbox(&mut ext, "File name extensions").changed() {
+                if crate::theme::tick_box(ui, &mut ext, "File name extensions").changed() {
                     self.settings.show_extensions = ext;
                     self.save_soon();
                 }
                 let mut ff = self.settings.sort.folders_first;
-                if ui.checkbox(&mut ff, "Folders first").changed() {
+                if crate::theme::tick_box(ui, &mut ff, "Folders first").changed() {
                     self.settings.sort.folders_first = ff;
                     let (s, h) = (self.settings.sort, self.settings.show_hidden);
                     for t in &mut self.tabs {
@@ -232,12 +232,12 @@ impl App {
                 });
                 ui.separator();
                 let mut hp = self.settings.hover_play;
-                if ui.checkbox(&mut hp, "Play videos on hover").changed() {
+                if crate::theme::tick_box(ui, &mut hp, "Play videos on hover").changed() {
                     self.settings.hover_play = hp;
                     self.save_soon();
                 }
                 let mut hs = self.settings.hover_sound;
-                if ui.checkbox(&mut hs, "Hover previews with sound").changed() {
+                if crate::theme::tick_box(ui, &mut hs, "Hover previews with sound").changed() {
                     self.settings.hover_sound = hs;
                     self.save_soon();
                 }
@@ -346,12 +346,12 @@ impl App {
                     crate::update::start_check(self.settings.update_prerelease, self.settings.auto_update || crate::update::can_install(), true, ctx.clone());
                 }
                 let mut auto = self.settings.auto_update;
-                if ui.checkbox(&mut auto, "Install updates automatically").on_hover_text("Downloads new versions in the background and installs them when you close trees").changed() {
+                if crate::theme::tick_box(ui, &mut auto, "Install updates automatically").on_hover_text("Downloads new versions in the background and installs them when you close trees").changed() {
                     self.settings.auto_update = auto;
                     self.save_soon();
                 }
                 let mut pre = self.settings.update_prerelease;
-                if ui.checkbox(&mut pre, "Include test versions").on_hover_text("Prereleases: newer, less tried").changed() {
+                if crate::theme::tick_box(ui, &mut pre, "Include test versions").on_hover_text("Prereleases: newer, less tried").changed() {
                     self.settings.update_prerelease = pre;
                     self.save_soon();
                 }

@@ -1131,7 +1131,7 @@ impl App {
         let screen = ctx.screen_rect().size();
         egui::Window::new("Agent access").open(&mut open).default_width(480.0).max_width(screen.x - 40.0).max_height(screen.y - 80.0).vscroll(true).show(ctx, |ui| {
             let mut on = self.settings.agent_on;
-            if ui.checkbox(&mut on, "Let agents use trees").changed() {
+            if crate::theme::tick_box(ui, &mut on, "Let agents use trees").changed() {
                 self.settings.agent_on = on;
                 self.agent.problem = None;
                 self.save_soon();

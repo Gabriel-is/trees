@@ -18,7 +18,7 @@ impl App {
         egui::Window::new("Right-click menu").open(&mut open).collapsible(false).resizable(false).default_width(420.0).max_height(max_h).show(ctx, |ui| {
             egui::ScrollArea::vertical().max_height(max_h - 40.0).show(ui, |ui| {
                 let m = &mut self.settings.menu;
-                if ui.checkbox(&mut m.native_first, "Right-click opens the Windows menu").on_hover_text("With trees' items on top of it, as in trees 0.4.0").changed() {
+                if crate::theme::tick_box(ui, &mut m.native_first, "Right-click opens the Windows menu").on_hover_text("With trees' items on top of it, as in trees 0.4.0").changed() {
                     changed = true;
                 }
                 ui.label(RichText::new("Alt+right-click always opens the Windows menu; \"More options\" in trees' menu does too.").color(th.text_weak).small());
@@ -39,7 +39,7 @@ impl App {
                             }
                         };
                         let mut shown = !m.is_hidden(k);
-                        let cb = ui.add_enabled(can_hide, egui::Checkbox::new(&mut shown, label));
+                        let cb = crate::theme::tick_box_if(ui, can_hide, &mut shown, label);
                         let cb = if can_hide { cb } else { cb.on_disabled_hover_text("Always there: it's the way to everything Windows and other apps add") };
                         if cb.changed() {
                             m.set_hidden(k, !shown);
