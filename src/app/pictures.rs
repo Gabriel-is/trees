@@ -1282,10 +1282,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let (ctx, th) = (egui::Context::default(), Theme::named("", true));
+        let time = std::cell::Cell::new(0.0);
         // What's written on screen, and whether it was closed.
         let shown = |p: &mut PictureUi, events: Vec<egui::Event>| {
             let (mut seen, mut text, mut button) = (false, String::new(), None);
-            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0))), events, ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0))), time: Some(time.get()), events, ..Default::default() };
+            time.set(time.get() + 0.05);
             let out = ctx.run(input, |ctx| seen = p.place_message(ctx, &th));
             for s in out.shapes {
                 if let egui::Shape::Text(t) = s.shape {
@@ -1329,10 +1331,15 @@ mod tests {
                 continue;
             }
             assert!(p.asks() && p.holds() && p.busy() && p.go_on().is_none());
+            // Also for a save that leads nowhere else.
+            p.leaving = None;
+            assert!(p.asks());
+            p.leaving = Some(Leave::Quit);
             let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
             let (mut text, mut button) = (String::new(), None);
             for events in [vec![], vec![], vec![key(Key::Escape)], vec![key(Key::Enter)]] {
                 let (seen, t, b) = shown(&mut p, events);
+                time.set(time.get() + 3600.0); // it doesn't go by itself
                 assert!(!seen && p.says_where.is_some());
                 (text, button) = (t, b);
             }
