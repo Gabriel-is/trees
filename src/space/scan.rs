@@ -941,7 +941,8 @@ pub fn start(root: PathBuf, prev: Option<Arc<ScanResult>>) -> Arc<ScanJob> {
             if let Some(p) = prev {
                 let _ = j.prev.set(ScanResult::clone(&p));
             }
-            let r = run(&j).map(Arc::new);
+            // One that crashed is over too: it would count as scanning for good.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&j))).ok().flatten().map(Arc::new);
             *j.result.lock().unwrap() = r.clone();
             j.done.store(true, Ordering::Release);
             // After it can be shown: a whole drive's takes a while to write.
@@ -959,6 +960,8 @@ fn now_s() -> i64 {
 
 /// Scan synchronously (used by `start` and by tests).
 pub fn run(job: &ScanJob) -> Option<ScanResult> {
+    #[cfg(test)]
+    assert!(!job.root.ends_with("crashes"), "a test's crash");
     let started = now_s();
     let root = &job.root;
     let _ = job.volume.set(is_volume_root(root).then(|| volume_of(root)).flatten());
@@ -1091,6 +1094,17 @@ pub fn test_job(root: PathBuf) -> ScanJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scan_that_crashed_is_over() {
+        let j = start(PathBuf::from("crashes"), None);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !j.done.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < until, "still going");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(j.result.lock().unwrap().is_none());
+    }
 
     fn write(p: &Path, n: usize) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();

@@ -737,7 +737,13 @@ impl Tab {
         let mut changed = false;
         self.sort_hint = sort;
         if let Some(rx) = &self.loading {
-            if let Ok(res) = rx.try_recv() {
+            let res = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                // It crashed: the folder would never be read again.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(std::io::Error::other("trees had a problem reading this folder. F5 tries again."))),
+            };
+            if let Some(res) = res {
                 self.loading = None;
                 // The worker sorted, fingerprinted and diffed: this is a swap.
                 match res {
@@ -1403,6 +1409,16 @@ mod tests {
         t.reload(&ctx);
         assert!(t.loading.is_none(), "This PC");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Its sender is gone without an answer.
+    #[test]
+    fn a_reading_that_crashed_isnt_still_going() {
+        let ctx = egui::Context::default();
+        let mut t = Tab::new(Location::Folder(std::env::temp_dir()));
+        t.loading = Some(channel().1);
+        assert!(t.poll(&ctx, Sort::default(), false, 0.0));
+        assert!(t.loading.is_none() && t.error.as_deref().is_some_and(|e| e.contains("F5 tries again")), "{:?}", t.error);
     }
 
     #[test]

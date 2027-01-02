@@ -270,7 +270,8 @@ pub struct App {
     picture: Option<pictures::PictureUi>,
     /// When to start the search typed so far (search-as-you-type, debounced).
     pub search_due: Option<f64>,
-    pub image_preview: Option<(PathBuf, Option<egui::TextureHandle>)>,
+    /// The selected picture: None until it's read, Some(None) if it couldn't be.
+    pub image_preview: Option<(PathBuf, Option<Option<egui::TextureHandle>>)>,
     pub text_preview: Option<(PathBuf, String)>,
     /// Boxed so its address is stable for mpv's repaint callbacks.
     pub repaint: Box<egui::Context>,
@@ -830,8 +831,7 @@ impl App {
         }
         self.poll_follows(ctx);
         self.space.poll(ctx);
-        if let Some(Ok(r)) = self.space.emptying.as_ref().map(|rx| rx.try_recv()) {
-            self.space.emptying = None;
+        if let Some(r) = self.space.bin_answer() {
             match r {
                 Ok(()) => {
                     self.toast("Recycle Bin emptied");
