@@ -738,13 +738,18 @@ mod tests {
     /// open for `hold`, then reads the reply's status line. The right `Host`
     /// is added unless `head` has one.
     fn raw(addr: SocketAddr, head: &str, body: &[u8], hold: Duration) -> String {
+        raw_until(addr, head, body, || std::thread::sleep(hold))
+    }
+
+    /// The same, held open until `hold` returns.
+    fn raw_until(addr: SocketAddr, head: &str, body: &[u8], hold: impl FnOnce()) -> String {
         use std::io::Write;
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let head = if head.contains("\r\nHost:") { head.to_string() } else { head.replacen("HTTP/1.1\r\n", &format!("HTTP/1.1\r\nHost: {addr}\r\n"), 1) };
         s.write_all(head.as_bytes()).unwrap();
         let _ = s.write_all(body);
-        std::thread::sleep(hold);
+        hold();
         let _ = s.shutdown(std::net::Shutdown::Write);
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out);
@@ -803,14 +808,19 @@ mod tests {
         *hub.fake_free.lock().unwrap() = Some(crate::share::UPLOAD_RESERVE + 3 * MB);
         let head = |name: &str, len: u64| format!("PUT /api/upload?name={name} HTTP/1.1\r\nX-Trees-Key: TESTKEY234\r\nContent-Length: {len}\r\n\r\n");
         assert!(raw(addr, &head("big.bin", 4 * MB), b"x", Duration::ZERO).contains("507"));
-        // A: 2 MB, held open after its first KB.
+        // A: 2 MB, held open after its first KB until B has its answer.
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
         let a = std::thread::spawn({
             let h = head("a.bin", 2 * MB);
-            move || raw(addr, &h, &[1u8; 1024], Duration::from_millis(1500))
+            move || raw_until(addr, &h, &[1u8; 1024], || held.recv().unwrap())
         });
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(*hub.reserved.lock().unwrap() > MB, "A holds its space");
+        let t = Instant::now();
+        while *hub.reserved.lock().unwrap() <= MB {
+            assert!(t.elapsed() < Duration::from_secs(60), "A holds its space");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(raw(addr, &head("b.bin", 2 * MB), b"x", Duration::ZERO).contains("507"), "B doesn't fit next to A");
+        let_go.send(()).unwrap();
         assert!(a.join().unwrap().contains("400"), "A was cut off");
         assert_eq!(*hub.reserved.lock().unwrap(), 0);
         // With A gone, B fits.
