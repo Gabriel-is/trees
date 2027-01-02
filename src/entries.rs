@@ -130,9 +130,18 @@ impl Entry {
         let lmeta = std::fs::symlink_metadata(path)?;
         let is_link = lmeta.file_type().is_symlink();
         // Follow links for what the entry *is* (a link to a folder opens as one).
-        let meta = if is_link { std::fs::metadata(path).unwrap_or(lmeta) } else { lmeta };
+        // But not to another computer: it would be contacted, and the whole list
+        // would wait for one that's off. The link knows what it leads to.
+        let away = is_link && crate::links::is_one_away(path);
+        let folder = away && leads_to_folder(&lmeta);
+        let meta = if is_link && !away { std::fs::metadata(path).unwrap_or(lmeta) } else { lmeta };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-        Ok(Self::from_meta(path.to_path_buf(), name, &meta, is_link))
+        let mut e = Self::from_meta(path.to_path_buf(), name, &meta, is_link);
+        if folder {
+            (e.is_dir, e.size, e.ext) = (true, 0, String::new());
+            e.kind = kind_at(path, &e.name, "", true);
+        }
+        Ok(e)
     }
 
     pub fn from_meta(path: PathBuf, name: String, meta: &std::fs::Metadata, is_link: bool) -> Entry {
@@ -154,6 +163,18 @@ impl Entry {
             ext,
         }
     }
+}
+
+#[cfg(windows)]
+fn leads_to_folder(link: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    link.file_type().is_symlink_dir()
+}
+
+/// Only Windows has paths to other computers.
+#[cfg(not(windows))]
+fn leads_to_folder(_link: &std::fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -785,6 +806,23 @@ mod tests {
         std::fs::remove_dir(dir.join("junction")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(win_list::filetime(u32::MAX, 0x7FFF_FFFF) > std::time::SystemTime::now());
+    }
+
+    /// Listing them asks nobody else.
+    #[cfg(windows)]
+    #[test]
+    fn links_to_other_computers_are_listed_without_going_there() {
+        let Some(dir) = crate::links::tests::links("list") else { return };
+        let t = std::time::Instant::now();
+        for list in [list_dir(&dir).unwrap(), list_dir_std(&dir).unwrap()] {
+            let what = |n: &str| list.iter().find(|e| e.name == n).map(|e| (e.is_link, e.is_dir, e.ext.as_str(), e.size > 0)).unwrap();
+            assert_eq!(what("away"), (true, true, "", false));
+            assert_eq!(what("away.png"), (true, false, "png", false));
+            assert_eq!(what("here"), (true, true, "", false));
+            assert_eq!(what("here.txt"), (true, false, "txt", true));
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The comparator `natural_cmp` replaced, kept to pin the order.

@@ -229,7 +229,7 @@ fn revalidate(walk: &Walk, scope: &Path) {
     }
     let since = checked.unwrap_or(walk.started_wall);
     // (index in `chunks`, folder): chunks are only ever replaced or added, so indexes hold.
-    let dirs: Vec<(usize, PathBuf)> = {
+    let mut dirs: Vec<(usize, PathBuf)> = {
         let chunks = walk.chunks.lock().unwrap();
         let mut v = Vec::new();
         for (i, c) in chunks.iter().enumerate().filter(|(_, c)| c.dir.starts_with(scope)) {
@@ -241,19 +241,37 @@ fn revalidate(walk: &Walk, scope: &Path) {
         v
     };
     let cutoff = since.checked_sub(MTIME_SLACK).unwrap_or(since);
-    let changed: Vec<&(usize, PathBuf)> = dirs
-        .par_iter()
-        .filter(|(_, d)| match std::fs::metadata(d) {
-            Ok(m) => m.modified().map_or(true, |t| t >= cutoff),
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        })
-        .collect();
+    // Outer folders first: one that's a link by now isn't followed, as the walk
+    // doesn't, and nothing below it is asked for. Its files stop showing.
+    dirs.sort_by_key(|(_, d)| d.components().count());
+    let mut links = std::collections::HashSet::new();
+    let mut changed: Vec<(&(usize, PathBuf), bool)> = Vec::new();
+    for level in dirs.chunk_by(|a, b| a.1.components().count() == b.1.components().count()) {
+        let found: Vec<_> = level
+            .par_iter()
+            .filter_map(|i| {
+                let d = &i.1;
+                if !links.is_empty() && d.ancestors().skip(1).any(|a| links.contains(a)) {
+                    return Some((i, false));
+                }
+                // What's searched can be a link itself.
+                let m = if walk.roots.contains(d) || d == scope { std::fs::metadata(d) } else { std::fs::symlink_metadata(d) };
+                match m {
+                    Ok(m) if !m.is_dir() => Some((i, false)),
+                    Ok(m) => m.modified().map_or(true, |t| t >= cutoff).then_some((i, true)),
+                    Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then_some((i, true)),
+                }
+            })
+            .collect();
+        links.extend(found.iter().filter(|f| !f.1).map(|f| f.0 .1.clone()));
+        changed.extend(found);
+    }
     if !changed.is_empty() {
         let known: std::collections::HashSet<PathBuf> = dirs.iter().map(|(_, d)| d.clone()).collect();
-        for (i, d) in changed {
+        for ((i, d), folder) in changed {
             let mut subs = Vec::new();
             // Gone: an empty folder, so its files stop showing.
-            let items = read_items(d, |p| subs.push(p)).unwrap_or_default();
+            let items = if folder { read_items(d, |p| subs.push(p)).unwrap_or_default() } else { Vec::new() };
             walk.chunks.lock().unwrap()[*i] = Arc::new(Chunk { dir: d.clone(), items });
             for s in subs.into_iter().filter(|p| !known.contains(p)) {
                 visit_new(walk, s, &known);
@@ -736,6 +754,39 @@ mod tests {
         let (r, _) = collect(Some(d.join("a/b")), &[], "needle");
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].path, d.join("a/b/c/Needle one.txt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Checking again what changed follows no link that took a folder's place.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_became_a_link_isnt_searched() {
+        let d = std::env::temp_dir().join(format!("trees-search-relink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("top/a/b")).unwrap();
+        std::fs::write(d.join("top/a/needle1.txt"), "x").unwrap();
+        std::fs::write(d.join("top/a/b/needle2.txt"), "x").unwrap();
+        std::fs::write(d.join("top/needle3.txt"), "x").unwrap();
+        let walk = Walk::start(vec![d.join("top")]);
+        let t = Instant::now();
+        while !walk.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let find = || {
+            let mut v: Vec<String> = walk.chunks.lock().unwrap().iter().flat_map(|c| c.items.iter().filter(|i| !i.is_dir && !i.is_link).map(|i| i.name.to_string()).collect::<Vec<_>>()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(find(), ["needle1.txt", "needle2.txt", "needle3.txt"]);
+        std::fs::rename(d.join("top/a"), d.join("old")).unwrap();
+        if std::os::windows::fs::symlink_dir(d.join("old"), d.join("top/a")).is_err() {
+            assert!(std::env::var_os("CI").is_none());
+            return;
+        }
+        std::fs::write(d.join("old/needle4.txt"), "x").unwrap();
+        std::fs::write(d.join("old/b/needle5.txt"), "x").unwrap();
+        revalidate(&walk, &d.join("top"));
+        assert_eq!(find(), ["needle3.txt"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

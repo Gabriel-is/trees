@@ -1002,8 +1002,9 @@ impl App {
                 icons::file(ui.painter(), Rect::from_center_size(r.center(), vec2(80.0, 100.0)), e.kind, &e.ext, th.dark);
             }
             ui.add_space(8.0);
-            ui.label(RichText::new(cloud::NOTE).size(15.0).color(th.text));
-            ui.label(RichText::new(cloud::NOTE_MORE).size(14.0).color(th.text_weak));
+            let (note, more) = if e.is_link && !e.cloud { (cloud::NOTE_LINK, cloud::NOTE_LINK_MORE) } else { (cloud::NOTE, cloud::NOTE_MORE) };
+            ui.label(RichText::new(note).size(15.0).color(th.text));
+            ui.label(RichText::new(more).size(14.0).color(th.text_weak));
         });
     }
 

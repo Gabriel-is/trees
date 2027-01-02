@@ -314,6 +314,10 @@ pub fn git_branch(dir: &Path) -> Option<String> {
     // An online-only repo stays that way: no branch name rather than a download.
     let read = |p: &Path| if crate::cloud::online_only(p) { None } else { std::fs::read_to_string(p).ok() };
     let dotgit = dir.join(".git");
+    // Nor is another computer contacted because a link or a file here names it.
+    if crate::links::leaves(dir, &dotgit) {
+        return None;
+    }
     let gitdir = if dotgit.is_dir() {
         dotgit
     } else {
@@ -321,6 +325,9 @@ pub fn git_branch(dir: &Path) -> Option<String> {
         let p = PathBuf::from(s.trim().strip_prefix("gitdir:")?.trim());
         if p.is_absolute() { p } else { dir.join(p) }
     };
+    if crate::links::leaves(dir, &gitdir) {
+        return None;
+    }
     let head = read(&gitdir.join("HEAD"))?;
     let head = head.trim();
     Some(match head.strip_prefix("ref:") {
@@ -802,6 +809,41 @@ pub mod tests {
         // A space scan could read it: its numbers count.
         merge_scan(&mut no, &ScanFacts { bytes: 7, ..Default::default() });
         assert_eq!((&no.to_json(Path::new("/x"))["bytes"], &no.to_json(Path::new("/x"))["could_read"]), (&7.into(), &true.into()));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Not there even if it would answer: reading it would sign in there.
+    #[cfg(windows)]
+    #[test]
+    fn a_branch_isnt_looked_up_on_another_computer() {
+        let d = std::env::temp_dir().join(format!("trees-gitaway-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("real")).unwrap();
+        fs::create_dir_all(d.join("repo")).unwrap();
+        fs::write(d.join("real/HEAD"), "ref: refs/heads/main").unwrap();
+        // This form opens, but can't be told from one on another computer.
+        let unsure = format!(r"\\?\GLOBALROOT\??\{}", d.join("real").display());
+        assert!(fs::read(format!(r"{unsure}\HEAD")).is_ok());
+        for (to, branch) in [("../real".to_string(), Some("main")), (d.join("real").display().to_string(), Some("main")), (unsure.clone(), None)] {
+            fs::write(d.join("repo/.git"), format!("gitdir: {to}\n")).unwrap();
+            assert_eq!(git_branch(&d.join("repo")).as_deref(), branch, "{to}");
+        }
+        fs::remove_file(d.join("repo/.git")).unwrap();
+        let linked = std::os::windows::fs::symlink_dir(&unsure, d.join("repo/.git"));
+        assert!(linked.is_ok() || std::env::var_os("CI").is_none(), "{linked:?}");
+        if linked.is_ok() {
+            assert_eq!(git_branch(&d.join("repo")), None);
+            // Nobody is there (an address kept for examples, used nowhere else
+            // here): asking whether it's a folder takes 20 s.
+            fs::remove_dir(d.join("repo/.git")).unwrap();
+            std::os::windows::fs::symlink_dir(r"\\192.0.2.2\share", d.join("repo/.git")).unwrap();
+            let t = Instant::now();
+            assert_eq!(git_branch(&d.join("repo")), None);
+            assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+        }
+        // On one computer, its own folders are fine and another's aren't.
+        let (a, b) = (Path::new(r"\\a\s\repo"), Path::new(r"\\b\s\x"));
+        assert!(!crate::links::leaves(a, Path::new(r"\\A\S\x")) && crate::links::leaves(a, b) && crate::links::leaves(&d, b));
         fs::remove_dir_all(&d).unwrap();
     }
 

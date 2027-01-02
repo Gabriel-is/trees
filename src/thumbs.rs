@@ -231,6 +231,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn links_to_other_computers_get_no_picture() {
+        use super::*;
+        crate::shell::init_thread();
+        let d = std::env::temp_dir().join(format!("trees-linkthumbs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (real, link) = (d.join("a.png"), d.join("link.png"));
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, 255])).save(&real).unwrap();
+        if crate::links::tests::unsure(&link, &real) {
+            let thumb = |p: &std::path::Path, cloud| make(&Request { key: Key { path: p.to_path_buf(), modified: None, cloud }, kind: Kind::Image, ext: "png".into() }, None, cloud).is_some();
+            assert!(thumb(&real, false) && !thumb(&link, false) && !thumb(&link, true));
+            assert!(load_preview_image(&real, 100).is_some() && load_preview_image(&link, 100).is_none());
+            assert!(crate::cloud::online_only(&link) && !crate::cloud::online_only(&real));
+            // The list doesn't look through it either.
+            let size = |p: &std::path::Path| crate::entries::Entry::from_path(p).unwrap().size;
+            assert!(size(&real) > 0 && size(&link) == 0);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn failed_thumbnails_are_retried_then_given_up() {
         let waits: Vec<_> = (0..6).map(super::retry_after).collect();
@@ -256,6 +278,10 @@ mod tests {
 /// `cloud`: only what Windows already has cached, the file itself stays closed.
 fn make(req: &Request, ffmpeg: Option<&Path>, cloud: bool) -> Option<ColorImage> {
     let path = &req.key.path;
+    // Windows could go there even for one it has cached.
+    if crate::links::is_one_away(path) {
+        return None;
+    }
     if let Some((w, h, px, premul)) = crate::shell::thumbnail(path, THUMB_PX, cloud) {
         let size = [w as usize, h as usize];
         return Some(if premul { ColorImage::from_rgba_premultiplied(size, &px) } else { ColorImage::from_rgba_unmultiplied(size, &px) });
@@ -288,6 +314,9 @@ fn decode(path: &Path, px: u32) -> Option<ColorImage> {
 /// Full-size-ish image for the preview pane (long side up to `px`).
 pub fn load_preview_image(path: &Path, px: u32) -> Option<ColorImage> {
     let cloud = crate::cloud::online_only(path);
+    if crate::links::is_one_away(path) {
+        return None;
+    }
     let decoded = if cloud { None } else { decode_image(path, px) };
     decoded.or_else(|| crate::shell::thumbnail(path, px, cloud).map(|(w, h, p, pm)| {
         if pm { ColorImage::from_rgba_premultiplied([w as usize, h as usize], &p) } else { ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &p) }

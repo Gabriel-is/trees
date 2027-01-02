@@ -107,6 +107,11 @@ fn lookup(db: &Labels, path: &Path, is_dir: bool) -> (Vec<Tag>, Vec<String>, boo
     if is_dir {
         return (db.path_tags_of(path).unwrap_or_default(), Vec::new(), false);
     }
+    // Labels go by what's in a file. Selecting a link to another computer
+    // doesn't go there to read it, so it shows none.
+    if crate::links::is_one_away(path) {
+        return (Vec::new(), Vec::new(), false);
+    }
     match db.hash_for(path) {
         Ok(h) => (db.tags_of(&h).unwrap_or_default(), db.people_in(&h).unwrap_or_default(), db.is_favorite(&h).unwrap_or(false)),
         Err(_) => (Vec::new(), Vec::new(), false),
@@ -738,6 +743,23 @@ mod tests {
         assert!(not[0].len() == 1 && not[0].contains(&real(&b)));
         go.store(true, Ordering::Relaxed);
         assert!(label_sets(&store, &q, &[], &go).0.iter().all(|s| s.is_empty()), "cancelled: not looked up");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_another_computer_isnt_read_for_its_labels() {
+        let d = tmp("away");
+        let (real, link) = (d.join("a.txt"), d.join("link.txt"));
+        std::fs::write(&real, b"words").unwrap();
+        if !crate::links::tests::unsure(&link, &real) {
+            return;
+        }
+        let db = Labels::open_at(&d.join("labels.db")).unwrap();
+        db.set_favorite(&db.hash_for(&real).unwrap(), true).unwrap();
+        assert!(lookup(&db, &real, false).2);
+        assert!(!lookup(&db, &link, false).2);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }

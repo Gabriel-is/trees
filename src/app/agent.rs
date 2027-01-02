@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::saver::{Followed, News};
 use crate::entries::SortKey;
+use crate::links::{any_lead_away, elsewhere, lead_away};
 
 /// "Allow" can't be clicked before the question has been up this long: a
 /// click meant for something else mustn't land on it.
@@ -193,14 +194,6 @@ fn plain(p: &str) -> Option<PathBuf> {
     (path.is_absolute() && !odd && !colon).then_some(path)
 }
 
-/// A path that names another computer: only looking at it already sends the
-/// user's sign-in there, and the agent chose which computer. A drive letter
-/// isn't one, wherever it leads: the person connected it, and Windows signs in
-/// there by itself. Changing files on it still asks (`judge`).
-fn elsewhere(p: &Path) -> bool {
-    p.to_string_lossy().replace('/', "\\").starts_with(r"\\")
-}
-
 /// Folders where a new or changed file can make programs run or behave
 /// differently: Windows, programs, app data (it has the Startup folder), dot
 /// folders like .ssh, PowerShell's profiles, trees' own settings. Short names
@@ -280,9 +273,13 @@ fn what_goes(paths: &[PathBuf]) -> String {
 }
 
 /// Changes when another file is at one of these paths, or something in the
-/// folders does (the first few thousand items, outer ones first).
+/// folders does (the first few thousand items, outer ones first). Always 0 for
+/// another computer: nothing looks there before the yes.
 fn fingerprint(paths: &[PathBuf]) -> u64 {
     use std::hash::{Hash, Hasher};
+    if paths.iter().any(|p| lead_away(p)) {
+        return 0;
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut born = std::collections::hash_map::DefaultHasher::new();
     let mut add = |p: &Path, m: std::io::Result<std::fs::Metadata>| {
@@ -332,6 +329,8 @@ fn on_files(c: &Call) -> bool {
 /// PC busy: that's no reason to refuse.
 const WAITS: (Duration, Duration) = (Duration::from_secs(10), crate::dircache::WAIT);
 
+const NOT_ANSWERING: Refusal = Refusal::new("not_answering", "That drive or the other computer isn't answering. It may be off, or still waking up: try again in a while.");
+
 /// Each drive or shared folder these are on is there and answers soon. Calls
 /// run on the window's thread, one after the other: one that waits for a
 /// computer that's off holds up the window and every other call.
@@ -345,9 +344,16 @@ fn all_answer<'a>(paths: impl Iterator<Item = &'a PathBuf>, waits: (Duration, Du
         return Err(Refusal::new("no_drive", "That drive isn't there."));
     }
     if answers.contains(&None) {
-        return Err(Refusal::new("not_answering", "That drive or the other computer isn't answering. It may be off, or still waking up: try again in a while."));
+        return Err(NOT_ANSWERING);
     }
     Ok(())
+}
+
+/// The same for links on this PC that lead to another computer.
+fn links_answer<'a>(paths: impl Iterator<Item = &'a PathBuf>, wait: Duration, ask: impl Fn(&Path) + Send + Sync + 'static) -> Result<(), Refusal> {
+    let away: Vec<PathBuf> = paths.filter(|p| !elsewhere(p) && lead_away(p)).cloned().collect();
+    let answers = crate::dircache::ask_all(&away, wait, ask);
+    if answers.contains(&None) { Err(NOT_ANSWERING) } else { Ok(()) }
 }
 
 /// What trees thinks of a call, apart from what's in its window.
@@ -358,10 +364,17 @@ fn judge(c: &Call) -> Verdict {
     };
     let command = c.command.as_str();
     let deletes = matches!(command, "recycle" | "delete_forever");
-    let far = from.iter().chain(&to).any(|p| elsewhere(p));
+    // Only looking at a path on another computer already sends the user's sign-in
+    // there. So nothing may, before the yes, nor follow a link that leads there.
+    let mut far = from.iter().chain(&to).any(|p| elsewhere(p));
+    if !far {
+        if let Err(r) = all_answer(from.iter().chain(&to), WAITS, |d| d.metadata().is_ok()) {
+            return Verdict::Refuse(r);
+        }
+        far = from.iter().chain(&to).any(|p| lead_away(p));
+    }
     let mut why: Vec<String> = Vec::new();
     if far {
-        // Nothing may look at these paths before the yes.
         if c.dry_run {
             return Verdict::Refuse(Refusal::new("no_dry_run", "No dry run for files on other computers."));
         }
@@ -369,13 +382,8 @@ fn judge(c: &Call) -> Verdict {
         if deletes {
             why.push(count(from.len()));
         }
-    } else {
-        if let Err(r) = all_answer(from.iter().chain(&to), WAITS, |d| d.metadata().is_ok()) {
-            return Verdict::Refuse(r);
-        }
-        if deletes {
-            why.push(what_goes(&from));
-        }
+    } else if deletes {
+        why.push(what_goes(&from));
     }
     if !far && on_files(c) && command != "open" {
         // Every path this makes or takes away.
@@ -512,9 +520,7 @@ impl Host for Hands<'_> {
                     return Verdict::Ask(Some(note_changes(&mut self.0.agent.seen, c.id, n, text)));
                 }
                 let from = call_paths(c).map(|p| p.0).unwrap_or_default();
-                // Not on other computers: nothing looks there before the yes.
-                let now = if from.iter().any(|p| elsewhere(p)) { 0 } else { fingerprint(&from) };
-                Verdict::Ask(Some(note_changes(&mut self.0.agent.seen, c.id, now, text)))
+                Verdict::Ask(Some(note_changes(&mut self.0.agent.seen, c.id, fingerprint(&from), text)))
             }
             v => v,
         }
@@ -534,7 +540,7 @@ impl Hands<'_> {
                 None => Verdict::Refuse(Refusal::new("nothing_to_undo", "There is nothing to undo.")),
             };
         }
-        if c.command == "open_shelf" && self.0.shelf_named(c.text("shelf").unwrap_or_default()).is_some_and(|s| s.any_path(elsewhere)) {
+        if c.command == "open_shelf" && self.0.shelf_named(c.text("shelf").unwrap_or_default()).is_some_and(|s| any_lead_away(&s.folders.iter().chain(&s.files).cloned().collect::<Vec<_>>(), WAITS.0)) {
             return Verdict::Ask(Some("Something on this shelf is on another computer. Opening it sends your Windows sign-in there.".into()));
         }
         judge(c)
@@ -545,6 +551,7 @@ impl Hands<'_> {
         let (paths, to) = call_paths(c)?;
         // Those on other computers weren't looked at before the yes.
         all_answer(paths.iter().chain(&to), WAITS, |d| d.metadata().is_ok())?;
+        links_answer(paths.iter().chain(&to), WAITS.1, |p| drop(p.metadata()))?;
         let first = paths.first().or(to.as_ref()).cloned();
         let there = |p: &PathBuf| if p.symlink_metadata().is_ok() { Ok(()) } else { Err(GONE) };
         let folder = |p: &PathBuf| if p.is_dir() { Ok(()) } else { Err(Refusal::new("not_a_folder", "There is no folder at that path.")) };
@@ -1344,7 +1351,7 @@ mod tests {
         let code = include_str!("agent.rs").replace("\r\n", "\n");
         for (f, end) in [("\nfn judge(", "\n}\n"), ("\n    fn act(", "\n    }\n")] {
             let body = code.split(f).nth(1).unwrap().split(end).next().unwrap();
-            let first = ["all_answer(", "really(", "holds_system(", "what_goes(", ".is_dir()", "symlink_metadata()"].into_iter().min_by_key(|w| body.find(w).unwrap_or(usize::MAX));
+            let first = ["all_answer(", "lead_away(", "links_answer(", "really(", "holds_system(", "what_goes(", ".is_dir()", "symlink_metadata()"].into_iter().min_by_key(|w| body.find(w).unwrap_or(usize::MAX));
             assert_eq!(first, Some("all_answer("), "{f}");
         }
     }
@@ -1377,6 +1384,35 @@ mod tests {
         }
         assert_eq!(judge(&call("new_folder", json!({"folder": r"C:\zz-trees-test\new"}), false)), Verdict::Allow);
         assert_eq!(judge(&call("go_to", json!({"folder": "This PC"}), false)), Verdict::Allow);
+    }
+
+    /// Asked about like a path that names the other computer, and quickly:
+    /// nothing went there.
+    #[test]
+    #[cfg(windows)]
+    fn a_link_to_another_computer_is_asked_about_first() {
+        let Some(d) = crate::links::tests::links("agent") else { return };
+        let p = |n: &str| d.join(n).display().to_string();
+        let t = std::time::Instant::now();
+        for (c, args) in [
+            ("go_to", json!({"folder": p("away")})), ("go_to", json!({"folder": p(r"real\up\x")})), ("open_tab", json!({"folder": p("twice")})),
+            ("new_folder", json!({"folder": p(r"away\new")})), ("recycle", json!({"paths": [p(r"away\a")]})), ("copy_to", json!({"paths": [p("real")], "folder": p("away")})),
+        ] {
+            let Verdict::Ask(Some(why)) = judge(&call(c, args.clone(), false)) else { panic!("{c} {args}") };
+            assert!(why.contains("sends your Windows sign-in there"), "{why}");
+            assert!(matches!(judge(&call(c, args, true)), Verdict::Refuse(_)));
+        }
+        assert_eq!(judge(&call("go_to", json!({"folder": p("here")}), false)), Verdict::Allow);
+        assert!(fingerprint(&[d.join("here")]) != 0 && fingerprint(&[d.join("here"), d.join("twice")]) == 0);
+        // After the yes: one that's off is waited for a little, and only those are asked.
+        let asks = |names: &[&str], wait, takes| links_answer(names.iter().map(|n| d.join(n)).collect::<Vec<_>>().iter(), Duration::from_secs(wait), move |p| {
+            assert!(!p.ends_with("here"), "on this PC");
+            std::thread::sleep(Duration::from_secs(takes));
+        });
+        assert_eq!(asks(&["here", "away"], 1, 60).unwrap_err().code, "not_answering");
+        assert!(asks(&["here", "away"], 30, 0).is_ok() && asks(&["here"], 0, 60).is_ok());
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
