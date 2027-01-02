@@ -59,6 +59,13 @@ pub struct Thumbs {
     pub ffmpeg: Option<PathBuf>,
 }
 
+/// A worker always answers, also for a file it crashes on: else that one is
+/// never asked for again, and there's a worker less for all the others.
+fn answer(key: Key, work: impl FnOnce() -> (Option<ColorImage>, Option<f64>)) -> Done {
+    let (image, duration) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
+    Done { key, image, duration }
+}
+
 /// How long to wait before try number `tries + 1` after `tries` failures;
 /// None = stop trying (keep the drawn icon for the session).
 pub fn retry_after(tries: u32) -> Option<Duration> {
@@ -96,11 +103,14 @@ impl Thumbs {
                                 items = q.cv.wait(items).unwrap();
                             }
                         };
-                        // Reading an online-only file would download it.
-                        let cloud = crate::cloud::online_only(&req.key.path);
-                        let image = make(&req, ff.as_deref(), cloud);
-                        let duration = if req.kind == Kind::Video && !cloud { crate::shell::media_duration(&req.key.path) } else { None };
-                        if tx.send(Done { key: req.key, image, duration }).is_err() {
+                        let done = answer(req.key.clone(), || {
+                            // Reading an online-only file would download it.
+                            let cloud = crate::cloud::online_only(&req.key.path);
+                            let image = make(&req, ff.as_deref(), cloud);
+                            let duration = if req.kind == Kind::Video && !cloud { crate::shell::media_duration(&req.key.path) } else { None };
+                            (image, duration)
+                        });
+                        if tx.send(done).is_err() {
                             return;
                         }
                         ctx.request_repaint();
@@ -229,6 +239,14 @@ mod tests {
         assert!(make(&req, None, crate::cloud::online_only(&p)).is_some());
         assert!(load_preview_image(&p, 100).is_some());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_worker_that_crashes_still_answers() {
+        let key = super::Key { path: "a.png".into(), modified: None, cloud: false };
+        let done = super::answer(key.clone(), || panic!("for the test"));
+        assert!(done.key == key && done.image.is_none() && done.duration.is_none());
+        assert_eq!(super::answer(key, || (None, Some(3.0))).duration, Some(3.0));
     }
 
     #[test]

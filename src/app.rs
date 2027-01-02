@@ -272,7 +272,10 @@ pub struct App {
     pub search_due: Option<f64>,
     /// The selected picture: None until it's read, Some(None) if it couldn't be.
     pub image_preview: Option<(PathBuf, Option<Option<egui::TextureHandle>>)>,
-    pub text_preview: Option<(PathBuf, String)>,
+    /// None: still being read.
+    pub text_preview: Option<(PathBuf, Option<String>)>,
+    pub text_tx: Sender<(PathBuf, String)>,
+    pub text_rx: Receiver<(PathBuf, String)>,
     /// Boxed so its address is stable for mpv's repaint callbacks.
     pub repaint: Box<egui::Context>,
     settings_dirty: Option<f64>,
@@ -406,6 +409,7 @@ impl App {
         let (probe_tx, probe_rx) = channel();
         let (size_tx, size_rx) = channel();
         let (img_tx, img_rx) = channel();
+        let (text_tx, text_rx) = channel();
         let agent = agent::AgentUi::new(&cc.egui_ctx, &settings);
         let mut app = App {
             agent,
@@ -458,6 +462,8 @@ impl App {
             search_due: None,
             image_preview: None,
             text_preview: None,
+            text_tx,
+            text_rx,
             repaint,
             settings_dirty: None,
             scrub: shell::scrub_exe(),
@@ -3012,7 +3018,7 @@ mod close_tests {
             let code = code.replace("\r\n", "\n");
             let code = code.split("#[cfg(test)]\nmod ").next().unwrap();
             for (i, line) in code.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
-                let asks = [".is_dir()", ".is_file()", ".exists()", "metadata(", "canonicalize(", "read_dir("].iter().any(|q| line.contains(q));
+                let asks = [".is_dir()", ".is_file()", ".exists()", "metadata(", "canonicalize(", "read_dir(", "read_link(", "File::open(", "OpenOptions", "fs::read", "fs::write("].iter().any(|q| line.contains(q));
                 assert!(!asks || line.contains("m.is_dir()") || line.contains("// on a thread"), "{name}:{}: {}", i + 1, line.trim());
             }
         }

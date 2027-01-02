@@ -87,10 +87,14 @@ pub fn still_folders(paths: &[PathBuf], wait: Duration, gone: impl Fn(&Path) -> 
 pub fn surely_gone(p: &Path) -> bool {
     match std::fs::metadata(p) {
         Ok(m) => !m.is_dir(),
-        // Rust says "not found" for a computer that's off, too.
-        Err(e) if cfg!(windows) => matches!(e.raw_os_error(), Some(2 | 3)),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Err(e) => says_gone(&e),
     }
+}
+
+/// On this hangs whether a saved tab is thrown away.
+fn says_gone(e: &std::io::Error) -> bool {
+    // Rust says "not found" for a computer that's off, too.
+    if cfg!(windows) { matches!(e.raw_os_error(), Some(2 | 3)) } else { e.kind() == std::io::ErrorKind::NotFound }
 }
 
 #[derive(Clone, Copy)]
@@ -186,6 +190,28 @@ impl DirCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only "no such file" and "no such folder" are. A computer that's off, a
+    /// wrong password, a locked or sleeping drive: the tab stays.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_disk_that_says_so_means_gone() {
+        for (code, gone) in [(2, true), (3, true), (5, false), (21, false), (32, false), (51, false), (53, false), (59, false), (64, false), (67, false), (121, false), (1219, false), (1231, false), (1326, false)] {
+            assert_eq!(says_gone(&std::io::Error::from_raw_os_error(code)), gone, "{code}");
+        }
+        assert!(!says_gone(&std::io::ErrorKind::NotFound.into()), "without a number nobody said so");
+        // Windows answers 123 here: no such name can be.
+        assert!(!surely_gone(&std::env::temp_dir().join("a?b")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_disk_that_says_so_means_gone() {
+        use std::io::ErrorKind::*;
+        for (kind, gone) in [(NotFound, true), (PermissionDenied, false), (TimedOut, false), (HostUnreachable, false), (StaleNetworkFileHandle, false)] {
+            assert_eq!(says_gone(&kind.into()), gone, "{kind:?}");
+        }
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn wait_for(f: impl Fn() -> bool) {
@@ -239,6 +265,16 @@ mod tests {
         assert_eq!(still_folders(&paths[..1], Duration::from_secs(60), ask), [true]);
         assert!(t.elapsed() < Duration::from_secs(20));
         assert_eq!(WAIT, Duration::from_millis(500));
+    }
+
+    /// Answers that come in one after the other don't start the time again.
+    #[test]
+    fn each_answer_doesnt_start_the_wait_again() {
+        let all: Vec<(PathBuf, Duration)> = ["1", "2", "3", "60"].map(|s| (s.into(), Duration::from_secs(4))).into();
+        let t = Instant::now();
+        let got = ask_each(&all, |p| std::thread::sleep(Duration::from_secs(p.to_str().unwrap().parse().unwrap())));
+        assert_eq!(got, [Some(()), Some(()), Some(()), None]);
+        assert!(t.elapsed() < Duration::from_secs(6), "4 s, not 3 + 4: {:?}", t.elapsed());
     }
 
     #[test]

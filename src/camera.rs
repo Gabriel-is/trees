@@ -269,6 +269,20 @@ pub mod tests {
         assert_eq!(left_out(b"", Some(&long), None), ["a very long text in its camera details"]);
         // One that's never taken over isn't missed.
         assert!(left_out(b"", Some(&with(0x0100, 4001)), None).is_empty());
+        // The same below, where a person's own comment and the place are.
+        for (list, tag) in [(TAKEN_AT, 0x9286), (PLACE_AT, 0x001B)] {
+            let with = |n: usize| {
+                let mut out = b"II*\0\0\0\0\0".to_vec();
+                t.put(&mut out, vec![(tag, 7, n as u32, vec![b'x'; n].into())]);
+                let first = (out.len() as u32).to_le_bytes();
+                out[4..8].copy_from_slice(&first);
+                t.put(&mut out, vec![(0x010F, 2, 6, b"Maker\0"[..].into()), (list, 4, 1, 8u32.to_le_bytes().to_vec().into())]);
+                out
+            };
+            assert_eq!(read(&keep(&with(4000)).unwrap()), read(&with(4000)));
+            assert_eq!(read(&keep(&with(4001)).unwrap()), [(0x010F, b"Maker\0".to_vec())], "{tag:x}");
+            assert_eq!(left_out(b"", Some(&with(4001)), None), ["a very long text in its camera details"], "{tag:x}");
+        }
     }
 
     #[test]

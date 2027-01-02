@@ -904,6 +904,11 @@ impl App {
 
     pub fn preview_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let th = self.theme;
+        while let Ok((p, text)) = self.text_rx.try_recv() {
+            if let Some((_, t)) = self.text_preview.as_mut().filter(|(at, _)| *at == p) {
+                *t = Some(text);
+            }
+        }
         while let Ok((p, img)) = self.img_rx.try_recv() {
             if self.image_preview.as_ref().is_some_and(|(q, _)| q == &p) {
                 let tex = img.map(|i| ctx.load_texture(format!("preview:{}", p.display()), i, egui::TextureOptions::LINEAR));
@@ -1109,10 +1114,16 @@ impl App {
             }
             _ if !e.is_dir && is_text(e) => {
                 if here && self.text_preview.as_ref().is_none_or(|(p, _)| p != &e.path) {
-                    let text = read_head(&e.path, 48 * 1024);
-                    self.text_preview = Some((e.path.clone(), text));
+                    let (p, tx, c) = (e.path.clone(), self.text_tx.clone(), ctx.clone());
+                    let read = move || {
+                        let text = read_head(&p, 48 * 1024);
+                        let _ = tx.send((p, text));
+                        c.request_repaint();
+                    };
+                    // No thread for it: asked again at the next frame.
+                    self.text_preview = crate::saver::start("trees-text-preview", read).then(|| (e.path.clone(), None));
                 }
-                let text = self.text_preview.as_ref().filter(|(p, _)| p == &e.path).map(|(_, t)| t.clone()).unwrap_or_default();
+                let text = self.text_preview.as_ref().filter(|(p, _)| p == &e.path).and_then(|(_, t)| t.clone()).unwrap_or_else(|| "Reading…".into());
                 egui::Frame::new().fill(th.card).corner_radius(8).inner_margin(10).show(ui, |ui| {
                     ui.set_width(w - 20.0);
                     egui::ScrollArea::both().max_height(360.0).id_salt("text-preview").show(ui, |ui| {
@@ -1540,7 +1551,7 @@ fn is_text(e: &Entry) -> bool {
 fn read_head(p: &Path, max: usize) -> String {
     use std::io::Read;
     let mut buf = vec![0u8; max];
-    let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+    let Ok(n) = std::fs::File::open(p).and_then(|mut f| f.read(&mut buf)) else { return "(couldn't be read)".into() }; // on a thread
     buf.truncate(n);
     if buf.iter().take(4096).filter(|b| **b == 0).count() > 2 {
         return "(binary file)".into();

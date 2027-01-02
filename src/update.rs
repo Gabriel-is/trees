@@ -333,6 +333,15 @@ fn update_state(f: impl FnOnce(&mut State)) {
 
 static LOOKING: AtomicBool = AtomicBool::new(false);
 
+/// Ends the look however it ends: done, crashed, or never started.
+struct Looked;
+
+impl Drop for Looked {
+    fn drop(&mut self) {
+        LOOKING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Starts the automatic check when it's time. When the last one was is read
 /// from a file, so on a thread: the window asks every minute.
 pub fn check_if_due(newest: bool, download: bool, ctx: eframe::egui::Context) {
@@ -341,16 +350,15 @@ pub fn check_if_due(newest: bool, download: bool, ctx: eframe::egui::Context) {
     if LOOKING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let looked = Looked;
     let look = move || {
+        let _looked = looked;
         if check_due(unix_now(), load_saved().last_check, CHECKED.load(Ordering::SeqCst)) {
             CHECKED.store(true, Ordering::SeqCst);
             start_check(newest, download, false, ctx);
         }
-        LOOKING.store(false, Ordering::SeqCst);
     };
-    if !crate::saver::start("trees-update-due", look) {
-        LOOKING.store(false, Ordering::SeqCst); // again in a minute
-    }
+    crate::saver::start("trees-update-due", look); // not started: again in a minute
 }
 
 /// Check now (and download when `download` and this copy can install).
@@ -689,6 +697,10 @@ mod tests {
         crate::saver::tests::NO_THREADS.set(true);
         check_if_due(false, false, ctx());
         assert!(!LOOKING.load(Ordering::SeqCst), "never looked at again");
+        LOOKING.store(true, Ordering::SeqCst);
+        let looked = Looked;
+        assert!(std::thread::spawn(move || { let _looked = looked; panic!("for the test") }).join().is_err());
+        assert!(!LOOKING.load(Ordering::SeqCst), "never looked at again after a crash");
         for manual in [false, true] {
             start_check(false, false, manual, ctx());
             let s = state();
