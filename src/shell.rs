@@ -641,6 +641,18 @@ impl Sizes {
     }
 }
 
+/// Every drive letter there is, also those that aren't in `drives`: one made
+/// with subst, or a card reader without a card.
+pub fn letters() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let there = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        (0..26u8).filter(|i| there & (1 << i) != 0).map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char))).collect()
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 /// Drives worth showing: fixed and removable disks with a size, and network
 /// drives; on Linux only real mounts (not /boot, snaps or system bind mounts).
 pub fn drives() -> Vec<Drive> {
@@ -1508,6 +1520,7 @@ mod drive_tests {
     fn every_network_letter_is_listed() {
         use windows::Win32::Storage::FileSystem::GetDriveTypeW;
         let listed = drives();
+        assert!(listed.iter().filter(|d| d.mount.as_os_str().len() == 3).all(|d| letters().contains(&d.mount)), "{:?}", letters());
         for c in b'A'..=b'Z' {
             let root = format!("{}:\\", c as char);
             if unsafe { GetDriveTypeW(&windows::core::HSTRING::from(&root)) } == 4 {

@@ -1684,6 +1684,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_text_preview_says_when_there_is_none() {
+        let d = std::env::temp_dir().join(format!("trees-readhead-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "hello").unwrap();
+        std::fs::write(d.join("b.txt"), [0u8; 9]).unwrap();
+        let read = |n: &str, max| read_head(&d.join(n), max);
+        assert_eq!((read("a.txt", 9).as_str(), read("a.txt", 2).as_str()), ("hello", "he\n…"));
+        assert_eq!((read("b.txt", 9).as_str(), read("gone.txt", 9).as_str()), ("(binary file)", "(couldn't be read)"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn a_picture_that_cant_be_shown_says_so() {
         let ctx = egui::Context::default();
         let said = |looked: bool| {

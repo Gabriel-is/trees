@@ -87,8 +87,20 @@ pub fn still_folders(paths: &[PathBuf], wait: Duration, gone: impl Fn(&Path) -> 
 pub fn surely_gone(p: &Path) -> bool {
     match std::fs::metadata(p) {
         Ok(m) => !m.is_dir(),
-        Err(e) => says_gone(&e),
+        // Windows says the same where the whole drive is missing: that one was
+        // unplugged, and the folder may well be on it.
+        Err(e) => says_gone(&e) && drive_there(p),
     }
+}
+
+/// The drive that `p` is on answers.
+fn drive_there(p: &Path) -> bool {
+    p.ancestors().last().is_some_and(|drive| std::fs::metadata(drive).is_ok())
+}
+
+/// `e`, from reading `p`, or that the whole drive isn't there.
+pub fn or_no_drive(p: &Path, e: std::io::Error) -> std::io::Error {
+    if says_gone(&e) && !drive_there(p) { std::io::ErrorKind::NotConnected.into() } else { e }
 }
 
 /// On this hangs whether a saved tab is thrown away.
@@ -102,6 +114,18 @@ struct Slot {
     seen: Option<Seen>,
     checked: Option<Instant>,
     pending: bool,
+}
+
+/// Ends the wait for an answer however the look ends.
+struct Asked(Arc<Mutex<HashMap<PathBuf, Slot>>>, PathBuf);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.1).filter(|s| s.pending) {
+            // It crashed: nobody knows, until the next look.
+            *s = Slot { seen: None, checked: Some(Instant::now()), pending: false };
+        }
+    }
 }
 
 type Check = Arc<dyn Fn(&Path) -> Seen + Send + Sync>;
@@ -168,6 +192,7 @@ impl DirCache {
         let key = p.clone();
         let (slots, check, wake) = (self.slots.clone(), self.check.clone(), self.wake.clone());
         let run = move || {
+            let _asked = Asked(slots.clone(), p.clone());
             let now = check(&p);
             let mut map = slots.lock().unwrap_or_else(|e| e.into_inner());
             let s = map.entry(p).or_insert(Slot { seen: None, checked: None, pending: false });
@@ -204,6 +229,19 @@ mod tests {
         assert!(!surely_gone(&std::env::temp_dir().join("a?b")));
     }
 
+    /// Windows answers 3 for a letter that no drive has, as for a folder that's gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_that_was_unplugged_keeps_its_tabs() {
+        let none = ('A'..='Z').map(|c| PathBuf::from(format!(r"{c}:\"))).find(|d| std::fs::metadata(d).is_err_and(|e| e.raw_os_error() == Some(3))).expect("a free letter");
+        for p in [none.clone(), none.join("films"), none.join(r"films\2026")] {
+            assert_eq!(std::fs::metadata(&p).unwrap_err().raw_os_error(), Some(3));
+            assert!(!surely_gone(&p), "{}", p.display());
+            let says = crate::tab::read_listing(&p, Default::default(), None).err().map(|e| crate::tab::friendly_io(&e)).unwrap();
+            assert!(says.contains("Plug it in"), "{says}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_a_disk_that_says_so_means_gone() {
@@ -211,6 +249,8 @@ mod tests {
         for (kind, gone) in [(NotFound, true), (PermissionDenied, false), (TimedOut, false), (HostUnreachable, false), (StaleNetworkFileHandle, false)] {
             assert_eq!(says_gone(&kind.into()), gone, "{kind:?}");
         }
+        // "Not a folder", which isn't "not there".
+        assert!(Path::new("/etc/hosts").is_file() && !surely_gone(Path::new("/etc/hosts/x")));
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -306,6 +346,29 @@ mod tests {
         assert!(!c.gone(&f), "a file isn't a folder, but it's there");
         std::fs::remove_file(&f).unwrap();
         assert!(!c.gone(Path::new("never asked about")));
+    }
+
+    /// A look that crashed is over, and another comes.
+    #[test]
+    fn a_crashed_look_doesnt_stand_for_an_answer() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        let look = move |_: &Path| match n.fetch_add(1, Ordering::SeqCst) {
+            0 => Seen::Missing,
+            1 => panic!("for the test"),
+            _ => Seen::Folder,
+        };
+        // An answer lasts for the whole test, except where it's called old.
+        let c = DirCache::with_check(look, || {}, Duration::from_secs(3600));
+        let p = Path::new("x");
+        wait_for(|| c.known(p) == Some(false));
+        assert!(c.gone(p));
+        c.invalidate();
+        c.known(p);
+        wait_for(|| calls.load(Ordering::SeqCst) == 2 && !c.slots.lock().unwrap()[p].pending);
+        assert!(!c.gone(p) && c.known(p).is_none(), "nobody knows");
+        c.invalidate();
+        wait_for(|| c.known(p) == Some(true));
     }
 
     #[test]
