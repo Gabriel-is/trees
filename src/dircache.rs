@@ -24,7 +24,7 @@ pub enum Seen {
     Folder,
 }
 
-fn look(p: &Path) -> Seen {
+pub fn look(p: &Path) -> Seen {
     match std::fs::metadata(p) {
         Ok(m) if m.is_dir() => Seen::Folder,
         Ok(_) => Seen::File,
@@ -39,17 +39,24 @@ pub const WAIT: Duration = Duration::from_millis(500);
 /// `wait` for the answers altogether. None: no answer yet. Windows takes 20 s
 /// and more to say that another computer isn't there.
 pub fn ask_all<T: Send + 'static>(paths: &[PathBuf], wait: Duration, ask: impl Fn(&Path) -> T + Send + Sync + 'static) -> Vec<Option<T>> {
+    ask_each(&paths.iter().map(|p| (p.clone(), wait)).collect::<Vec<_>>(), ask)
+}
+
+/// The same with a time for each: no longer altogether than the longest.
+pub fn ask_each<T: Send + 'static>(paths: &[(PathBuf, Duration)], ask: impl Fn(&Path) -> T + Send + Sync + 'static) -> Vec<Option<T>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let ask = Arc::new(ask);
-    for (i, p) in paths.iter().cloned().enumerate() {
+    for (i, (p, _)) in paths.iter().cloned().enumerate() {
         let (tx, ask) = (tx.clone(), ask.clone());
         // No thread: it stays without an answer.
         let _ = std::thread::Builder::new().name("disk-question".into()).spawn(move || tx.send((i, ask(&p))));
     }
     drop(tx);
-    let until = Instant::now() + wait;
+    let began = Instant::now();
     let mut out: Vec<Option<T>> = paths.iter().map(|_| None).collect();
-    while let Ok((i, a)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+    // The longest time of those still without an answer.
+    while let Some(wait) = paths.iter().zip(&out).filter(|(_, a)| a.is_none()).map(|(p, _)| p.1).max() {
+        let Ok((i, a)) = rx.recv_timeout(wait.saturating_sub(began.elapsed())) else { break };
         out[i] = Some(a);
     }
     out
@@ -66,7 +73,7 @@ pub fn folder_soon(p: &Path) -> bool {
     as_folder(p, soon(p))
 }
 
-fn as_folder(p: &Path, seen: Option<Seen>) -> bool {
+pub fn as_folder(p: &Path, seen: Option<Seen>) -> bool {
     seen.map_or_else(|| p.extension().is_none(), |s| s == Seen::Folder)
 }
 
@@ -212,12 +219,21 @@ mod tests {
             if p.to_string_lossy().starts_with("off") {
                 std::thread::sleep(Duration::from_secs(60));
             }
+            if p.ends_with("slow") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
             p.ends_with("gone")
         };
         let t = Instant::now();
         assert_eq!(ask_all(&paths, Duration::from_secs(2), ask), [Some(false), None, Some(true), None]);
         assert_eq!(still_folders(&paths, Duration::from_secs(2), ask), [true, true, false, true]);
         assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        // Who answered doesn't keep the others' time.
+        let t = Instant::now();
+        assert_eq!(ask_each(&[("here".into(), Duration::from_secs(60)), ("off".into(), Duration::from_secs(1))], ask), [Some(false), None]);
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        // One that gives up sooner doesn't take a slow one's time.
+        assert_eq!(ask_each(&[("off".into(), Duration::from_secs(1)), ("slow".into(), Duration::from_secs(50))], ask), [None, Some(false)]);
         // All there: no waiting at all.
         let t = Instant::now();
         assert_eq!(still_folders(&paths[..1], Duration::from_secs(60), ask), [true]);

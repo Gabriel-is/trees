@@ -193,7 +193,10 @@ fn plain(p: &str) -> Option<PathBuf> {
     (path.is_absolute() && !odd && !colon).then_some(path)
 }
 
-/// On another computer: only looking at it already sends the user's sign-in there.
+/// A path that names another computer: only looking at it already sends the
+/// user's sign-in there, and the agent chose which computer. A drive letter
+/// isn't one, wherever it leads: the person connected it, and Windows signs in
+/// there by itself. Changing files on it still asks (`judge`).
 fn elsewhere(p: &Path) -> bool {
     p.to_string_lossy().replace('/', "\\").starts_with(r"\\")
 }
@@ -324,20 +327,20 @@ fn on_files(c: &Call) -> bool {
     matches!(c.command.as_str(), "new_folder" | "rename" | "copy_to" | "move_to" | "recycle" | "delete_forever" | "open" | "picture_save_copy") || (c.command == "undo" && c.text("what") == Some("files"))
 }
 
-/// How long a call waits for a drive of this PC, and for another computer. A
-/// disk here can be starting up, or the PC busy: that's no reason to refuse.
+/// How long a call waits for a drive of this PC, and for another computer; for
+/// both at once, not one after the other. A disk here can be starting up, or the
+/// PC busy: that's no reason to refuse.
 const WAITS: (Duration, Duration) = (Duration::from_secs(10), crate::dircache::WAIT);
 
 /// Each drive or shared folder these are on is there and answers soon. Calls
 /// run on the window's thread, one after the other: one that waits for a
 /// computer that's off holds up the window and every other call.
-fn all_answer<'a>(paths: impl Iterator<Item = &'a PathBuf>, waits: (Duration, Duration), there: impl Fn(&Path) -> bool + Clone + Send + Sync + 'static) -> Result<(), Refusal> {
+fn all_answer<'a>(paths: impl Iterator<Item = &'a PathBuf>, waits: (Duration, Duration), there: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Result<(), Refusal> {
     let mut drives: Vec<PathBuf> = paths.filter_map(|p| p.ancestors().last()).map(Path::to_path_buf).collect();
     drives.sort();
     drives.dedup();
-    let (here, away): (Vec<_>, Vec<_>) = drives.into_iter().partition(|d| crate::shell::in_this_pc(d));
-    let mut answers = crate::dircache::ask_all(&here, waits.0, there.clone());
-    answers.extend(crate::dircache::ask_all(&away, waits.1, there));
+    let drives: Vec<_> = drives.into_iter().map(|d| if crate::shell::in_this_pc(&d) { (d, waits.0) } else { (d, waits.1) }).collect();
+    let answers = crate::dircache::ask_each(&drives, there);
     if answers.contains(&Some(false)) {
         return Err(Refusal::new("no_drive", "That drive isn't there."));
     }
@@ -1319,20 +1322,28 @@ mod tests {
         ] {
             assert_eq!(code(&paths).as_deref(), want, "{paths:?}");
         }
+        // Off Windows every path is on "/": this only says that it's asked at all.
         assert_eq!(code(&on(&["/a", "/b"])), None);
         #[cfg(windows)]
         {
+            // Both kinds at once: 8 s, not 16.
+            let t = std::time::Instant::now();
+            let wait = Duration::from_secs(8);
+            assert!(all_answer(on(&[r"Q:\a", r"\\off\share\a"]).iter(), (wait, wait), |_| { std::thread::sleep(Duration::from_secs(60)); true }).is_err());
+            assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+            // A drive letter isn't a computer the agent chose.
+            assert!(elsewhere(Path::new(r"\\here\share\a")) && elsewhere(Path::new("//here/share")) && !elsewhere(Path::new(r"Y:\a")));
             use crate::shell::{drives, in_this_pc};
             assert!(in_this_pc(Path::new(r"C:\")) && !in_this_pc(Path::new(r"\\here\share\")));
             // Says something on a PC that has network drives.
             assert!(drives().iter().filter(|d| d.share.is_some()).all(|d| !in_this_pc(&d.mount)));
         }
-        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(40), "{:?}", t.elapsed());
         assert_eq!(WAITS, (Duration::from_secs(10), Duration::from_millis(500)));
         // Both before anything else looks at the paths.
         let code = include_str!("agent.rs").replace("\r\n", "\n");
-        for f in ["\nfn judge(", "    fn act("] {
-            let body = code.split(f).nth(1).unwrap();
+        for (f, end) in [("\nfn judge(", "\n}\n"), ("\n    fn act(", "\n    }\n")] {
+            let body = code.split(f).nth(1).unwrap().split(end).next().unwrap();
             let first = ["all_answer(", "really(", "holds_system(", "what_goes(", ".is_dir()", "symlink_metadata()"].into_iter().min_by_key(|w| body.find(w).unwrap_or(usize::MAX));
             assert_eq!(first, Some("all_answer("), "{f}");
         }

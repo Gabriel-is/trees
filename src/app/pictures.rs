@@ -669,7 +669,7 @@ impl App {
             if p.path == path && p.error.is_none() {
                 return true;
             }
-            if p.unsaved() || p.saving.is_some() {
+            if p.holds() {
                 p.leaving = Some(Leave::Open(path));
                 return false;
             }

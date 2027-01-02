@@ -654,7 +654,16 @@ impl App {
     /// Asks the disk only when nothing here tells, and doesn't wait for it long.
     /// A tab reads its folder on a thread, and shows what went wrong.
     fn is_folder(&self, p: &Path) -> bool {
-        known_folder(p, self.settings.pinned.iter().chain(&self.settings.recent), &self.tab_ref().entries, crate::dircache::folder_soon)
+        self.known_folder(p).unwrap_or_else(|| crate::dircache::folder_soon(p))
+    }
+
+    fn known_folder(&self, p: &Path) -> Option<bool> {
+        known_folder(p, self.settings.pinned.iter().chain(&self.settings.recent), &self.tab_ref().entries)
+    }
+
+    /// Those of `paths` that are folders. Asks about all the others at once.
+    fn only_folders(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        only_folders(paths, |p| self.known_folder(p), |ask| crate::dircache::ask_all(ask, crate::dircache::WAIT, crate::dircache::look))
     }
 
     /// Open trees' own menu for `paths` at the mouse.
@@ -1861,9 +1870,14 @@ impl App {
                 if go {
                     let cur = self.target_dir().unwrap_or_default();
                     let p = entries::resolve_typed_path(&typed, &cur);
-                    if self.is_folder(&p) {
+                    use crate::dircache::{as_folder, soon, Seen};
+                    let seen = match self.known_folder(&p) {
+                        Some(true) => Some(Seen::Folder),
+                        _ => soon(&p),
+                    };
+                    if as_folder(&p, seen) {
                         self.actions.push(Action::Open(p));
-                    } else if crate::dircache::soon(&p) == Some(crate::dircache::Seen::Missing) {
+                    } else if seen == Some(Seen::Missing) {
                         self.toast(format!("Windows can't find '{typed}'."));
                     } else {
                         self.actions.push(Action::Reveal(p));
@@ -1993,7 +2007,7 @@ impl App {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                 let _ = r;
                 if let Some(p) = resp.dnd_release_payload::<crate::browser::DragFiles>() {
-                    let pins: Vec<Action> = p.0.iter().filter(|f| self.is_folder(f)).cloned().map(Action::Pin).collect();
+                    let pins: Vec<Action> = self.only_folders(&p.0).into_iter().map(Action::Pin).collect();
                     self.actions.extend(pins);
                 }
             }
@@ -2141,7 +2155,7 @@ impl App {
                 }
             }
             if let Some(p) = r.dnd_release_payload::<crate::browser::DragFiles>() {
-                let dirs: Vec<PathBuf> = p.0.iter().filter(|f| self.is_folder(f)).cloned().collect();
+                let dirs = self.only_folders(&p.0);
                 self.group_add(gi, &dirs);
             }
             let here = self.current_dir();
@@ -2931,13 +2945,21 @@ fn folder_by_itself(p: &Path) -> bool {
     p.has_root() && p.parent().is_none()
 }
 
-/// Whether `p` is a folder. Only asks when it isn't on screen or saved as one.
-/// A search lists a link to a folder as a link, so that one is asked about.
-fn known_folder<'a>(p: &Path, mut saved: impl Iterator<Item = &'a PathBuf>, entries: &[Entry], ask: impl FnOnce(&Path) -> bool) -> bool {
+/// Whether `p` is a folder, if it's on screen or saved as one. None: ask the
+/// disk. A search lists a link to a folder as a link, so that one is asked about.
+fn known_folder<'a>(p: &Path, mut saved: impl Iterator<Item = &'a PathBuf>, entries: &[Entry]) -> Option<bool> {
     if let Some(e) = entries.iter().find(|e| e.path == p).filter(|e| e.is_dir || !e.is_link) {
-        return e.is_dir;
+        return Some(e.is_dir);
     }
-    folder_by_itself(p) || saved.any(|f| f == p) || ask(p)
+    (folder_by_itself(p) || saved.any(|f| f == p)).then_some(true)
+}
+
+/// See `App::only_folders`. `ask` gets everything that isn't known, once.
+fn only_folders(paths: &[PathBuf], known: impl Fn(&Path) -> Option<bool>, ask: impl FnOnce(&[PathBuf]) -> Vec<Option<crate::dircache::Seen>>) -> Vec<PathBuf> {
+    let unknown: Vec<PathBuf> = paths.iter().filter(|p| known(p).is_none()).cloned().collect();
+    let seen = if unknown.is_empty() { Vec::new() } else { ask(&unknown) };
+    let mut seen = seen.into_iter();
+    paths.iter().filter(|p| known(p).unwrap_or_else(|| crate::dircache::as_folder(p, seen.next().flatten()))).cloned().collect()
 }
 
 #[cfg(test)]
@@ -2958,16 +2980,20 @@ mod close_tests {
         (link.is_link, link.is_dir) = (true, false);
         std::fs::remove_dir_all(&d).unwrap();
         let saved = [d.join("pinned")];
-        let known = |p: PathBuf| super::known_folder(&p, saved.iter(), &l, |p| panic!("the disk was asked about {}", p.display()));
-        assert!(known(d.join("dir")) && known(d.join("pinned")) && known(r"Q:\".into()) && known(r"\\nobody\share".into()));
-        assert!(!known(d.join("file")));
-        for n in ["link", "new"] {
-            for answer in [true, false] {
-                let asked = std::cell::Cell::new(0);
-                let ask = |_: &Path| { asked.set(asked.get() + 1); answer };
-                assert_eq!((super::known_folder(&d.join(n), saved.iter(), &l, ask), asked.get()), (answer, 1), "{n}");
-            }
+        let known = |p: &Path| super::known_folder(p, saved.iter(), &l);
+        for p in [d.join("dir"), d.join("pinned"), r"Q:\".into(), r"\\nobody\share".into()] {
+            assert_eq!(known(&p), Some(true), "{}", p.display());
         }
+        assert_eq!(known(&d.join("file")), Some(false));
+        assert!(known(&d.join("link")).is_none() && known(&d.join("new")).is_none());
+        // Dropped together: one question for all that aren't known, in order.
+        use crate::dircache::Seen;
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |p: &[PathBuf]| { asked.borrow_mut().push(p.to_vec()); vec![Some(Seen::File), Some(Seen::Folder), None] };
+        let all: Vec<PathBuf> = ["new", "dir", "link", "file", "off"].iter().map(|n| d.join(n)).collect();
+        assert_eq!(super::only_folders(&all, known, ask), [d.join("dir"), d.join("link"), d.join("off")]);
+        assert_eq!(*asked.borrow(), [vec![d.join("new"), d.join("link"), d.join("off")]]);
+        assert_eq!(super::only_folders(&all[1..2], known, |_| panic!("the disk was asked")), [d.join("dir")]);
     }
 
     /// A question to a disk or another computer can take 20 s and more, and
