@@ -320,6 +320,8 @@ pub struct Tab {
     /// Shelves: only the one on screen is watched, and not during a move.
     pub may_watch: bool,
     pub loading: Option<Receiver<std::io::Result<Listing>>>,
+    /// How many times the listing was read.
+    pub loads: u64,
     /// The sort the last `poll` asked for: a reload sorts on its worker with it.
     pub sort_hint: Sort,
     /// The last folder listing, compactly, for the watcher's "what changed"
@@ -488,6 +490,7 @@ impl Tab {
             unwatched: false,
             may_watch: true,
             loading: None,
+            loads: 0,
             sort_hint: Sort::default(),
             fingerprint: None,
             merged: None,
@@ -763,6 +766,7 @@ impl Tab {
                         }
                         drop_off_thread(std::mem::replace(&mut self.entries, v));
                         self.fingerprint = Some(l.fingerprint);
+                        self.loads += 1;
                         self.error = None;
                         self.notes = l.notes;
                         self.missing = l.missing;
@@ -1559,7 +1563,9 @@ mod tests {
         t.selected.insert(dir.join("ep1.mkv"));
         std::fs::remove_file(dir.join("ep1.mkv")).unwrap();
         std::fs::write(dir.join("ep3.mkv"), b"x").unwrap();
+        let loads = t.loads;
         crate::perfbench::open_in_tab(&mut t, &ctx, &dir, true);
+        assert_ne!(t.loads, loads, "folder sizes are counted again");
         assert_eq!(t.selected.iter().collect::<Vec<_>>(), [&dir.join("ep2.mkv")]);
         let last = t.changes.last().copied().unwrap();
         assert_eq!((last.added, last.removed), (1, 1));

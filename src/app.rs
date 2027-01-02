@@ -244,9 +244,7 @@ pub struct App {
     pub media: HashMap<PathBuf, Option<MediaInfo>>,
     probe_tx: Sender<(PathBuf, Option<MediaInfo>)>,
     probe_rx: Receiver<(PathBuf, Option<MediaInfo>)>,
-    pub folder_sizes: HashMap<PathBuf, Option<u64>>,
-    size_tx: Sender<(PathBuf, u64)>,
-    size_rx: Receiver<(PathBuf, u64)>,
+    folder_sizes: crate::foldertotal::FolderTotals,
     pub drives: Vec<Drive>,
     drives_at: f64,
     pub hwnd: isize,
@@ -407,7 +405,6 @@ impl App {
             }
         });
         let (probe_tx, probe_rx) = channel();
-        let (size_tx, size_rx) = channel();
         let (img_tx, img_rx) = channel();
         let (text_tx, text_rx) = channel();
         let agent = agent::AgentUi::new(&cc.egui_ctx, &settings);
@@ -442,9 +439,7 @@ impl App {
             media: HashMap::new(),
             probe_tx,
             probe_rx,
-            folder_sizes: HashMap::new(),
-            size_tx,
-            size_rx,
+            folder_sizes: crate::foldertotal::FolderTotals::new(cc.egui_ctx.clone()),
             drives: Vec::new(),
             drives_at: 0.0,
             hwnd: 0,
@@ -619,20 +614,11 @@ impl App {
         self.media.get(path).and_then(|m| m.as_ref())
     }
 
-    /// A folder's total size, worked out once in the background.
-    pub fn folder_size(&mut self, path: &Path) -> Option<u64> {
-        if !self.folder_sizes.contains_key(path) {
-            self.folder_sizes.insert(path.to_path_buf(), None);
-            let tx = self.size_tx.clone();
-            let p = path.to_path_buf();
-            let ctx = (*self.repaint).clone();
-            std::thread::spawn(move || {
-                let n = fileops::tree_size(&p);
-                let _ = tx.send((p, n));
-                ctx.request_repaint();
-            });
-        }
-        self.folder_sizes.get(path).copied().flatten()
+    /// A folder's total size, as it's to be shown. For a folder in the active
+    /// tab, or the one it shows.
+    pub fn folder_size(&mut self, path: &Path) -> String {
+        let listing = self.tab_ref().loads;
+        crate::foldertotal::label(self.folder_sizes.get(path, listing))
     }
 
     /// One line for crash.log: what's on screen (no file names beyond the tab's).
@@ -743,9 +729,7 @@ impl App {
             }
             self.media.insert(p, info);
         }
-        while let Ok((p, n)) = self.size_rx.try_recv() {
-            self.folder_sizes.insert(p, Some(n));
-        }
+        self.folder_sizes.poll();
         let space = &self.space;
         self.folders.poll(|p| folders::scan_facts(space, p));
         // Finished file operations: undo entry, select results, report errors.

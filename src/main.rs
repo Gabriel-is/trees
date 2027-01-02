@@ -25,6 +25,7 @@ mod faces;
 mod feedback;
 mod fileops;
 mod folderinfo;
+mod foldertotal;
 mod gl_procs;
 mod icons;
 mod labels;

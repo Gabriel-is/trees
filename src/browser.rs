@@ -976,7 +976,7 @@ impl App {
                 rows.push(("Free".into(), format!("{} of {}", human_size(d.free), human_size(d.total))));
             }
         } else {
-            let total = self.folder_size(&dir).map(human_size).unwrap_or_else(|| "working it out…".into());
+            let total = self.folder_size(&dir);
             rows.push(("With subfolders".into(), total));
         }
         rows.push(("Location".into(), dir.display().to_string()));
@@ -1153,7 +1153,7 @@ impl App {
         ui.add_space(4.0);
         let mut rows = entry_rows(e);
         if e.is_dir {
-            let s = self.folder_size(&e.path).map(human_size).unwrap_or_else(|| "working it out…".into());
+            let s = self.folder_size(&e.path);
             rows.insert(1, ("Size".into(), s));
         }
         if here && matches!(e.kind, Kind::Video | Kind::Audio) {
@@ -1206,7 +1206,7 @@ impl App {
         let e = card.entry.clone();
         let mut rows = entry_rows(&e);
         if e.is_dir {
-            let s = self.folder_size(&e.path).map(human_size).unwrap_or_else(|| "working it out…".into());
+            let s = self.folder_size(&e.path);
             rows.insert(1, ("Size".into(), s));
         }
         if !e.cloud && matches!(e.kind, Kind::Video | Kind::Audio) {
