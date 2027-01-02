@@ -166,15 +166,19 @@ pub fn start(t: Arc<Transfer>, hub: Arc<Hub>, on_end: impl FnOnce() + Send + 'st
         *w = None;
     }
     t.set(TState::Running);
-    std::thread::Builder::new()
-        .name("share-receive".into())
-        .spawn(move || {
+    let (mine, my_hub) = (t.clone(), hub.clone());
+    let work = move || {
+        let (t, hub) = (mine, my_hub);
+        // Whatever happens it isn't still running: it couldn't be resumed.
+        let whole = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut out = Err(String::new());
             for attempt in 0..3 {
                 // Stopped while waiting to try again.
                 if attempt > 0 && t.cancel.load(Ordering::SeqCst) {
                     break;
                 }
+                #[cfg(test)]
+                assert!(t.offer.name != tests::CRASHES, "a test's crash");
                 out = run(&t, &hub);
                 match &out {
                     Ok(_) => break,
@@ -194,11 +198,19 @@ pub fn start(t: Arc<Transfer>, hub: Arc<Hub>, on_end: impl FnOnce() + Send + 'st
                     t.set(TState::Paused(if t.cancel.load(Ordering::SeqCst) { stopped() } else { e.trim_start_matches('!').to_string() }))
                 }
             }
-            t.running.store(false, Ordering::SeqCst);
-            hub.repaint();
-            on_end();
-        })
-        .ok();
+        }));
+        if whole.is_err() {
+            t.set(TState::Paused("trees had a problem".into()));
+        }
+        t.running.store(false, Ordering::SeqCst);
+        hub.repaint();
+        on_end();
+    };
+    if !crate::saver::start("share-receive", work) {
+        t.set(TState::Paused("the computer is too busy right now".into()));
+        t.running.store(false, Ordering::SeqCst);
+        hub.repaint();
+    }
 }
 
 /// One try. Errors starting with `!` aren't worth retrying.
@@ -379,6 +391,27 @@ mod tests {
         // The resume didn't count as a new download.
         assert_eq!(hub.links.lock().unwrap().links[0].downloads, 0);
         server.unblock();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    pub(super) const CRASHES: &str = "crashes.bin";
+
+    #[test]
+    fn a_receive_that_crashed_or_never_began_can_be_resumed() {
+        let dir = test_dir("crashed");
+        let hub = Arc::new(Hub::new(links::LinkStore::default(), dir.clone(), "TESTKEY234", "Me"));
+        let offer = Offer { id: "a".into(), from: "Mac".into(), name: CRASHES.into(), size: 5, url: "http://127.0.0.1:1/s/x/file".into() };
+        let t = Transfer::new(offer, &dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        start(t.clone(), hub.clone(), move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(10)).expect("told that it ended");
+        assert_eq!(t.state(), TState::Paused("trees had a problem".into()));
+        assert!(!t.is_running());
+        crate::saver::tests::NO_THREADS.set(true);
+        start(t.clone(), hub, || {});
+        crate::saver::tests::NO_THREADS.set(false);
+        assert_eq!(t.state(), TState::Paused("the computer is too busy right now".into()));
+        assert!(!t.is_running());
         std::fs::remove_dir_all(&dir).ok();
     }
 

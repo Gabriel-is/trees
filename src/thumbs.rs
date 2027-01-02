@@ -206,6 +206,11 @@ impl Thumbs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picture_that_crashes_the_reader_is_one_that_cant_be_read() {
+        assert!(super::decode_image(std::path::Path::new("crashes.png"), 100).is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn online_only_pictures_are_not_opened() {
@@ -265,7 +270,15 @@ fn make(req: &Request, ffmpeg: Option<&Path>, cloud: bool) -> Option<ColorImage>
     }
 }
 
+/// None for a picture that can't be read, also when reading it crashes: the
+/// thread that asked has more to do.
 pub fn decode_image(path: &Path, px: u32) -> Option<ColorImage> {
+    std::panic::catch_unwind(|| decode(path, px)).ok().flatten()
+}
+
+fn decode(path: &Path, px: u32) -> Option<ColorImage> {
+    #[cfg(test)]
+    assert!(!path.ends_with("crashes.png"), "a test's crash");
     let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let img = if img.width() > px || img.height() > px { img.thumbnail(px, px) } else { img };
     let rgba = img.to_rgba8();

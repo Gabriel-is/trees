@@ -24,6 +24,17 @@ const NAME_H: f32 = 40.0;
 const ROW_H: f32 = 28.0;
 const HEADER_H: f32 = 26.0;
 
+/// In place of a picture in the preview pane: a spinner while it's being read.
+fn no_picture(ui: &mut egui::Ui, th: &crate::theme::Theme, w: f32, looked: bool) {
+    if looked {
+        ui.label(RichText::new("Couldn't show this picture").color(th.text_weak));
+        return;
+    }
+    let (r, _) = ui.allocate_exact_size(vec2(w, w * 0.6), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(8), th.card);
+    ui.put(Rect::from_center_size(r.center(), vec2(20.0, 20.0)), egui::Spinner::new());
+}
+
 impl App {
     pub fn files_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let th = self.theme;
@@ -896,7 +907,7 @@ impl App {
         while let Ok((p, img)) = self.img_rx.try_recv() {
             if self.image_preview.as_ref().is_some_and(|(q, _)| q == &p) {
                 let tex = img.map(|i| ctx.load_texture(format!("preview:{}", p.display()), i, egui::TextureOptions::LINEAR));
-                self.image_preview = Some((p, tex));
+                self.image_preview = Some((p, Some(tex)));
             }
         }
         // Counts come cached from the tab; only a single selection is cloned.
@@ -1080,7 +1091,7 @@ impl App {
                         c.request_repaint();
                     });
                 }
-                let tex = self.image_preview.as_ref().filter(|(p, _)| p == &e.path).and_then(|(_, t)| t.clone());
+                let tex = self.image_preview.as_ref().filter(|(p, _)| p == &e.path).and_then(|(_, t)| t.clone().flatten());
                 match tex {
                     Some(t) => {
                         let s = t.size_vec2();
@@ -1093,11 +1104,7 @@ impl App {
                         }
                         ui.label(RichText::new(format!("{} × {}", s.x as u32, s.y as u32)).color(th.text_faint).small());
                     }
-                    None => {
-                        let (r, _) = ui.allocate_exact_size(vec2(w, w * 0.6), Sense::hover());
-                        ui.painter().rect_filled(r, CornerRadius::same(8), th.card);
-                        ui.put(Rect::from_center_size(r.center(), vec2(20.0, 20.0)), egui::Spinner::new());
-                    }
+                    None => no_picture(ui, &th, w, self.image_preview.as_ref().is_some_and(|(p, t)| p == &e.path && t.is_some())),
                 }
             }
             _ if !e.is_dir && is_text(e) => {
@@ -1664,6 +1671,19 @@ pub fn centered_note(ui: &mut egui::Ui, th: &crate::theme::Theme, title: &str, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_that_cant_be_shown_says_so() {
+        let ctx = egui::Context::default();
+        let said = |looked: bool| {
+            let out = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| no_picture(ui, &crate::theme::Theme::dark(), 200.0, looked));
+            });
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect::<String>()
+        };
+        assert_eq!(said(true), "Couldn't show this picture");
+        assert_eq!(said(false), "", "still being read");
+    }
 
     #[test]
     fn fit_keeps_aspect() {

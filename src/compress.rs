@@ -193,15 +193,16 @@ impl Job {
 pub fn start(paths: Vec<PathBuf>, repaint: impl Fn() + Send + 'static) -> Arc<Job> {
     let job = Arc::new(Job { paths, cancel: AtomicBool::new(false), done: AtomicBool::new(false), files: AtomicU64::new(0), sampled: AtomicU64::new(0), result: Mutex::new(None) });
     let j = job.clone();
-    std::thread::Builder::new()
-        .name("compress-estimate".into())
-        .spawn(move || {
-            let r = run(&j);
-            *j.result.lock().unwrap() = r;
-            j.done.store(true, Ordering::Release);
-            repaint();
-        })
-        .ok();
+    let work = move || {
+        // Over, whatever happens: it would count as running for good.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&j))).ok().flatten();
+        *j.result.lock().unwrap() = r;
+        j.done.store(true, Ordering::Release);
+        repaint();
+    };
+    if !crate::saver::start("compress-estimate", work) {
+        job.done.store(true, Ordering::Release);
+    }
     job
 }
 
@@ -215,6 +216,8 @@ struct Acc {
 
 /// Walk and sample (blocking). None if cancelled.
 pub fn run(job: &Job) -> Option<Estimate> {
+    #[cfg(test)]
+    assert!(!job.paths[0].ends_with("crashes"), "a test's crash");
     let t0 = Instant::now();
     let mut by_ext: HashMap<String, Acc> = HashMap::new();
     let mut partial = false;
@@ -383,6 +386,21 @@ pub fn compressed_len(data: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_estimate_that_crashed_or_never_began_is_over() {
+        let j = start(vec![PathBuf::from("crashes")], || {});
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !j.done.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < until, "still going");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(j.result().is_none());
+        crate::saver::tests::NO_THREADS.set(true);
+        let j = start(vec![PathBuf::from("x")], || {});
+        crate::saver::tests::NO_THREADS.set(false);
+        assert!(j.is_done() && j.result().is_none());
+    }
 
     fn g(ext: &str, bytes: u64, sample_in: u64, sample_out: u64, skipped: bool) -> Group {
         Group { ext: ext.into(), files: 1, bytes, sample_in, sample_out, skipped }

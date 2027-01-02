@@ -244,6 +244,18 @@ impl SpaceState {
         }
     }
 
+    /// How emptying the Recycle Bin went, once.
+    pub fn bin_answer(&mut self) -> Option<Result<(), String>> {
+        let r = match self.emptying.as_ref()?.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return None,
+            // It crashed: else it couldn't be asked for again.
+            Err(TryRecvError::Disconnected) => Err("Couldn't empty the Recycle Bin: trees had a problem".into()),
+        };
+        self.emptying = None;
+        Some(r)
+    }
+
     /// Empty the Recycle Bin on a thread: it waits for every drive.
     pub fn empty_bin(&mut self, ctx: &egui::Context) {
         if self.emptying.is_some() {
@@ -1355,6 +1367,17 @@ fn line_chart(ui: &mut egui::Ui, th: &Theme, series: &[(i64, u64, u64)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emptying_the_bin_that_crashed_can_be_asked_again() {
+        let mut s = SpaceState::default();
+        let (tx, rx) = channel();
+        s.emptying = Some(rx);
+        assert!(s.bin_answer().is_none() && s.emptying.is_some(), "still at it");
+        drop(tx);
+        assert!(s.bin_answer().is_some_and(|r| r.is_err()));
+        assert!(s.emptying.is_none());
+    }
 
     #[test]
     fn month_labels() {

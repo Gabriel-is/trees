@@ -13,7 +13,7 @@ use crate::labels::{self, Labels, Tag};
 use crate::search::LabelSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What the selected file carries, cached until the selection or the store changes.
 #[derive(Clone)]
@@ -238,31 +238,55 @@ fn coalesce(jobs: Vec<Job>) -> Vec<Job> {
     jobs.into_iter().enumerate().filter(|(i, j)| !matches!(j, Job::Sel { .. }) || Some(*i) == last_sel).map(|(_, j)| j).collect()
 }
 
+/// How long until a store that wouldn't open is tried again.
+const OPEN_AGAIN: Duration = Duration::from_secs(5);
+
+fn lists(db: &Labels) -> anyhow::Result<Reply> {
+    Ok(Reply::Lists { tags: db.tag_counts()?, people: db.people_counts()?, favs: db.favorite_count()? })
+}
+
 /// The labels worker: owns the db connection, answers jobs, re-reads the lists
 /// when the store changes. Exits when the UI side is dropped.
-fn worker(open: impl FnOnce() -> anyhow::Result<Labels>, stamp: impl Fn() -> Option<SystemTime>, jobs: Receiver<Job>, out: Sender<Reply>, wake: impl Fn()) {
+fn worker(open: impl Fn() -> anyhow::Result<Labels>, again: Duration, stamp: impl Fn() -> Option<SystemTime>, jobs: Receiver<Job>, out: Sender<Reply>, wake: impl Fn()) {
     let send = |r: Reply| {
         let ok = out.send(r).is_ok();
         wake();
         ok
     };
-    let db = match open() {
-        Ok(db) => {
-            send(Reply::Opened(Ok(db.read_only())));
-            db
+    // It may only be locked for now: tried until it opens, each reason told once.
+    let mut told = None;
+    let db = loop {
+        let why = match open() {
+            Ok(db) => break db,
+            Err(e) => format!("{e:#}"),
+        };
+        if told.as_ref() != Some(&why) {
+            send(Reply::Opened(Err(why.clone())));
+            told = Some(why);
         }
-        Err(e) => {
-            send(Reply::Opened(Err(format!("{e:#}"))));
-            // Keep answering so the UI's jobs don't pile up; nothing to look up.
-            while jobs.recv().is_ok() {}
-            return;
+        let until = Instant::now() + again;
+        loop {
+            // Nothing to look up yet; taken so they don't pile up.
+            match jobs.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
     };
-    let lists = |db: &Labels| Reply::Lists { tags: db.tag_counts().unwrap_or_default(), people: db.people_counts().unwrap_or_default(), favs: db.favorite_count().unwrap_or(0) };
+    send(Reply::Opened(Ok(db.read_only())));
     let mut last = stamp();
-    if !send(lists(&db)) {
-        return;
-    }
+    // Lists that couldn't be read aren't empty ones: what's shown stays, and
+    // they're read again.
+    let mut unread = match lists(&db) {
+        Ok(l) => {
+            if !send(l) {
+                return;
+            }
+            false
+        }
+        Err(_) => true,
+    };
     loop {
         let first = match jobs.recv_timeout(Duration::from_secs(2)) {
             Ok(j) => Some(j),
@@ -317,11 +341,17 @@ fn worker(open: impl FnOnce() -> anyhow::Result<Labels>, stamp: impl Fn() -> Opt
             }
         }
         let now = stamp();
-        if changed || now != last {
+        if changed || unread || now != last {
             last = now;
-            if !send(lists(&db)) {
-                return;
-            }
+            unread = match lists(&db) {
+                Ok(l) => {
+                    if !send(l) {
+                        return;
+                    }
+                    false
+                }
+                Err(_) => true,
+            };
         }
     }
 }
@@ -334,7 +364,7 @@ impl LabelsUi {
             let (jtx, jrx) = std::sync::mpsc::channel();
             let (rtx, rrx) = std::sync::mpsc::channel();
             let c = ctx.clone();
-            let spawned = std::thread::Builder::new().name("labels".into()).spawn(move || worker(Labels::open, changed_stamp, jrx, rtx, move || c.request_repaint()));
+            let spawned = std::thread::Builder::new().name("labels".into()).spawn(move || worker(Labels::open, OPEN_AGAIN, changed_stamp, jrx, rtx, move || c.request_repaint()));
             if let Err(e) = spawned {
                 self.error = Some(format!("Couldn't start the labels worker: {e}"));
                 return;
@@ -351,7 +381,10 @@ impl LabelsUi {
 
     fn take(&mut self, r: Reply) {
         match r {
-            Reply::Opened(Ok(ro)) => self.open = Some(ro),
+            Reply::Opened(Ok(ro)) => {
+                self.open = Some(ro);
+                self.error = None;
+            }
             Reply::Opened(Err(e)) => self.error = Some(e),
             Reply::Lists { tags, people, favs } => {
                 self.tags = tags;
@@ -738,6 +771,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Locked as a whole, that is: a program that's only writing to it is no
+    /// hindrance (see `someone_writing_doesnt_keep_the_store_shut`).
+    #[test]
+    fn a_store_that_wont_open_is_tried_again() {
+        assert_eq!(OPEN_AGAIN, Duration::from_secs(5));
+        let d = tmp("again");
+        let db = d.join("labels.db");
+        let (jtx, jrx) = std::sync::mpsc::channel();
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = tries.clone();
+        let open = move || {
+            anyhow::ensure!(n.fetch_add(1, Ordering::SeqCst) >= 3, "database is locked");
+            Labels::open_at(&db)
+        };
+        std::thread::spawn(move || worker(open, Duration::from_millis(20), || None, jrx, rtx, || {}));
+        let mut ui = LabelsUi { started: true, ..Default::default() };
+        ui.take(next(&rrx));
+        assert!(!ui.is_open() && ui.not_open().contains("locked"));
+        // Told once, not at every try.
+        ui.take(next(&rrx));
+        assert!(ui.is_open() && ui.error.is_none());
+        assert_eq!(tries.load(Ordering::SeqCst), 4);
+        assert!(matches!(next(&rrx), Reply::Lists { .. }));
+        drop(jtx);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn someone_writing_doesnt_keep_the_store_shut() {
+        let d = tmp("writing");
+        let path = d.join("labels.db");
+        Labels::open_at(&path).unwrap().ensure_tag("trip").unwrap();
+        let side = rusqlite::Connection::open(&path).unwrap();
+        side.execute_batch("BEGIN IMMEDIATE; UPDATE tags SET color='x';").unwrap();
+        let began = Instant::now();
+        assert_eq!(Labels::open_at(&path).unwrap().tag_counts().unwrap().len(), 1);
+        assert!(began.elapsed() < Duration::from_secs(4), "it waited for the writer");
+        drop(side);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lists_that_cant_be_read_arent_empty_ones() {
+        let d = tmp("unread");
+        let path = d.join("labels.db");
+        Labels::open_at(&path).unwrap().ensure_tag("trip").unwrap();
+        let side = rusqlite::Connection::open(&path).unwrap();
+        side.execute_batch("ALTER TABLE tags RENAME TO away").unwrap();
+        let (jtx, jrx) = std::sync::mpsc::channel();
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || worker(move || Labels::open_at(&path), OPEN_AGAIN, || None, jrx, rtx, || {}));
+        assert!(matches!(next(&rrx), Reply::Opened(Ok(_))));
+        assert!(rrx.recv_timeout(Duration::from_millis(300)).is_err(), "nothing to say yet");
+        side.execute_batch("ALTER TABLE away RENAME TO tags").unwrap();
+        match next(&rrx) {
+            Reply::Lists { tags, .. } => assert_eq!(tags.len(), 1),
+            _ => panic!("expected the lists"),
+        }
+        drop((jtx, side));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn worker_answers_and_doesnt_reload_without_a_changes_file() {
         let d = tmp("worker");
@@ -748,7 +844,7 @@ mod tests {
         let (rtx, rrx) = std::sync::mpsc::channel();
         let open_path = db.clone();
         // No labels.db.changed file: the stamp stays None.
-        std::thread::spawn(move || worker(move || Labels::open_at(&open_path), || None, jrx, rtx, || {}));
+        std::thread::spawn(move || worker(move || Labels::open_at(&open_path), OPEN_AGAIN, || None, jrx, rtx, || {}));
         assert!(matches!(next(&rrx), Reply::Opened(Ok(false))));
         assert!(matches!(next(&rrx), Reply::Lists { .. }));
         // Tag the file through the worker, then look it up.
