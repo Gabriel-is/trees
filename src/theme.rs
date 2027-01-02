@@ -297,6 +297,11 @@ impl Theme {
 /// A box to tick. egui fills it with the color of the window it's in, so it
 /// needs an edge to be seen while it's empty.
 pub fn tick_box(ui: &mut egui::Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
+    tick_box_if(ui, true, on, text)
+}
+
+/// The same, grayed out unless `can`.
+pub fn tick_box_if(ui: &mut egui::Ui, can: bool, on: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
     let was = ui.visuals().widgets.clone();
     let edge = was.noninteractive.fg_stroke;
     let w = &mut ui.visuals_mut().widgets;
@@ -304,7 +309,7 @@ pub fn tick_box(ui: &mut egui::Ui, on: &mut bool, text: impl Into<egui::WidgetTe
         v.bg_stroke = edge;
         v.corner_radius = CornerRadius::same(3); // rounder is a radio button
     }
-    let r = ui.checkbox(on, text);
+    let r = ui.add_enabled(can, egui::Checkbox::new(on, text));
     ui.visuals_mut().widgets = was;
     r
 }
@@ -428,14 +433,15 @@ mod tests {
                     egui::Shape::Rect(r) if r.rect.contains(at) && r.rect.width() < 24.0 => Some((r.stroke, r.corner_radius)),
                     _ => None,
                 }).unwrap();
-                assert!(edge.width >= 1.0 && apart(edge.color, th.card) >= 3.0 && apart(edge.color, th.panel) >= 3.0, "{} {on} {hover}: {edge:?}", th.name);
+                assert!(edge.width >= 1.0 && [th.card, th.panel, th.bg, th.extreme].iter().all(|b| apart(edge.color, *b) >= 3.0), "{} {on} {hover}: {edge:?}", th.name);
                 assert_eq!(round, CornerRadius::same(3));
                 assert_eq!(after, Stroke::NONE, "only the box gets one");
             }
         }
     }
 
-    /// A plain `checkbox` is one nobody sees.
+    /// egui's own is one nobody sees. However it's made, its name is there:
+    /// `ui.checkbox`, `Checkbox::new`, `Checkbox::without_text`.
     #[test]
     fn every_box_is_a_tick_box() {
         let (mut left, mut found) = (vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))], Vec::new());
@@ -444,8 +450,10 @@ mod tests {
                 if p.is_dir() {
                     left.push(p);
                 } else if p.extension().is_some_and(|x| x == "rs") {
-                    let n = std::fs::read_to_string(&p).unwrap().matches(concat!(".check", "box(")).count();
-                    found.extend(std::iter::repeat_n(p.file_name().unwrap().to_string_lossy().into_owned(), n));
+                    let n = std::fs::read_to_string(&p).unwrap().to_lowercase().matches(concat!("check", "box")).count();
+                    if n > 0 {
+                        found.push(p.file_name().unwrap().to_string_lossy().into_owned());
+                    }
                 }
             }
         }

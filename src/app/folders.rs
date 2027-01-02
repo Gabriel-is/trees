@@ -263,7 +263,7 @@ impl App {
         for c in Col::ALL {
             let mut on = columns::shows(&self.settings.details_columns, c);
             let label = if c.extra().is_some() { format!("{} (folders)", c.label()) } else { c.label().to_string() };
-            let r = ui.add_enabled(c != Col::Name, egui::Checkbox::new(&mut on, label));
+            let r = crate::theme::tick_box_if(ui, c != Col::Name, &mut on, label);
             if r.changed() {
                 columns::toggle(&mut self.settings.details_columns, c);
                 if !on && c.extra().is_some() && self.settings.extra_sort.is_some_and(|(k, _)| Some(k) == c.extra()) {

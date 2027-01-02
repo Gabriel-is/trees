@@ -39,7 +39,7 @@ impl App {
                             }
                         };
                         let mut shown = !m.is_hidden(k);
-                        let cb = ui.add_enabled(can_hide, egui::Checkbox::new(&mut shown, label));
+                        let cb = crate::theme::tick_box_if(ui, can_hide, &mut shown, label);
                         let cb = if can_hide { cb } else { cb.on_disabled_hover_text("Always there: it's the way to everything Windows and other apps add") };
                         if cb.changed() {
                             m.set_hidden(k, !shown);
