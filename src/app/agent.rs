@@ -4,6 +4,7 @@
 //! here. Off until it's turned on under Tools.
 
 use std::path::Component;
+use std::time::Duration;
 
 use agent_surface::http::{Clients, Server};
 use agent_surface::layout::{self, Layout, Panel};
@@ -323,6 +324,29 @@ fn on_files(c: &Call) -> bool {
     matches!(c.command.as_str(), "new_folder" | "rename" | "copy_to" | "move_to" | "recycle" | "delete_forever" | "open" | "picture_save_copy") || (c.command == "undo" && c.text("what") == Some("files"))
 }
 
+/// How long a call waits for a drive of this PC, and for another computer. A
+/// disk here can be starting up, or the PC busy: that's no reason to refuse.
+const WAITS: (Duration, Duration) = (Duration::from_secs(10), crate::dircache::WAIT);
+
+/// Each drive or shared folder these are on is there and answers soon. Calls
+/// run on the window's thread, one after the other: one that waits for a
+/// computer that's off holds up the window and every other call.
+fn all_answer<'a>(paths: impl Iterator<Item = &'a PathBuf>, waits: (Duration, Duration), there: impl Fn(&Path) -> bool + Clone + Send + Sync + 'static) -> Result<(), Refusal> {
+    let mut drives: Vec<PathBuf> = paths.filter_map(|p| p.ancestors().last()).map(Path::to_path_buf).collect();
+    drives.sort();
+    drives.dedup();
+    let (here, away): (Vec<_>, Vec<_>) = drives.into_iter().partition(|d| crate::shell::in_this_pc(d));
+    let mut answers = crate::dircache::ask_all(&here, waits.0, there.clone());
+    answers.extend(crate::dircache::ask_all(&away, waits.1, there));
+    if answers.contains(&Some(false)) {
+        return Err(Refusal::new("no_drive", "That drive isn't there."));
+    }
+    if answers.contains(&None) {
+        return Err(Refusal::new("not_answering", "That drive or the other computer isn't answering. It may be off, or still waking up: try again in a while."));
+    }
+    Ok(())
+}
+
 /// What trees thinks of a call, apart from what's in its window.
 fn judge(c: &Call) -> Verdict {
     let (from, to) = match call_paths(c) {
@@ -343,12 +367,8 @@ fn judge(c: &Call) -> Verdict {
             why.push(count(from.len()));
         }
     } else {
-        // A drive that's gone answers slowly: ask each one once.
-        let mut drives: Vec<&Path> = from.iter().chain(&to).filter_map(|p| p.ancestors().last()).collect();
-        drives.sort();
-        drives.dedup();
-        if drives.iter().any(|d| d.metadata().is_err()) {
-            return Verdict::Refuse(Refusal::new("no_drive", "That drive isn't there."));
+        if let Err(r) = all_answer(from.iter().chain(&to), WAITS, |d| d.metadata().is_ok()) {
+            return Verdict::Refuse(r);
         }
         if deletes {
             why.push(what_goes(&from));
@@ -520,6 +540,8 @@ impl Hands<'_> {
     fn act(&mut self, c: &Call) -> Result<Ran, Refusal> {
         let (a, ctx) = (&mut *self.0, self.1);
         let (paths, to) = call_paths(c)?;
+        // Those on other computers weren't looked at before the yes.
+        all_answer(paths.iter().chain(&to), WAITS, |d| d.metadata().is_ok())?;
         let first = paths.first().or(to.as_ref()).cloned();
         let there = |p: &PathBuf| if p.symlink_metadata().is_ok() { Ok(()) } else { Err(GONE) };
         let folder = |p: &PathBuf| if p.is_dir() { Ok(()) } else { Err(Refusal::new("not_a_folder", "There is no folder at that path.")) };
@@ -1271,6 +1293,49 @@ mod tests {
 
     fn asks(v: &Verdict) -> bool {
         matches!(v, Verdict::Ask(_))
+    }
+
+    #[test]
+    fn a_call_doesnt_wait_for_a_computer_thats_off() {
+        let on = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let ask = |d: &Path| {
+            let d = d.to_string_lossy().into_owned();
+            if d.contains("off") {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            if d.starts_with("C:") {
+                std::thread::sleep(Duration::from_secs(3)); // a disk starting up
+            }
+            !d.contains("gone")
+        };
+        let code = |paths: &[PathBuf]| all_answer(paths.iter(), (Duration::from_secs(40), Duration::from_secs(2)), ask).err().map(|r| r.code);
+        let t = std::time::Instant::now();
+        #[cfg(windows)]
+        for (paths, want) in [
+            (on(&[r"\\off\share\a", r"\\off\share\b", r"\\off too\share\a"]), Some("not_answering")),
+            (on(&[r"\\here\share\a", r"\\off\share\a"]), Some("not_answering")),
+            (on(&[r"\\here\share\a", r"\\gone\share\a"]), Some("no_drive")),
+            (on(&[r"\\here\share\a", r"C:\a"]), None),
+        ] {
+            assert_eq!(code(&paths).as_deref(), want, "{paths:?}");
+        }
+        assert_eq!(code(&on(&["/a", "/b"])), None);
+        #[cfg(windows)]
+        {
+            use crate::shell::{drives, in_this_pc};
+            assert!(in_this_pc(Path::new(r"C:\")) && !in_this_pc(Path::new(r"\\here\share\")));
+            // Says something on a PC that has network drives.
+            assert!(drives().iter().filter(|d| d.share.is_some()).all(|d| !in_this_pc(&d.mount)));
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        assert_eq!(WAITS, (Duration::from_secs(10), Duration::from_millis(500)));
+        // Both before anything else looks at the paths.
+        let code = include_str!("agent.rs").replace("\r\n", "\n");
+        for f in ["\nfn judge(", "    fn act("] {
+            let body = code.split(f).nth(1).unwrap();
+            let first = ["all_answer(", "really(", "holds_system(", "what_goes(", ".is_dir()", "symlink_metadata()"].into_iter().min_by_key(|w| body.find(w).unwrap_or(usize::MAX));
+            assert_eq!(first, Some("all_answer("), "{f}");
+        }
     }
 
     #[test]

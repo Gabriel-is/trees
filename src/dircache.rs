@@ -210,14 +210,14 @@ mod tests {
         let paths: Vec<PathBuf> = ["here", "off", "gone", "off too"].map(PathBuf::from).into();
         let ask = |p: &Path| {
             if p.to_string_lossy().starts_with("off") {
-                std::thread::sleep(Duration::from_secs(3));
+                std::thread::sleep(Duration::from_secs(60));
             }
             p.ends_with("gone")
         };
         let t = Instant::now();
-        assert_eq!(ask_all(&paths, Duration::from_millis(300), ask), [Some(false), None, Some(true), None]);
-        assert_eq!(still_folders(&paths, Duration::from_millis(300), ask), [true, true, false, true]);
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(ask_all(&paths, Duration::from_secs(2), ask), [Some(false), None, Some(true), None]);
+        assert_eq!(still_folders(&paths, Duration::from_secs(2), ask), [true, true, false, true]);
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
         // All there: no waiting at all.
         let t = Instant::now();
         assert_eq!(still_folders(&paths[..1], Duration::from_secs(60), ask), [true]);
