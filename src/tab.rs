@@ -458,7 +458,7 @@ impl Fingerprint {
 
 /// Read, sort and diff a folder (the worker's half of `Tab::reload`).
 pub fn read_listing(dir: &Path, sort: Sort, prev: Option<&Fingerprint>) -> std::io::Result<Listing> {
-    let mut entries = entries::list_dir(dir)?;
+    let mut entries = entries::list_dir(dir).map_err(|e| crate::dircache::or_no_drive(dir, e))?;
     entries::sort_entries(&mut entries, sort);
     let fingerprint = Arc::new(Fingerprint::of(dir, &entries));
     let diff = prev.filter(|p| p.dir == dir).map(|p| p.diff(&fingerprint));
@@ -532,6 +532,11 @@ impl Tab {
 
     /// Read the folder on a background thread (slow drives and network
     /// shares don't freeze the window), and watch it for changes.
+    /// Its folder couldn't be read, and is on one of these drives that came.
+    pub fn waits_for(&self, new: &[PathBuf]) -> bool {
+        self.error.is_some() && self.loading.is_none() && self.loc.folder().is_some_and(|f| new.iter().any(|d| f.starts_with(d)))
+    }
+
     pub fn reload(&mut self, ctx: &egui::Context) {
         self.search = None;
         if let Location::Shelf(s) = &self.loc {
@@ -1257,6 +1262,7 @@ pub fn friendly_io(e: &std::io::Error) -> String {
     }
     match e.kind() {
         std::io::ErrorKind::PermissionDenied => "You don't have permission to open this folder.".into(),
+        std::io::ErrorKind::NotConnected => "The drive it's on isn't there. Plug it in and the folder shows up here.".into(),
         std::io::ErrorKind::NotFound => "This folder doesn't exist (anymore).".into(),
         _ => format!("Couldn't open this folder: {e}"),
     }
@@ -1409,6 +1415,33 @@ mod tests {
         t.reload(&ctx);
         assert!(t.loading.is_none(), "This PC");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A drive that's plugged in again fills the tabs that were kept for it.
+    #[test]
+    fn a_tab_is_read_again_when_its_drive_is_back() {
+        let dir = std::env::temp_dir().join(format!("trees-tab-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        let mut t = Tab::new(Location::Folder(dir.join("films")));
+        let read = |t: &mut Tab| {
+            t.reload(&ctx);
+            let began = std::time::Instant::now();
+            while t.loading.is_some() {
+                assert!(began.elapsed() < std::time::Duration::from_secs(20));
+                t.poll(&ctx, Sort::default(), false, 0.0);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let drive = [dir.clone()];
+        assert!(!t.waits_for(&drive), "not read yet");
+        read(&mut t);
+        assert!(t.error.is_some() && t.waits_for(&drive));
+        assert!(!t.waits_for(&[]) && !t.waits_for(&[dir.join("other")]), "another drive");
+        std::fs::create_dir_all(dir.join("films/new")).unwrap();
+        read(&mut t);
+        assert!(t.error.is_none() && t.entries.len() == 1 && !t.waits_for(&drive));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Its sender is gone without an answer.

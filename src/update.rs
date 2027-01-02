@@ -353,6 +353,8 @@ pub fn check_if_due(newest: bool, download: bool, ctx: eframe::egui::Context) {
     let looked = Looked;
     let look = move || {
         let _looked = looked;
+        #[cfg(test)]
+        assert!(!*tests::CRASH.lock().unwrap(), "a test's crash");
         if check_due(unix_now(), load_saved().last_check, CHECKED.load(Ordering::SeqCst)) {
             CHECKED.store(true, Ordering::SeqCst);
             start_check(newest, download, false, ctx);
@@ -691,16 +693,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A look waits for this, and crashes if it says so.
+    pub static CRASH: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
     #[test]
     fn a_check_that_cannot_run_doesnt_block_the_next() {
         let ctx = eframe::egui::Context::default;
         crate::saver::tests::NO_THREADS.set(true);
         check_if_due(false, false, ctx());
         assert!(!LOOKING.load(Ordering::SeqCst), "never looked at again");
-        LOOKING.store(true, Ordering::SeqCst);
-        let looked = Looked;
-        assert!(std::thread::spawn(move || { let _looked = looked; panic!("for the test") }).join().is_err());
-        assert!(!LOOKING.load(Ordering::SeqCst), "never looked at again after a crash");
+        crate::saver::tests::NO_THREADS.set(false);
+        let mut crash = CRASH.lock().unwrap();
+        *crash = true;
+        check_if_due(false, false, ctx());
+        assert!(LOOKING.load(Ordering::SeqCst), "one look at a time");
+        drop(crash);
+        let t = std::time::Instant::now();
+        while LOOKING.load(Ordering::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(10), "never looked at again after a crash");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        crate::saver::tests::NO_THREADS.set(true);
         for manual in [false, true] {
             start_check(false, false, manual, ctx());
             let s = state();

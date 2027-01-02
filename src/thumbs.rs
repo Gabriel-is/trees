@@ -249,6 +249,38 @@ mod tests {
         assert_eq!(super::answer(key, || (None, Some(3.0))).duration, Some(3.0));
     }
 
+    /// The workers themselves: more crashes than there are of them, and then a
+    /// picture.
+    #[test]
+    fn crashes_leave_all_workers_at_work() {
+        use super::{egui, Kind, Thumbs, WORKERS};
+        let d = std::env::temp_dir().join(format!("trees-thumbs-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let good = d.join("good.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 10, 10, 255])).save(&good).unwrap();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |_| {});
+        let mut t = Thumbs::new(&ctx);
+        for i in 0..WORKERS + 2 {
+            t.get(&d.join(i.to_string()).join("crashes its worker.png"), None, Kind::Image, "png", false);
+        }
+        let all = |t: &mut Thumbs| {
+            let began = std::time::Instant::now();
+            while !t.pending.is_empty() {
+                assert!(began.elapsed() < std::time::Duration::from_secs(20), "{} never answered", t.pending.len());
+                t.poll(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        all(&mut t);
+        assert_eq!(t.failed.len(), WORKERS + 2);
+        t.get(&good, None, Kind::Image, "png", false);
+        all(&mut t);
+        assert!(t.get(&good, None, Kind::Image, "png", false).is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn failed_thumbnails_are_retried_then_given_up() {
         let waits: Vec<_> = (0..6).map(super::retry_after).collect();
@@ -274,6 +306,8 @@ mod tests {
 /// `cloud`: only what Windows already has cached, the file itself stays closed.
 fn make(req: &Request, ffmpeg: Option<&Path>, cloud: bool) -> Option<ColorImage> {
     let path = &req.key.path;
+    #[cfg(test)]
+    assert!(!path.ends_with("crashes its worker.png"), "a test's crash");
     if let Some((w, h, px, premul)) = crate::shell::thumbnail(path, THUMB_PX, cloud) {
         let size = [w as usize, h as usize];
         return Some(if premul { ColorImage::from_rgba_premultiplied(size, &px) } else { ColorImage::from_rgba_unmultiplied(size, &px) });

@@ -290,7 +290,9 @@ pub struct App {
     /// Folder-exists answers for the sidebar, checked off the UI thread (dircache.rs).
     pub dirs: crate::dircache::DirCache,
     /// A drive list being read on a worker (volume info can stall on a sleeping disk).
-    drives_rx: Option<Receiver<Vec<shell::Drive>>>,
+    drives_rx: Option<Receiver<(Vec<shell::Drive>, Vec<PathBuf>)>>,
+    /// As `shell::letters` last said.
+    letters: Vec<PathBuf>,
     /// When the crash.log state line was last refreshed.
     crash_state_at: f64,
     pub scroll: (f32, f32),
@@ -476,6 +478,7 @@ impl App {
                 crate::dircache::DirCache::new(move || c.request_repaint())
             },
             drives_rx: None,
+            letters: Vec::new(),
             crash_state_at: -1.0,
             scroll: (0.0, 0.0),
             feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("TREES_OPEN_FEEDBACK").is_some(); f },
@@ -686,7 +689,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = (*self.repaint).clone();
         std::thread::spawn(move || {
-            let _ = tx.send(shell::drives());
+            let _ = tx.send((shell::drives(), shell::letters()));
             ctx.request_repaint();
         });
         self.drives_rx = Some(rx);
@@ -831,11 +834,18 @@ impl App {
         }
         if let Some(rx) = &self.drives_rx {
             match rx.try_recv() {
-                Ok(d) => {
+                Ok((d, letters)) => {
                     if d.iter().map(|d| &d.mount).ne(self.drives.iter().map(|d| &d.mount)) {
                         self.dirs.invalidate();
                     }
+                    // A letter can be there a while before its drive is.
+                    let came = d.iter().map(|d| &d.mount).filter(|m| !self.drives.iter().any(|d| d.mount == **m));
+                    let new: Vec<PathBuf> = came.chain(letters.iter().filter(|l| !self.letters.contains(l))).cloned().collect();
+                    for t in self.tabs.iter_mut().filter(|t| t.waits_for(&new)) {
+                        t.reload(ctx);
+                    }
                     self.drives = d;
+                    self.letters = letters;
                     self.drives_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.drives_rx = None,
