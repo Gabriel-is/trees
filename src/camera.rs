@@ -14,6 +14,9 @@ const PLACE_AT: u16 = 0x8825;
 
 /// JPEG has room for 64 KB.
 const MOST: usize = 60_000;
+/// Longer than any words somebody writes there. What's longer could be anything,
+/// so it isn't taken over, and that's said.
+const LONGEST: usize = 4_000;
 
 #[derive(Clone, Copy)]
 struct Tiff<'a> {
@@ -72,6 +75,13 @@ impl<'a> Tiff<'a> {
         Some((0..n).filter_map(|i| one(at + 2 + i * 12)).filter(|e| seen.insert(e.0)).collect())
     }
 
+    /// Everything that's known: about the picture, how it was taken, where.
+    fn known(&self) -> Option<[Vec<Entry<'a>>; 3]> {
+        let first = self.u32(4)? as usize;
+        let below = |tag, want| self.below(first, tag).and_then(|at| self.list(at, want)).unwrap_or_default();
+        Some([self.list(first, PICTURE)?, below(TAKEN_AT, TAKEN), below(PLACE_AT, PLACE)])
+    }
+
     fn put16(&self, out: &mut Vec<u8>, v: u16) {
         out.extend(if self.little { v.to_le_bytes() } else { v.to_be_bytes() });
     }
@@ -109,10 +119,8 @@ impl<'a> Tiff<'a> {
 /// Nothing in it worth keeping: empty. None: it couldn't be read.
 pub fn keep(exif: &[u8]) -> Option<Vec<u8>> {
     let t = Tiff::open(exif)?;
-    let first = t.u32(4)? as usize;
-    let mut top = t.list(first, PICTURE)?;
-    let below = |tag, want| t.below(first, tag).and_then(|at| t.list(at, want)).unwrap_or_default();
-    let lists = [(TAKEN_AT, below(TAKEN_AT, TAKEN)), (PLACE_AT, below(PLACE_AT, PLACE))];
+    let [mut top, taken, place] = t.known()?.map(|l| l.into_iter().filter(|e| e.3.len() <= LONGEST).collect::<Vec<_>>());
+    let lists = [(TAKEN_AT, taken), (PLACE_AT, place)];
     if top.is_empty() && lists.iter().all(|l| l.1.is_empty()) {
         return Some(Vec::new());
     }
@@ -150,6 +158,7 @@ pub fn left_out(file: &[u8], exif: Option<&[u8]>, xmp: Option<&[u8]>) -> Vec<&'s
     let words = set("xmp:Rating") || x.contains("<dc:subject") || x.contains("<dc:description") || png_words(file);
     [
         (exif.is_some_and(|e| keep(e).is_none()), DETAILS),
+        (exif.and_then(Tiff::open).and_then(|t| t.known()).is_some_and(|l| l.iter().flatten().any(|e| e.3.len() > LONGEST)), "a very long text in its camera details"),
         (exif.and_then(Tiff::open).and_then(notes).is_some(), "the camera maker's own notes"),
         (words, "a caption, keywords or stars written into it"),
         (set("MotionPhoto") || set("MicroVideo"), "its motion clip"),
@@ -243,6 +252,23 @@ pub mod tests {
             assert_eq!(t.u32(first + 2 + 12 * t.u16(first).unwrap() as usize), Some(0));
             assert_eq!(keep(&now).unwrap(), now, "the same the second time");
         }
+    }
+
+    #[test]
+    fn a_very_long_text_isnt_taken_over_and_thats_said() {
+        let t = Tiff { b: &[], little: true };
+        let with = |tag: u16, n: usize| {
+            let mut out = b"II*\0\x08\0\0\0".to_vec();
+            t.put(&mut out, vec![(0x010F, 2, 6, b"Maker\0"[..].into()), (tag, 2, n as u32, vec![b'x'; n].into())]);
+            out
+        };
+        let (fits, long) = (with(0x010E, 4000), with(0x010E, 4001));
+        assert_eq!(read(&keep(&fits).unwrap()), read(&fits));
+        assert!(left_out(b"", Some(&fits), None).is_empty());
+        assert_eq!(read(&keep(&long).unwrap()), [(0x010F, b"Maker\0".to_vec())], "the rest stays");
+        assert_eq!(left_out(b"", Some(&long), None), ["a very long text in its camera details"]);
+        // One that's never taken over isn't missed.
+        assert!(left_out(b"", Some(&with(0x0100, 4001)), None).is_empty());
     }
 
     #[test]
