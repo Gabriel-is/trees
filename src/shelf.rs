@@ -465,7 +465,6 @@ pub fn drive_of(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     fn dir(name: &str) -> PathBuf {
