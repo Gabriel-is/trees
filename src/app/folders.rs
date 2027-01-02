@@ -275,7 +275,7 @@ impl App {
         }
         ui.separator();
         let mut fs = self.settings.details_extra.contains(&ExtraCol::FolderSize);
-        if ui.checkbox(&mut fs, "Folder sizes in the Size column").changed() {
+        if crate::theme::tick_box(ui, &mut fs, "Folder sizes in the Size column").changed() {
             if fs {
                 self.settings.details_extra.insert(0, ExtraCol::FolderSize);
             } else {
