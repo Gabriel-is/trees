@@ -71,8 +71,7 @@ pub struct Hub {
     pub downloads: PathBuf,
     /// Offers from other trees waiting for Accept / Decline.
     pub offers: Mutex<Vec<Offer>>,
-    /// Through `guard()` only.
-    strikes: Mutex<Guard>,
+    strikes: lockouts::Lockouts,
     /// Short messages for the app to show (an upload arrived...).
     pub notes: Mutex<Vec<String>>,
     pub repaint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -130,11 +129,9 @@ impl Drop for Reservation<'_> {
 }
 
 impl Hub {
-    /// Who is locked out. It's asked and counted in even if a thread panicked
-    /// while it held this: skipping the question would let everyone in, and
-    /// what it holds makes sense after any single step.
+    /// Who is locked out.
     pub fn guard(&self) -> std::sync::MutexGuard<'_, Guard> {
-        self.strikes.lock().unwrap_or_else(|e| e.into_inner())
+        self.strikes.get()
     }
 
     #[cfg(test)]
@@ -155,7 +152,7 @@ impl Hub {
             links: Mutex::new(links),
             downloads,
             offers: Mutex::new(Vec::new()),
-            strikes: Mutex::new(Guard::default()),
+            strikes: Default::default(),
             notes: Mutex::new(Vec::new()),
             repaint: Mutex::new(None),
             on: AtomicBool::new(true),
@@ -235,6 +232,24 @@ impl Hub {
 }
 
 // ---------------------------------------------------------------- rate limit
+
+/// Apart from the rest, so that nothing else in here, `server` and `pair`
+/// included, can lock the list its own way: the compiler refuses.
+mod lockouts {
+    use std::sync::{Mutex, MutexGuard};
+
+    #[derive(Default)]
+    pub struct Lockouts(Mutex<super::Guard>);
+
+    impl Lockouts {
+        /// Asked and counted in even if a thread panicked while it held this:
+        /// skipping the question would let everyone in, and what it holds
+        /// makes sense after any single step.
+        pub fn get(&self) -> MutexGuard<'_, super::Guard> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
 
 /// Failed key or token attempts per address: after `MAX_FAILS` within
 /// `WINDOW` the address is locked out for `LOCKOUT`.

@@ -271,6 +271,9 @@ struct Ctx<'a> {
     acc: Mutex<Acc>,
     now: i64,
     /// The files counted so far: one with more names (hard links) counts once.
+    /// Windows' numbers are told apart only within one drive. That's enough as
+    /// long as a scan stays on one: links, junctions and drives mounted in a
+    /// folder are never followed.
     counted: Mutex<HashSet<u128>>,
     /// Whether to look for them.
     names: Names,
@@ -1095,6 +1098,39 @@ mod tests {
     fn write(p: &Path, n: usize) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, vec![1u8; n]).unwrap();
+    }
+
+    /// The new name is read first, always: it's in the folder above. Then the
+    /// one below can't be taken over as it was.
+    #[test]
+    fn a_folder_isnt_taken_over_once_its_file_is_counted() {
+        let d = std::env::temp_dir().join(format!("trees-above-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        write(&d.join("below/old.bin"), 64 << 10);
+        let a = run(&job_from(&d, None)).unwrap();
+        assert_eq!(a.tree.size, 64 << 10);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::hard_link(d.join("below/old.bin"), d.join("new.bin")).unwrap();
+        let b = run(&job_from(&d, Some(a))).unwrap();
+        assert_eq!((b.tree.size, b.tree.files, b.reused, b.read), (64 << 10, 2, 0, 2));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Windows marks a drive mounted in a folder the way it marks a junction.
+    /// Followed, two drives' files could have the same number.
+    #[cfg(windows)]
+    #[test]
+    fn a_scan_stays_on_its_drive() {
+        let d = std::env::temp_dir().join(format!("trees-stays-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        write(&d.join("here/a.bin"), 1000);
+        write(&d.join("elsewhere/b.bin"), 5000);
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.join("here").join("mounted")).arg(d.join("elsewhere")).output().unwrap();
+        assert!(made.status.success() && d.join("here/mounted/b.bin").is_file());
+        let r = run(&job_from(&d.join("here"), None)).unwrap();
+        assert_eq!((r.tree.size, r.tree.files), (1000, 1));
+        fs::remove_dir(d.join("here/mounted")).unwrap();
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -859,6 +859,13 @@ mod tests {
         b.panic_in_guard();
         assert_eq!(Dev::new().hello(&b, ip(1)).unwrap_err().0, 409);
         assert!(Dev::new().hello(&b, ip(3)).is_ok());
+        // And when the panic came before the cancelling.
+        let (b, d) = (hub("B"), Dev::new());
+        d.hello(&b, ip(1)).unwrap();
+        d.reveal(&b, ip(1)).unwrap();
+        b.panic_in_guard();
+        answer(&b, &view(&b).unwrap(), false);
+        assert_eq!(Dev::new().hello(&b, ip(1)).unwrap_err().0, 409);
     }
 
     #[test]
