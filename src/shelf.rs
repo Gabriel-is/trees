@@ -394,15 +394,20 @@ fn read_with(
         sources.push(Source { name: format!("Tag {tag}"), folder: false, read: Box::new(move || Ok(tagged(&tag)?.iter().filter_map(|p| Entry::from_path(p).ok()).collect())) });
     }
     let (tx, rx) = channel();
+    // An answer is either in time or too late, never lost in between.
+    let closed = std::sync::Arc::new(std::sync::Mutex::new(false));
     let mut names = Vec::new();
     for (i, s) in sources.into_iter().enumerate() {
         names.push((s.name, s.folder));
-        let (tx, late) = (tx.clone(), late.clone());
+        let (tx, late, closed) = (tx.clone(), late.clone(), closed.clone());
         std::thread::spawn(move || {
             let r = (s.read)();
             let ok = r.is_ok();
-            // Nobody waiting any more: it was too slow. Read again, if there's something to read.
-            if tx.send((i, r)).is_err() && ok {
+            let closed = closed.lock().unwrap();
+            let too_late = *closed || tx.send((i, r)).is_err();
+            drop(closed);
+            // Read again, if there's something to read.
+            if too_late && ok {
                 late();
             }
         });
@@ -413,7 +418,18 @@ fn read_with(
     let mut all = Vec::new();
     let mut answered = vec![false; names.len()];
     let until = Instant::now() + patience;
-    while let Ok((i, r)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+    let mut waiting = true;
+    loop {
+        let (i, r) = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(a) => a,
+            // What came until it's closed still counts.
+            Err(_) if waiting => {
+                *closed.lock().unwrap() = true;
+                waiting = false;
+                continue;
+            }
+            Err(_) => break,
+        };
         answered[i] = true;
         match r {
             Ok(v) if names[i].1 => all.extend(v),
@@ -449,7 +465,6 @@ pub fn drive_of(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     fn dir(name: &str) -> PathBuf {
@@ -496,24 +511,64 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The slow one answers only once the shelf is there, so it can't have waited.
     #[test]
     fn a_slow_folder_doesnt_hold_up_the_rest_and_asks_again_when_it_answers() {
         let d = dir("slow");
         let s = Shelf { folders: vec![d.join("a"), d.join("b")], ..Default::default() };
-        let asked = Arc::new(AtomicUsize::new(0));
-        let n = asked.clone();
-        let t = Instant::now();
-        let l = read_with(&s, Sort::default(), None, Duration::from_millis(300), move || { n.fetch_add(1, Ordering::SeqCst); }, |p: &Path| {
+        let (asked, was_asked) = channel();
+        let (answer, gate) = channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(gate));
+        let l = read_with(&s, Sort::default(), None, Duration::from_secs(3), move || asked.send(()).unwrap(), move |p: &Path| {
             if p.ends_with("b") {
-                std::thread::sleep(Duration::from_millis(900));
+                gate.lock().unwrap().recv().unwrap();
             }
             entries::list_dir(p)
         }, |_| unreachable!());
-        assert!(t.elapsed() < Duration::from_millis(800), "waited {:?}", t.elapsed());
         assert_eq!(names(&l), ["a/one.txt"]);
-        assert!(l.notes[0].contains("hasn't answered"), "{:?}", l.notes);
-        std::thread::sleep(Duration::from_millis(1000));
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(l.notes.len() == 1 && l.notes[0].contains("hasn't answered"), "{:?}", l.notes);
+        assert!(was_asked.try_recv().is_err(), "nothing to read again yet");
+        answer.send(()).unwrap();
+        was_asked.recv_timeout(Duration::from_secs(60)).expect("read again");
+        assert!(was_asked.recv().is_err(), "only once");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A folder that answers just as the wait ends: it shows, or it's read
+    /// again. Not neither.
+    #[test]
+    fn an_answer_at_the_last_moment_isnt_lost() {
+        let d = dir("moment");
+        let s = Shelf { folders: vec![d.join("a")], ..Default::default() };
+        let (mut shown, mut again) = (0, 0);
+        // Later after one that was in time, sooner after one that wasn't: that
+        // keeps it at the moment the wait ends, on any computer. In big steps
+        // while that's far away.
+        let (mut after, mut step, mut same, mut was_shown) = (1_000_000u64, 3_000, 0, true);
+        for i in 0..4000 {
+            let (asked, was_asked) = channel();
+            let until = Instant::now() + Duration::from_nanos(after);
+            let l = read_with(&s, Sort::default(), None, Duration::from_millis(1), move || asked.send(()).unwrap(), move |p: &Path| {
+                let v = entries::list_dir(p);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                v
+            }, |_| unreachable!());
+            if l.entries.is_empty() {
+                was_asked.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("lost at {i}, after {shown} shown and {again} read again"));
+                again += 1;
+            } else {
+                assert!(l.notes.is_empty() && was_asked.recv().is_err(), "both, at {i}");
+                shown += 1;
+            }
+            let now_shown = !l.entries.is_empty();
+            same = if now_shown == was_shown { same + 1 } else { 0 };
+            step = if same > 8 { (step * 2).min(1_000_000) } else { (step / 2).max(3_000) };
+            after = if now_shown { after + step } else { after.saturating_sub(step) };
+            was_shown = now_shown;
+        }
+        assert!(shown > 100 && again > 100, "hardly ever close: {shown} {again}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
