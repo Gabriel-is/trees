@@ -413,6 +413,25 @@ pub fn thumbnail(path: &Path, px: u32, cached_only: bool) -> Option<(u32, u32, V
     }
 }
 
+/// Whether the top folder `root` is a drive of this PC, not on the network.
+/// Asks Windows, not the drive.
+pub fn in_this_pc(root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(p)) = root.components().next() else { return false };
+        let (Prefix::Disk(d) | Prefix::VerbatimDisk(d)) = p.kind() else { return false };
+        const DRIVE_REMOTE: u32 = 4;
+        // SAFETY: a null-terminated string that outlives the call.
+        unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&windows::core::HSTRING::from(format!("{}:\\", d as char))) != DRIVE_REMOTE }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        true
+    }
+}
+
 /// A video's length from the shell's property store (no decoding). Windows only.
 pub fn media_duration(path: &Path) -> Option<f64> {
     #[cfg(windows)]

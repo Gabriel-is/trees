@@ -2,7 +2,7 @@
 //! preview pane, the status bar, dialogs, keyboard shortcuts, and every
 //! action those can trigger.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -367,7 +367,7 @@ impl App {
             // A one-off launch: don't let closing it replace the saved tabs.
             settings.keep_saved_tabs = true;
             // A file: open its folder with the file selected.
-            if p.is_dir() {
+            if crate::dircache::folder_soon(&p) {
                 tabs.push(Tab::new(Location::Folder(p)));
             } else if let Some(dir) = p.parent() {
                 let mut t = Tab::new(Location::Folder(dir.to_path_buf()));
@@ -375,7 +375,10 @@ impl App {
                 tabs.push(t);
             }
         } else {
-            let saved: Vec<PathBuf> = settings.tabs.iter().filter(|p| Location::saved_shelf(p, &settings.shelves).is_some() || p.is_dir()).cloned().collect();
+            let (shelves, folders): (Vec<PathBuf>, Vec<PathBuf>) = settings.tabs.iter().cloned().partition(|p| Location::saved_shelf(p, &settings.shelves).is_some());
+            let there = crate::dircache::still_folders(&folders, crate::dircache::WAIT, crate::dircache::surely_gone);
+            let gone: HashSet<&PathBuf> = folders.iter().zip(there).filter(|(_, there)| !there).map(|(p, _)| p).collect();
+            let saved: Vec<PathBuf> = settings.tabs.iter().filter(|p| shelves.contains(p) || !gone.contains(p)).cloned().collect();
             // Pinned tabs first, as they were.
             let (order, pins) = crate::tabstrip::pinned_first(&saved, &settings.pinned_tabs);
             tab_pins = pins;
@@ -647,20 +650,15 @@ impl App {
         )
     }
 
-    /// Asks the disk only when nothing here tells: Windows takes 20 s and more
-    /// to say that another computer isn't there, and the window would wait.
+    /// Asks the disk only when nothing here tells, and doesn't wait for it long.
     /// A tab reads its folder on a thread, and shows what went wrong.
     fn is_folder(&self, p: &Path) -> bool {
-        folder_by_itself(p) || self.settings.pinned.iter().chain(&self.settings.recent).any(|f| f == p) || listed_folder(&self.tab_ref().entries, p) || p.is_dir()
+        known_folder(p, self.settings.pinned.iter().chain(&self.settings.recent), &self.tab_ref().entries, crate::dircache::folder_soon)
     }
 
     /// Open trees' own menu for `paths` at the mouse.
     fn open_trees_menu(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        let first_dir = paths.first().is_some_and(|p| match self.tab_ref().entries.iter().find(|e| e.path == *p) {
-            // A search lists a link to a folder as a link: ask the disk, once.
-            Some(e) if !e.is_link => e.is_dir,
-            _ => p.is_dir(),
-        });
+        let first_dir = paths.first().is_some_and(|p| self.is_folder(p));
         self.fallback = Some(TreesMenu { paths: Arc::new(paths), pos: ctx.pointer_latest_pos().unwrap_or_default(), first_dir });
     }
 
@@ -1865,10 +1863,10 @@ impl App {
                     let p = entries::resolve_typed_path(&typed, &cur);
                     if self.is_folder(&p) {
                         self.actions.push(Action::Open(p));
-                    } else if p.is_file() {
-                        self.actions.push(Action::Reveal(p));
-                    } else {
+                    } else if crate::dircache::soon(&p) == Some(crate::dircache::Seen::Missing) {
                         self.toast(format!("Windows can't find '{typed}'."));
+                    } else {
+                        self.actions.push(Action::Reveal(p));
                     }
                 }
             }
@@ -1995,9 +1993,8 @@ impl App {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                 let _ = r;
                 if let Some(p) = resp.dnd_release_payload::<crate::browser::DragFiles>() {
-                    for f in p.0.iter().filter(|f| f.is_dir()) {
-                        self.actions.push(Action::Pin(f.clone()));
-                    }
+                    let pins: Vec<Action> = p.0.iter().filter(|f| self.is_folder(f)).cloned().map(Action::Pin).collect();
+                    self.actions.extend(pins);
                 }
             }
             let mut reorder = None;
@@ -2144,7 +2141,7 @@ impl App {
                 }
             }
             if let Some(p) = r.dnd_release_payload::<crate::browser::DragFiles>() {
-                let dirs: Vec<PathBuf> = p.0.iter().filter(|f| f.is_dir()).cloned().collect();
+                let dirs: Vec<PathBuf> = p.0.iter().filter(|f| self.is_folder(f)).cloned().collect();
                 self.group_add(gi, &dirs);
             }
             let here = self.current_dir();
@@ -2934,10 +2931,13 @@ fn folder_by_itself(p: &Path) -> bool {
     p.has_root() && p.parent().is_none()
 }
 
-/// The listing on screen has it as a folder. A search lists a link to a
-/// folder as a link, so that one isn't known.
-fn listed_folder(entries: &[Entry], p: &Path) -> bool {
-    entries.iter().any(|e| e.is_dir && !e.is_link && e.path == p)
+/// Whether `p` is a folder. Only asks when it isn't on screen or saved as one.
+/// A search lists a link to a folder as a link, so that one is asked about.
+fn known_folder<'a>(p: &Path, mut saved: impl Iterator<Item = &'a PathBuf>, entries: &[Entry], ask: impl FnOnce(&Path) -> bool) -> bool {
+    if let Some(e) = entries.iter().find(|e| e.path == p).filter(|e| e.is_dir || !e.is_link) {
+        return e.is_dir;
+    }
+    folder_by_itself(p) || saved.any(|f| f == p) || ask(p)
 }
 
 #[cfg(test)]
@@ -2954,10 +2954,41 @@ mod close_tests {
         std::fs::create_dir_all(d.join("link")).unwrap();
         std::fs::write(d.join("file"), "x").unwrap();
         let mut l = crate::entries::list_dir(&d).unwrap();
-        l.iter_mut().find(|e| e.name == "link").unwrap().is_link = true;
+        let link = l.iter_mut().find(|e| e.name == "link").unwrap();
+        (link.is_link, link.is_dir) = (true, false);
         std::fs::remove_dir_all(&d).unwrap();
-        for (n, yes) in [("dir", true), ("file", false), ("link", false), ("new", false)] {
-            assert_eq!(super::listed_folder(&l, &d.join(n)), yes, "{n}");
+        let saved = [d.join("pinned")];
+        let known = |p: PathBuf| super::known_folder(&p, saved.iter(), &l, |p| panic!("the disk was asked about {}", p.display()));
+        assert!(known(d.join("dir")) && known(d.join("pinned")) && known(r"Q:\".into()) && known(r"\\nobody\share".into()));
+        assert!(!known(d.join("file")));
+        for n in ["link", "new"] {
+            for answer in [true, false] {
+                let asked = std::cell::Cell::new(0);
+                let ask = |_: &Path| { asked.set(asked.get() + 1); answer };
+                assert_eq!((super::known_folder(&d.join(n), saved.iter(), &l, ask), asked.get()), (answer, 1), "{n}");
+            }
+        }
+    }
+
+    /// A question to a disk or another computer can take 20 s and more, and
+    /// the window stands still meanwhile. They go through `dircache`, or run on
+    /// a thread and say so.
+    #[test]
+    fn the_window_never_asks_a_disk_directly() {
+        for (name, code) in [
+            ("main.rs", include_str!("main.rs")),
+            ("app.rs", include_str!("app.rs")),
+            ("browser.rs", include_str!("browser.rs")),
+            ("tab.rs", include_str!("tab.rs")),
+            ("app/folders.rs", include_str!("app/folders.rs")),
+            ("app/shelves.rs", include_str!("app/shelves.rs")),
+        ] {
+            let code = code.replace("\r\n", "\n");
+            let code = code.split("#[cfg(test)]\nmod ").next().unwrap();
+            for (i, line) in code.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
+                let asks = [".is_dir()", ".is_file()", ".exists()", "metadata(", "canonicalize(", "read_dir("].iter().any(|q| line.contains(q));
+                assert!(!asks || line.contains("m.is_dir()") || line.contains("// on a thread"), "{name}:{}: {}", i + 1, line.trim());
+            }
         }
     }
 

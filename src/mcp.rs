@@ -705,7 +705,7 @@ pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
             }
             let mut sum = crate::folderinfo::summarize(&p, &env.stop, 400_000, 20_000).ok_or_else(|| format!("Can't read {}.", p.display()))?;
             if let Some((r, names)) = view::load_scan_covering(&p) {
-                if let Some(n) = r.tree.at(&names) {
+                if let Some(n) = r.tree.at(&names).filter(|n| !n.denied) {
                     crate::folderinfo::merge_scan(&mut sum, &crate::folderinfo::ScanFacts::from_node(&p, n));
                 }
             }

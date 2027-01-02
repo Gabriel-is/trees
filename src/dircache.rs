@@ -32,6 +32,60 @@ fn look(p: &Path) -> Seen {
     }
 }
 
+/// The longest the window waits for a disk or another computer.
+pub const WAIT: Duration = Duration::from_millis(500);
+
+/// Asks about all these paths at once, each on its own thread, and waits up to
+/// `wait` for the answers altogether. None: no answer yet. Windows takes 20 s
+/// and more to say that another computer isn't there.
+pub fn ask_all<T: Send + 'static>(paths: &[PathBuf], wait: Duration, ask: impl Fn(&Path) -> T + Send + Sync + 'static) -> Vec<Option<T>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ask = Arc::new(ask);
+    for (i, p) in paths.iter().cloned().enumerate() {
+        let (tx, ask) = (tx.clone(), ask.clone());
+        // No thread: it stays without an answer.
+        let _ = std::thread::Builder::new().name("disk-question".into()).spawn(move || tx.send((i, ask(&p))));
+    }
+    drop(tx);
+    let until = Instant::now() + wait;
+    let mut out: Vec<Option<T>> = paths.iter().map(|_| None).collect();
+    while let Ok((i, a)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        out[i] = Some(a);
+    }
+    out
+}
+
+/// What's at `p`, if that can be told soon.
+pub fn soon(p: &Path) -> Option<Seen> {
+    ask_all(&[p.to_path_buf()], WAIT, look).pop().flatten()
+}
+
+/// Whether to go into `p` as a folder. Without an answer its name decides: a
+/// tab shows that it's waiting, and what went wrong.
+pub fn folder_soon(p: &Path) -> bool {
+    as_folder(p, soon(p))
+}
+
+fn as_folder(p: &Path, seen: Option<Seen>) -> bool {
+    seen.map_or_else(|| p.extension().is_none(), |s| s == Seen::Folder)
+}
+
+/// Which of the saved tabs' folders are still to be opened: all but those that
+/// are surely gone. One whose computer is off stays, and its tab says so.
+pub fn still_folders(paths: &[PathBuf], wait: Duration, gone: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Vec<bool> {
+    ask_all(paths, wait, gone).into_iter().map(|g| g != Some(true)).collect()
+}
+
+/// No folder there, and its disk or computer says so itself.
+pub fn surely_gone(p: &Path) -> bool {
+    match std::fs::metadata(p) {
+        Ok(m) => !m.is_dir(),
+        // Rust says "not found" for a computer that's off, too.
+        Err(e) if cfg!(windows) => matches!(e.raw_os_error(), Some(2 | 3)),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     seen: Option<Seen>,
@@ -149,6 +203,39 @@ mod tests {
         drop(held);
         wait_for(|| c.known(Path::new(r"\\nas\share")) == Some(false));
         assert!(!c.is_dir(Path::new(r"\\nas\share")));
+    }
+
+    #[test]
+    fn nobody_waits_longer_than_said() {
+        let paths: Vec<PathBuf> = ["here", "off", "gone", "off too"].map(PathBuf::from).into();
+        let ask = |p: &Path| {
+            if p.to_string_lossy().starts_with("off") {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            p.ends_with("gone")
+        };
+        let t = Instant::now();
+        assert_eq!(ask_all(&paths, Duration::from_secs(2), ask), [Some(false), None, Some(true), None]);
+        assert_eq!(still_folders(&paths, Duration::from_secs(2), ask), [true, true, false, true]);
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        // All there: no waiting at all.
+        let t = Instant::now();
+        assert_eq!(still_folders(&paths[..1], Duration::from_secs(60), ask), [true]);
+        assert!(t.elapsed() < Duration::from_secs(20));
+        assert_eq!(WAIT, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn what_cant_be_told_goes_by_its_name() {
+        for (p, seen, yes) in [("a", None, true), ("a.txt", None, false), ("a", Some(Seen::File), false), ("a", Some(Seen::Missing), false), ("a.txt", Some(Seen::Folder), true)] {
+            assert_eq!(as_folder(Path::new(p), seen), yes, "{p} {seen:?}");
+        }
+        let d = std::env::temp_dir().join(format!("trees-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("file"), b"x").unwrap();
+        assert!(folder_soon(&d) && !folder_soon(&d.join("file")));
+        assert!(!surely_gone(&d) && surely_gone(&d.join("file")) && surely_gone(&d.join("no")) && surely_gone(&d.join("no/no")));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// Opening a file twice: neither asking about it nor a finished check may

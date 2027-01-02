@@ -102,8 +102,10 @@ pub struct Summary {
     pub partial: bool,
     /// Totals came from a saved space scan.
     pub from_scan: bool,
-    /// Couldn't be read at all.
+    /// Couldn't be read at all: the numbers are 0 then, and mean nothing.
     pub denied: bool,
+    /// Folders further in that couldn't be read: what's in them isn't counted.
+    pub unread: u64,
 }
 
 impl Default for FolderKind {
@@ -146,6 +148,9 @@ impl Summary {
 
     /// Plain text for the clipboard (readable) ...
     pub fn to_text(&self, path: &Path) -> String {
+        if self.unknown() {
+            return format!("{}\n{UNKNOWN}\n", path.display());
+        }
         let mut s = format!("{}\n{} ({}), {} in {} folders\n", path.display(), self.size_label(), self.kind.label(), self.files_label(), group(self.dirs));
         for t in self.top_by_size(6) {
             s.push_str(&format!("  {:<10} {:>6} files  {}\n", kind_label(t.kind), group(t.files), entries::human_size(t.bytes)));
@@ -159,13 +164,33 @@ impl Summary {
         if self.partial && !self.from_scan {
             s.push_str("(counted part of it; totals are at least this)\n");
         }
+        if let Some(u) = self.unread_label() {
+            s.push_str(&format!("({u})\n"));
+        }
         s
     }
 
-    /// ... and structured, for an agent.
+    /// Nothing is known about what's in it, also not from a space scan.
+    pub fn unknown(&self) -> bool {
+        self.denied && !self.from_scan
+    }
+
+    /// "3 folders in it couldn't be read, and aren't counted"
+    pub fn unread_label(&self) -> Option<String> {
+        let n = self.unread;
+        (n > 0 && !self.from_scan).then(|| format!("{} folder{} in it couldn't be read, and {} counted", group(n), if n == 1 { "" } else { "s" }, if n == 1 { "isn't" } else { "aren't" }))
+    }
+
+    /// ... and structured, for an agent. Without numbers if it couldn't be
+    /// read: zeros would say it's empty.
     pub fn to_json(&self, path: &Path) -> serde_json::Value {
+        if self.unknown() {
+            return serde_json::json!({"path": path.display().to_string(), "could_read": false});
+        }
         serde_json::json!({
             "path": path.display().to_string(),
+            "could_read": true,
+            "folders_not_read": if self.from_scan { 0 } else { self.unread },
             "kind": format!("{:?}", self.kind),
             "bytes": self.bytes,
             "files": self.files,
@@ -182,6 +207,8 @@ impl Summary {
         })
     }
 }
+
+pub const UNKNOWN: &str = "trees couldn't look inside, so what's in it isn't known.";
 
 pub fn kind_label(k: Kind) -> &'static str {
     match k {
@@ -336,6 +363,7 @@ pub fn summarize(dir: &Path, cancel: &AtomicBool, max_entries: u64, max_ms: u64)
                     s.denied = true;
                     return Some(s);
                 }
+                s.unread += 1;
                 continue;
             }
         };
@@ -738,6 +766,28 @@ pub mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A folder further in that Windows keeps us out of.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_further_in_that_cant_be_read_is_counted() {
+        let d = std::env::temp_dir().join(format!("trees-unread-{}", std::process::id()));
+        let shut = d.join("a").join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::write(d.join("a").join("x.txt"), "12345").unwrap();
+        // Everyone may not list it, then everyone may again.
+        let icacls = |args: &[&str]| assert!(std::process::Command::new("icacls").arg(&shut).args(args).output().unwrap().status.success());
+        icacls(&["/deny", "*S-1-1-0:(RD)"]);
+        let s = summarize(&d, &AtomicBool::new(false), 1000, 10_000);
+        icacls(&["/remove:d", "*S-1-1-0"]);
+        std::fs::remove_dir_all(&d).unwrap();
+        let s = s.unwrap();
+        assert_eq!((s.unread, s.denied, s.bytes, s.dirs), (1, false, 5, 2));
+        assert_eq!(s.unread_label().unwrap(), "1 folder in it couldn't be read, and isn't counted");
+        assert!(s.to_text(&d).contains("couldn't be read"));
+        assert_eq!(s.to_json(&d)["folders_not_read"], 1);
+        assert!(Summary { unread: 1, from_scan: true, ..s }.unread_label().is_none());
+    }
+
     #[test]
     fn summarize_stops_at_budget_and_cancel() {
         let d = temp_tree("budget");
@@ -745,7 +795,13 @@ pub mod tests {
         assert!(s.partial);
         assert!(s.files + s.dirs <= 2);
         assert!(summarize(&d, &AtomicBool::new(true), 10_000, 10_000).is_some(), "small folders finish before the first cancel check");
-        assert!(summarize(&d.join("missing"), &AtomicBool::new(false), 10, 10).unwrap().denied);
+        let mut no = summarize(&d.join("missing"), &AtomicBool::new(false), 10, 10).unwrap();
+        assert!(no.denied);
+        assert_eq!(no.to_json(Path::new("/x")), serde_json::json!({"path": "/x", "could_read": false}));
+        assert!(no.to_text(Path::new("/x")).ends_with("isn't known.\n"));
+        // A space scan could read it: its numbers count.
+        merge_scan(&mut no, &ScanFacts { bytes: 7, ..Default::default() });
+        assert_eq!((&no.to_json(Path::new("/x"))["bytes"], &no.to_json(Path::new("/x"))["could_read"]), (&7.into(), &true.into()));
         fs::remove_dir_all(&d).unwrap();
     }
 
