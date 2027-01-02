@@ -10,6 +10,7 @@
 mod agentcopy;
 mod app;
 mod browser;
+mod camera;
 mod claude;
 mod clickguard;
 mod cloud;

@@ -85,6 +85,9 @@ pub(super) struct PictureUi {
     /// What the person already has in a copy.
     kept: Option<Edit>,
     leaving: Option<Leave>,
+    /// Saved with something blacked out, and it still says where it was taken:
+    /// this file's name, until the person has seen the message.
+    says_where: Option<String>,
     /// The shared tags (`labels::db_path`).
     labels: PathBuf,
 }
@@ -287,7 +290,9 @@ struct Saved {
     stamp: Option<(u64, std::time::SystemTime)>,
     by_agent: bool,
     /// What didn't come along to the changed file.
-    note: Option<&'static str>,
+    notes: Vec<String>,
+    /// `Opened::still_says_where`
+    says_where: bool,
     /// `Edit::soft_text`
     soft: bool,
 }
@@ -392,6 +397,7 @@ impl PictureUi {
             soft: false,
             kept: None,
             leaving: None,
+            says_where: None,
         }
     }
 
@@ -424,7 +430,43 @@ impl PictureUi {
 
     /// In the middle of something by hand.
     fn busy(&self) -> bool {
-        self.holding || self.draw.making.is_some() || self.draw.adding.is_some() || self.crop.is_some() || self.draft.is_some() || self.size.is_some() || self.leaving.is_some()
+        self.asks() || self.holding || self.draw.making.is_some() || self.draw.adding.is_some() || self.crop.is_some() || self.draft.is_some() || self.size.is_some() || self.leaving.is_some()
+    }
+
+    /// A question or a message is up that waits for an answer.
+    fn asks(&self) -> bool {
+        self.saving.is_none() && (self.leaving.is_some() || self.says_where.is_some())
+    }
+
+    /// Not to be closed yet: it has changes, or something the person must see.
+    fn holds(&self) -> bool {
+        self.unsaved() || self.saving.is_some() || self.says_where.is_some()
+    }
+
+    /// Where they were going when they saved. Waits until the message is seen:
+    /// a window that closes would take it along.
+    fn go_on(&mut self) -> Option<Leave> {
+        if self.says_where.is_some() { None } else { self.leaving.take() }
+    }
+
+    /// The message about the place. It goes only by its button, so an Esc or
+    /// Enter meant for something else doesn't close it. True: seen.
+    fn place_message(&mut self, ctx: &egui::Context, th: &Theme) -> bool {
+        let Some(name) = &self.says_where else { return false };
+        let mut seen = false;
+        modal(ctx, th, "picture-place", |ui| {
+            ui.heading("This picture still says where it was taken");
+            ui.add_space(6.0);
+            ui.label(format!("You blacked something out in {name}, but the place the camera wrote down is still in the file. Anyone you send it to can read it."));
+            ui.add_space(4.0);
+            ui.label("To share it without the place, use Save a copy and send the copy.");
+            ui.add_space(12.0);
+            seen = ui.add(egui::Button::new(RichText::new("Got it").color(Color32::WHITE)).fill(th.accent)).clicked();
+        });
+        if seen {
+            self.says_where = None;
+        }
+        seen
     }
 
     /// What's on screen: with the crop tool open, all of the picture.
@@ -492,9 +534,12 @@ impl PictureUi {
     /// Takes in that it's been saved: what to tell the person.
     fn was_saved(&mut self, s: Saved) -> Vec<String> {
         let over = s.stamp.is_some();
+        if s.says_where {
+            self.says_where = Some(s.at.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        }
         let name = s.at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut told = vec![if over { format!("Saved {name}. The one before is in the Recycle Bin.") } else { format!("Saved a copy: {name}") }];
-        told.extend(s.note.map(String::from));
+        told.extend(s.notes);
         if s.soft {
             told.push("The very big text in it is a little softer than it looks here.".into());
         }
@@ -546,7 +591,7 @@ impl PictureUi {
         let (opened, edit, path, was, labels, c) = (opened.clone(), self.history.now().clone(), self.path.clone(), self.stamp, self.labels.clone(), ctx.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &labels).map(|(at, note)| Saved { by_agent, stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, soft: edit.soft_text(opened.pixels.dimensions()), edit, note });
+            let r = write(&opened, &edit, &path, format, copy.is_some(), was, &labels).map(|(at, notes)| Saved { says_where: copy.is_none() && opened.still_says_where(&edit, format), by_agent, stamp: copy.is_none().then(|| stamp(&at)).flatten(), at, soft: edit.soft_text(opened.pixels.dimensions()), edit, notes });
             let _ = tx.send(r.map_err(|e| format!("{e:#}")));
             c.request_repaint();
         });
@@ -555,20 +600,20 @@ impl PictureUi {
     }
 }
 
-fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>, labels: &Path) -> anyhow::Result<(PathBuf, Option<&'static str>)> {
+fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, was: Option<(u64, std::time::SystemTime)>, labels: &Path) -> anyhow::Result<(PathBuf, Vec<String>)> {
     let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no folder to save in"))?;
     anyhow::ensure!(copy || format.keeps_see_through() || opened.pixels.pixels().all(|p| p[3] == 255), "its see-through parts would turn white. Save a PNG copy instead");
-    let bytes = picture::encode(opened, edit, format)?;
+    let bytes = picture::encode(opened, edit, format, !copy)?;
     if copy {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        return Ok((fileops::write_new(dir, &format!("{stem} (edited).{}", format.extension()), &bytes)?, None));
+        return Ok((fileops::write_new(dir, &format!("{stem} (edited).{}", format.extension()), &bytes)?, Vec::new()));
     }
     anyhow::ensure!(stamp(path) == was, "another program changed {} since it was opened. Save a copy instead", path.display());
     // Tags belong to what's in a file, so they're put on the new contents.
     // No store yet: nothing has a tag.
     let store = labels.is_file().then(|| Labels::open_at(labels).and_then(|l| Ok((l.hash_for(path)?, l))));
     fileops::write_over(path, &bytes)?;
-    let note = store.and_then(|s| {
+    let labels = store.and_then(|s| {
         let carry = || {
             let (old, l) = s?;
             l.carry(&old, &l.hash_for(path)?)?;
@@ -580,7 +625,9 @@ fn write(opened: &Opened, edit: &Edit, path: &Path, format: Format, copy: bool, 
             Err(_) => Some("Its tags couldn't be moved to the changed picture."),
         }
     });
-    Ok((path.to_path_buf(), note))
+    let mut told: Vec<String> = labels.map(String::from).into_iter().collect();
+    told.extend(opened.not_kept(format));
+    Ok((path.to_path_buf(), told))
 }
 
 /// Keeps a crop inside the picture, and in the shape asked for. `shape`:
@@ -673,7 +720,7 @@ impl App {
             p.settle();
         }
         match &mut self.picture {
-            Some(p) if p.unsaved() || p.saving.is_some() => {
+            Some(p) if p.holds() => {
                 p.leaving = Some(how);
                 false
             }
@@ -706,7 +753,7 @@ impl App {
     pub(super) fn picture_holds_window(&mut self) -> bool {
         let Some(p) = &mut self.picture else { return false };
         p.settle();
-        if !p.unsaved() && p.saving.is_none() {
+        if !p.holds() {
             return false;
         }
         p.leaving = Some(Leave::Quit);
@@ -742,7 +789,7 @@ impl App {
             Ok(s) => {
                 self.thumbs.forget(&s.at);
                 let told = p.was_saved(s);
-                let leaving = p.leaving.take();
+                let leaving = p.go_on();
                 for t in told {
                     self.toast(t);
                 }
@@ -804,12 +851,12 @@ impl App {
 
     /// Its question is up, or will be.
     pub(super) fn picture_asks(&self) -> bool {
-        self.picture.as_ref().is_some_and(|p| p.leaving.is_some() && p.saving.is_none())
+        self.picture.as_ref().is_some_and(|p| p.asks())
     }
 
     fn picture_keys(&mut self, ctx: &egui::Context) {
         let Some(p) = &mut self.picture else { return };
-        if p.leaving.is_some() {
+        if p.leaving.is_some() || p.asks() {
             return;
         }
         // A box or a menu that's open has the keys, but for the size's own.
@@ -1000,12 +1047,12 @@ impl App {
                 if p.saving.is_some() {
                     ui.spinner();
                 } else {
-                    if ui.add_enabled(p.changed(), egui::Button::new("Save")).on_hover_text("Ctrl+S. The one before goes to the Recycle Bin. The new one has no camera details: date taken, place.").clicked() {
+                    if ui.add_enabled(p.changed(), egui::Button::new("Save")).on_hover_text("Ctrl+S. The one before goes to the Recycle Bin. Date, camera and place stay in it.").clicked() {
                         save = Some(None);
                     }
                     ui.menu_button("Save a copy", |ui| {
                         for (label, f) in [("JPG, small", Format::Jpeg(92)), ("PNG, exact", Format::Png), ("WebP, exact", Format::WebP), ("BMP", Format::Bmp)] {
-                            if ui.button(label).clicked() {
+                            if ui.button(label).on_hover_text("Without date, camera and place, so they don't go along when you share it.").clicked() {
                                 save = Some(Some(f));
                                 ui.close_menu();
                             }
@@ -1035,8 +1082,16 @@ impl App {
         if let Some(p) = self.picture.as_mut().filter(|p| p.leaving.is_some()) {
             p.crop = None;
         }
-        let Some(p) = &self.picture else { return };
-        let Some(how) = p.leaving.clone().filter(|_| p.saving.is_none()) else { return };
+        let Some(p) = self.picture.as_mut().filter(|p| p.asks()) else { return };
+        if p.says_where.is_some() {
+            if p.place_message(ctx, &th) {
+                if let Some(how) = p.go_on() {
+                    self.leave_picture(how, ctx);
+                }
+            }
+            return;
+        }
+        let Some(how) = p.leaving.clone() else { return };
         let moving = p.picture.as_ref().is_some_and(|p| p.0.moving);
         let over = !moving && Format::of(&p.path).is_some();
         let (mut stay, mut drop, mut save) = (false, false, false);
@@ -1200,6 +1255,106 @@ mod tests {
     }
 
     #[test]
+    fn only_the_picture_itself_keeps_what_its_camera_wrote() {
+        use image::ImageEncoder;
+        let d = std::env::temp_dir().join(format!("trees-picture-camera-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (path, db) = (d.join("a.png"), d.join("none.db"));
+        let mut e = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
+        e.set_exif_metadata(crate::camera::tests::from_a_phone(true)).unwrap();
+        e.write_image(&[9; 20 * 10 * 3], 20, 10, image::ExtendedColorType::Rgb8).unwrap();
+        let pic = picture::decode(&picture::read(&path).unwrap()).unwrap();
+        for (copy, kept) in [(true, false), (false, true)] {
+            let (at, told) = write(&pic, &Edit::default(), &path, Format::Png, copy, stamp(&path), &db).unwrap();
+            assert_eq!(told.len(), !copy as usize, "the maker's notes: {told:?}");
+            let now = std::fs::read(at).unwrap();
+            assert_eq!(now.windows(19).any(|w| w == b"2026:07:04 18:30:00"), kept, "copy: {copy}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// From the file to the message: it's there when it should be, only then,
+    /// and nothing closes the picture or the window before it was seen.
+    #[test]
+    fn a_place_left_in_a_blacked_out_picture_is_said_until_seen() {
+        use image::ImageEncoder;
+        let d = std::env::temp_dir().join(format!("trees-picture-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (ctx, th) = (egui::Context::default(), Theme::named("", true));
+        let time = std::cell::Cell::new(0.0);
+        // What's written on screen, and whether it was closed.
+        let shown = |p: &mut PictureUi, events: Vec<egui::Event>| {
+            let (mut seen, mut text, mut button) = (false, String::new(), None);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0))), time: Some(time.get()), events, ..Default::default() };
+            time.set(time.get() + 0.05);
+            let out = ctx.run(input, |ctx| seen = p.place_message(ctx, &th));
+            for s in out.shapes {
+                if let egui::Shape::Text(t) = s.shape {
+                    text += t.galley.text();
+                    text.push('\n');
+                    if t.galley.text() == "Got it" {
+                        button = Some(t.visual_bounding_rect().center());
+                    }
+                }
+            }
+            (seen, text, button)
+        };
+        for (name, place, hide, copy, said) in [("hidden", true, true, false, true), ("copy", true, true, true, false), ("plain", true, false, false, false), ("nowhere", false, true, false, false)] {
+            let path = d.join(format!("{name}.png"));
+            let mut e = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
+            if place {
+                e.set_exif_metadata(crate::camera::tests::from_a_phone(true)).unwrap();
+            }
+            e.write_image(&[9; 20 * 10 * 3], 20, 10, image::ExtendedColorType::Rgb8).unwrap();
+            let mut p = PictureUi::open(path, Vec::new(), &ctx);
+            p.labels = d.join("none.db");
+            for _ in 0..1000 {
+                p.poll(&ctx);
+                if p.picture.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            p.change(Edit::turn_right);
+            if hide {
+                p.add_layer(crate::layers::Layer::new(1, crate::layers::Kind::BlackOut { half: [0.1; 2] }, [0.5; 2], [0; 3])).unwrap();
+            }
+            p.save(copy.then_some(Format::Png), false, &ctx).unwrap();
+            let s = p.saving.take().unwrap().recv().unwrap().unwrap();
+            p.leaving = Some(Leave::Quit); // trees is being closed
+            let told = p.was_saved(s);
+            assert!(!told.iter().any(|t| t.contains("where it was taken")), "not among the small ones: {told:?}");
+            if !said {
+                assert_eq!(shown(&mut p, vec![]).1, "", "{name}");
+                assert!(p.go_on() == Some(Leave::Quit), "{name}");
+                continue;
+            }
+            assert!(p.asks() && p.holds() && p.busy() && p.go_on().is_none());
+            // Also for a save that leads nowhere else.
+            p.leaving = None;
+            assert!(p.asks());
+            p.leaving = Some(Leave::Quit);
+            let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            let (mut text, mut button) = (String::new(), None);
+            for events in [vec![], vec![], vec![key(Key::Escape)], vec![key(Key::Enter)]] {
+                let (seen, t, b) = shown(&mut p, events);
+                time.set(time.get() + 3600.0); // it doesn't go by itself
+                assert!(!seen && p.says_where.is_some());
+                (text, button) = (t, b);
+            }
+            assert!(text.contains("still says where it was taken") && text.contains("hidden.png") && text.contains("Save a copy"), "{text}");
+            let at = button.unwrap();
+            let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            shown(&mut p, vec![egui::Event::PointerMoved(at)]);
+            shown(&mut p, vec![press(true)]);
+            assert!(shown(&mut p, vec![press(false)]).0, "its button closes it");
+            assert!(p.says_where.is_none() && !p.unsaved() && p.go_on() == Some(Leave::Quit));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn saving_over_keeps_tags_and_notices_other_programs() {
         let d = std::env::temp_dir().join(format!("trees-picture-tags-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -1213,7 +1368,7 @@ mod tests {
         let (pic, was) = (picture::decode(&picture::read(&path).unwrap()).unwrap(), stamp(&path));
         let mut e = Edit::default();
         e.turn_right();
-        assert_eq!(write(&pic, &e, &path, Format::Png, false, was, &db).unwrap(), (path.clone(), None));
+        assert_eq!(write(&pic, &e, &path, Format::Png, false, was, &db).unwrap(), (path.clone(), vec![]));
         let new = l.hash_for(&path).unwrap();
         assert!(new != old && l.is_favorite(&new).unwrap());
         assert_eq!(l.tags_of(&new).unwrap().len(), 1);
@@ -1293,9 +1448,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let ctx = egui::Context::default();
-        for (case, said) in [("tags", None), ("people", Some("have to be named again")), ("broken", Some("tags couldn't be moved"))] {
-            let (path, db) = (d.join(format!("{case}.png")), d.join(format!("{case}.db")));
-            image::RgbaImage::from_pixel(20, 10, image::Rgba([1, 2, 3, 255])).save(&path).unwrap();
+        for (case, said) in [("tags", None), ("people", Some("have to be named again")), ("broken", Some("tags couldn't be moved")), ("camera", Some("camera details")), ("words", Some("caption, keywords or stars"))] {
+            let in_file = match case {
+                "camera" => &b"Exif\0\0not readable"[..],
+                "words" => b"http://ns.adobe.com/xap/1.0/\0<x xmp:Rating=\"5\"/>",
+                _ => b"",
+            };
+            let ext = if in_file.is_empty() { "png" } else { "jpg" };
+            let (path, db) = (d.join(format!("{case}.{ext}")), d.join(format!("{case}.db")));
+            image::RgbImage::from_pixel(20, 10, image::Rgb([1, 2, 3])).save(&path).unwrap();
+            if !in_file.is_empty() {
+                let mut b = std::fs::read(&path).unwrap();
+                let len = (in_file.len() as u16 + 2).to_be_bytes();
+                b.splice(2..2, [&[0xFF, 0xE1], &len[..], in_file].concat());
+                std::fs::write(&path, b).unwrap();
+            }
             if case == "broken" {
                 std::fs::write(&db, "not a store ".repeat(500)).unwrap();
             } else {
@@ -1321,7 +1488,7 @@ mod tests {
             p.save(None, false, &ctx).unwrap();
             let s = p.saving.take().unwrap().recv().unwrap().unwrap();
             let told = p.was_saved(s);
-            assert_eq!(told[0], format!("Saved {case}.png. The one before is in the Recycle Bin."));
+            assert_eq!(told[0], format!("Saved {case}.{ext}. The one before is in the Recycle Bin."));
             assert_eq!(told.len(), 1 + said.iter().len(), "{told:?}");
             assert!(said.is_none_or(|t| told[1].contains(t)), "{case}: {told:?}");
         }

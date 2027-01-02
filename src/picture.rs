@@ -11,6 +11,7 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::{bmp::BmpEncoder, jpeg::JpegEncoder, png::{PngDecoder, PngEncoder}, webp::{WebPDecoder, WebPEncoder}};
 use image::{imageops, AnimationDecoder, DynamicImage, ExtendedColorType, ImageFormat, ImageDecoder, ImageEncoder, ImageReader, Rgba, RgbaImage};
 
+use crate::camera;
 use crate::layers::{self, Layer};
 use crate::tone::Tone;
 
@@ -30,6 +31,10 @@ pub struct Opened {
     pub pixels: Arc<RgbaImage>,
     /// What its colors mean (wide-color phones and cameras).
     icc: Option<Vec<u8>>,
+    /// What its camera wrote that can be kept.
+    details: Vec<u8>,
+    /// What else is in the file, and isn't in a saved one.
+    left_out: Vec<&'static str>,
     /// More than one frame; only the first is here.
     pub moving: bool,
 }
@@ -61,9 +66,12 @@ pub fn decode(bytes: &[u8]) -> Result<Opened> {
     let turned = decoder.orientation()?;
     // One for RGB only: the pixels are RGB from here on.
     let icc = decoder.icc_profile().ok().flatten().filter(|p| p.get(16..20) == Some(b"RGB "));
+    let (exif, xmp) = (decoder.exif_metadata().ok().flatten(), decoder.xmp_metadata().ok().flatten());
+    let details = exif.as_deref().and_then(camera::keep).unwrap_or_default();
+    let left_out = camera::left_out(bytes, exif.as_deref(), xmp.as_deref());
     let mut img = DynamicImage::from_decoder(decoder).context("the picture is damaged")?;
     img.apply_orientation(turned);
-    Ok(Opened { pixels: Arc::new(img.into_rgba8()), icc, moving: moves(bytes, w as u64 * h as u64) })
+    Ok(Opened { pixels: Arc::new(img.into_rgba8()), icc, details, left_out, moving: moves(bytes, w as u64 * h as u64) })
 }
 
 fn moves(bytes: &[u8], pixels: u64) -> bool {
@@ -467,24 +475,47 @@ impl Format {
     }
 }
 
-/// The finished file. Only pixels and what their colors mean go in: no place,
-/// camera or thumbnail from the original.
-pub fn encode(picture: &Opened, edit: &Edit, format: Format) -> Result<Vec<u8>> {
+impl Opened {
+    /// What to tell somebody who saved over it is gone from the file.
+    pub fn not_kept(&self, format: Format) -> Option<String> {
+        let mut gone = self.left_out.clone();
+        if format == Format::Bmp && !self.details.is_empty() && !gone.contains(&camera::DETAILS) {
+            gone.insert(0, camera::DETAILS);
+        }
+        let (last, rest) = gone.split_last()?;
+        let list = if rest.is_empty() { last.to_string() } else { format!("{} and {last}", rest.join(", ")) };
+        Some(format!("Not kept: {list}."))
+    }
+
+    /// Something in it was blacked out, and the file saved over still says
+    /// where it was taken. That may be the very thing they meant to hide.
+    pub fn still_says_where(&self, edit: &Edit, format: Format) -> bool {
+        format != Format::Bmp && camera::has_place(&self.details) && edit.layers.iter().any(|l| matches!(l.kind, layers::Kind::BlackOut { .. }))
+    }
+}
+
+/// The finished file: pixels and what their colors mean. With `details` also
+/// what the camera wrote, such as date and place. Never a thumbnail, which
+/// would show the picture as it was.
+pub fn encode(picture: &Opened, edit: &Edit, format: Format, details: bool) -> Result<Vec<u8>> {
     edit.fits(picture.pixels.dimensions())?;
     let img = edit.apply(&picture.pixels);
     let (w, h) = img.dimensions();
     let mut out = Cursor::new(Vec::new());
     let icc = picture.icc.clone();
+    let exif = (details && !picture.details.is_empty()).then(|| picture.details.clone());
     if format.keeps_see_through() {
         let all = img.pixels().any(|p| p[3] < 255);
         let (bytes, color) = if all { (img.into_raw(), ExtendedColorType::Rgba8) } else { (on_white(&img), ExtendedColorType::Rgb8) };
         if format == Format::Png {
             let mut e = PngEncoder::new(&mut out);
             icc.map(|i| e.set_icc_profile(i)).transpose().ok();
+            exif.map(|x| e.set_exif_metadata(x)).transpose()?;
             e.write_image(&bytes, w, h, color)?;
         } else {
             let mut e = WebPEncoder::new_lossless(&mut out);
             icc.map(|i| e.set_icc_profile(i)).transpose().ok();
+            exif.map(|x| e.set_exif_metadata(x)).transpose()?;
             e.write_image(&bytes, w, h, color)?;
         }
         return Ok(out.into_inner());
@@ -494,6 +525,7 @@ pub fn encode(picture: &Opened, edit: &Edit, format: Format) -> Result<Vec<u8>> 
         Format::Jpeg(quality) => {
             let mut e = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
             icc.map(|i| e.set_icc_profile(i)).transpose().ok();
+            exif.map(|x| e.set_exif_metadata(x)).transpose()?;
             e.write_image(&bytes, w, h, ExtendedColorType::Rgb8)?;
         }
         _ => BmpEncoder::new(&mut out).write_image(&bytes, w, h, ExtendedColorType::Rgb8)?,
@@ -532,7 +564,7 @@ mod tests {
     }
 
     fn opened(pixels: RgbaImage) -> Opened {
-        Opened { pixels: Arc::new(pixels), icc: None, moving: false }
+        Opened { pixels: Arc::new(pixels), icc: None, details: Vec::new(), left_out: Vec::new(), moving: false }
     }
 
     #[test]
@@ -606,7 +638,7 @@ mod tests {
         for name in ["a.png", "a.webp", "a.bmp", "a.JPG"] {
             let p = d.join(name);
             let f = Format::of(&p).unwrap();
-            std::fs::write(&p, encode(&opened(see.clone()), &e, f).unwrap()).unwrap();
+            std::fs::write(&p, encode(&opened(see.clone()), &e, f, false).unwrap()).unwrap();
             let back = open(&p).unwrap().pixels;
             assert_eq!(back.dimensions(), (8, 16), "{name}");
             // The corner was see-through: kept, or white.
@@ -659,16 +691,88 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A phone's picture lying on its side, in each kind of file that has
+    /// room for what the camera wrote.
+    #[test]
+    fn what_the_camera_wrote_is_kept_only_when_asked() {
+        use camera::tests::{from_a_phone, read};
+        let wrote = from_a_phone(true);
+        for format in [Format::Jpeg(92), Format::Png, Format::WebP] {
+            // As the phone saved it: all of it, lying down.
+            let phone = Opened { details: wrote.clone(), ..opened(small()) };
+            let pic = decode(&encode(&phone, &Edit::default(), format, true).unwrap()).unwrap();
+            assert_eq!(pic.pixels.dimensions(), (small().height(), small().width()), "turned upright");
+            let now = encode(&pic, &Edit::default(), format, true).unwrap();
+            assert!(!now.windows(11).any(|w| w == b"OLD PICTURE"));
+            let again = decode(&now).unwrap();
+            assert_eq!(again.pixels.dimensions(), pic.pixels.dimensions(), "not turned twice");
+            assert_eq!(read(&again.details).len(), 7);
+            only_known_parts(&now);
+            let (notes, all) = ("Not kept: the camera maker's own notes.", "Not kept: its camera details (date, place) and the camera maker's own notes.");
+            let mut edit = Edit::default();
+            assert_eq!((pic.not_kept(format).as_deref(), pic.not_kept(Format::Bmp).as_deref()), (Some(notes), Some(all)));
+            assert!(!pic.still_says_where(&edit, format), "nothing was hidden");
+            edit.layers.push(Arc::new(Layer::new(1, layers::Kind::BlackOut { half: [0.1; 2] }, [0.5; 2], [0; 3])));
+            assert!(pic.still_says_where(&edit, format) && !pic.still_says_where(&edit, Format::Bmp));
+            let no_place = Opened { details: Vec::new(), ..opened(small()) };
+            assert!(!no_place.still_says_where(&edit, format));
+            // A copy may be for others: no place, no camera.
+            let copy = encode(&pic, &Edit::default(), format, false).unwrap();
+            only_known_parts(&copy);
+            assert!(decode(&copy).unwrap().details.is_empty());
+        }
+    }
+
+    /// Nothing but pixels, what their colors mean and one block of camera
+    /// details: there's no other place where the old picture could be.
+    fn only_known_parts(file: &[u8]) {
+        let be = |b: &[u8]| b.iter().fold(0, |n, b| n << 8 | *b as usize);
+        let mut parts: Vec<String> = Vec::new();
+        let mut at;
+        if file.starts_with(b"\x89PNG") {
+            at = 8;
+            while at < file.len() {
+                parts.push(String::from_utf8_lossy(&file[at + 4..at + 8]).into());
+                at += be(&file[at..at + 4]) + 12;
+            }
+            parts.retain(|p| !["IHDR", "iCCP", "IDAT", "IEND"].contains(&&p[..]));
+        } else if file.starts_with(b"RIFF") {
+            at = 12;
+            while at < file.len() {
+                parts.push(String::from_utf8_lossy(&file[at..at + 4]).into());
+                at += (u32::from_le_bytes(file[at + 4..at + 8].try_into().unwrap()) as usize).next_multiple_of(2) + 8;
+            }
+            parts.retain(|p| !["VP8X", "VP8L", "ICCP"].contains(&&p[..]));
+        } else {
+            at = 2;
+            // Up to the pixels, which end the file.
+            while file[at + 1] != 0xDA {
+                let long = be(&file[at + 2..at + 4]);
+                match file[at + 1] {
+                    0xDB | 0xC0 | 0xC4 | 0xE0 => {}
+                    0xE1 if file[at + 4..].starts_with(b"Exif\0\0") => parts.push("eXIf".into()),
+                    0xE2 if file[at + 4..].starts_with(b"ICC_PROFILE\0") => {}
+                    m => parts.push(format!("{m:x}")),
+                }
+                at += long + 2;
+            }
+            let ends = file[at..].windows(2).position(|w| w == [0xFF, 0xD9]).unwrap();
+            assert_eq!(at + ends + 2, file.len());
+        }
+        assert_eq!(at.min(file.len()), at, "whole parts");
+        assert!(parts.len() <= 1 && parts.iter().all(|p| p.eq_ignore_ascii_case("exif")), "{parts:?}");
+    }
+
     #[test]
     fn color_meaning_is_kept() {
         let mut icc = vec![0u8; 200];
         icc[16..20].copy_from_slice(b"RGB ");
-        let pic = Opened { pixels: Arc::new(small()), icc: Some(icc.clone()), moving: false };
+        let pic = Opened { icc: Some(icc.clone()), ..opened(small()) };
         let d = std::env::temp_dir().join(format!("trees-picture-icc-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         for name in ["a.png", "a.webp", "a.jpg"] {
             let p = d.join(name);
-            std::fs::write(&p, encode(&pic, &Edit::default(), Format::of(&p).unwrap()).unwrap()).unwrap();
+            std::fs::write(&p, encode(&pic, &Edit::default(), Format::of(&p).unwrap(), false).unwrap()).unwrap();
             assert_eq!(open(&p).unwrap().icc.as_deref(), Some(&icc[..]), "{name}");
         }
         std::fs::remove_dir_all(&d).unwrap();
