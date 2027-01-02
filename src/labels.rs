@@ -130,9 +130,8 @@ pub fn norm_path(path: &Path) -> String {
     }
 }
 
-/// Lowercase with common Latin diacritics stripped, for alias lookups.
 /// `path` as it is on disk (real letter case, no `\\?\`), or None if it's gone.
-/// The store keeps paths lowercased on Windows, which is ugly to show.
+/// This goes wherever the path leads. For one that was kept: `kept_path`.
 pub fn real_path(path: &Path) -> Option<PathBuf> {
     let c = std::fs::canonicalize(path).ok()?;
     let s = c.to_string_lossy();
@@ -142,6 +141,17 @@ pub fn real_path(path: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The same for a path from the store, which keeps them lowercased on Windows.
+/// None too if a link on this PC leads it to another computer by now: nobody
+/// went there. One that names a computer was there when it was labelled.
+pub fn kept_path(path: &Path) -> Option<PathBuf> {
+    if !crate::links::elsewhere(path) && crate::links::lead_away(path) {
+        return None;
+    }
+    real_path(path)
+}
+
+/// Lowercase with common Latin diacritics stripped, for alias lookups.
 pub fn fold(s: &str) -> String {
     s.trim()
         .to_lowercase()
@@ -263,7 +273,7 @@ impl Labels {
     pub fn files_with_tag(&self, id: i64) -> Vec<PathBuf> {
         let mut v = self.existing_files(&self.hashes_with_tag(id).unwrap_or_default());
         for p in self.paths_with_tag(id).unwrap_or_default() {
-            if let Some(r) = real_path(Path::new(&p)) {
+            if let Some(r) = kept_path(Path::new(&p)) {
                 if !v.contains(&r) {
                     v.push(r);
                 }
@@ -559,7 +569,7 @@ impl Labels {
         let mut seen = std::collections::HashSet::new();
         for h in hashes {
             for p in self.paths_for(h).unwrap_or_default() {
-                if let Some(real) = real_path(Path::new(&p)) {
+                if let Some(real) = kept_path(Path::new(&p)) {
                     if seen.insert(real.clone()) {
                         out.push(real);
                     }
@@ -701,6 +711,41 @@ mod tests {
         assert_eq!(f[0].t_ms, -1);
         assert_eq!(f[0].person, Some((1, "Gabe".into())));
         assert_eq!(l.hashes_with_person(1).unwrap(), vec!["x3s1:aa".to_string()]);
+    }
+
+    /// A labelled file that was replaced by a link to another computer, or is in
+    /// a folder that was, isn't looked for there.
+    #[cfg(windows)]
+    #[test]
+    fn labels_dont_follow_links_to_other_computers() {
+        let d = tmp("keptlinks");
+        let l = Labels::open_at(&d.join("labels.db")).unwrap();
+        let t = l.ensure_tag("trip").unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::create_dir(d.join(n)).unwrap();
+            std::fs::write(d.join(n).join("f.txt"), n).unwrap();
+            let h = l.hash_for(&d.join(n).join("f.txt")).unwrap();
+            l.set_tag(&h, t, true).unwrap();
+            l.set_favorite(&h, true).unwrap();
+        }
+        l.set_path_tag(&d.join("b"), t, true).unwrap();
+        assert_eq!((l.files_with_tag(t).len(), l.favorite_files().len()), (4, 3));
+        std::fs::rename(d.join("a/f.txt"), d.join("old.txt")).unwrap();
+        if !crate::links::tests::unsure(&d.join("a/f.txt"), &d.join("old.txt")) {
+            return;
+        }
+        std::fs::rename(d.join("b"), d.join("old")).unwrap();
+        std::os::windows::fs::symlink_dir(format!(r"\\?\GLOBALROOT\??\{}", d.join("old").display()), d.join("b")).unwrap();
+        assert!(d.join("b/f.txt").is_file());
+        let c = real_path(&d.join("c/f.txt")).unwrap();
+        assert_eq!(l.files_with_tag(t), [c.clone()]);
+        assert_eq!(l.favorite_files(), [c]);
+        // One that stays here is found as before.
+        std::fs::remove_dir(d.join("b")).unwrap();
+        std::os::windows::fs::symlink_dir(d.join("old"), d.join("b")).unwrap();
+        assert_eq!(l.favorite_files().len(), 2);
+        drop(l);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

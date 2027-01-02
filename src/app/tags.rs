@@ -748,7 +748,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[cfg(windows)]
     #[test]
     fn a_link_to_another_computer_isnt_read_for_its_labels() {
         let d = tmp("away");
@@ -765,6 +764,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(windows)]
     #[test]
     fn tagging_an_online_only_file_says_what_to_do() {
         let d = tmp("cloud");

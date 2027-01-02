@@ -177,7 +177,7 @@ pub fn is_marker(name: &str) -> bool {
 
 /// `dir` itself holds a project file.
 pub fn has_marker(dir: &Path) -> bool {
-    MARKERS.iter().any(|f| dir.join(f).is_file())
+    MARKERS.iter().map(|f| dir.join(f)).any(|p| !crate::links::is_one_away(&p) && p.is_file())
 }
 
 /// A folder inside a JavaScript / TypeScript project: it, or a folder above
@@ -233,6 +233,23 @@ fn queue(path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Listing a folder asks this.
+    #[cfg(windows)]
+    #[test]
+    fn a_project_file_isnt_looked_up_on_another_computer() {
+        let d = std::env::temp_dir().join(format!("trees-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("real.json"), "{}").unwrap();
+        if !crate::links::tests::unsure(&d.join("package.json"), &d.join("real.json")) {
+            return;
+        }
+        assert!(!has_marker(&d));
+        std::os::windows::fs::symlink_file("real.json", d.join("deno.json")).unwrap();
+        assert!(has_marker(&d), "one that stays here counts");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn ts_bytes(packets: usize, stride: usize, offset: usize) -> Vec<u8> {
         let mut v = vec![0u8; packets * stride];

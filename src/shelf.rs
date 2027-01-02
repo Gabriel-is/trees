@@ -321,11 +321,15 @@ pub fn free_name(shelves: &[Shelf], want: &str) -> String {
 /// Paths carrying the tag. Those on other computers are left out: looking at
 /// one sends the Windows sign-in there.
 fn tagged(tag: &str) -> Result<Vec<PathBuf>, String> {
-    let db = Labels::open_read_only(&crate::labels::db_path()).map_err(|e| format!("{e:#}"))?;
+    tagged_in(&crate::labels::db_path(), tag)
+}
+
+fn tagged_in(store: &Path, tag: &str) -> Result<Vec<PathBuf>, String> {
+    let db = Labels::open_read_only(store).map_err(|e| format!("{e:#}"))?;
     let Some(db) = db else { return Err("there are no tags yet".into()) };
     let _ = db.set_busy_timeout(2000);
     let v = db.paths_tagged(tag).map_err(|e| format!("{e:#}"))?.ok_or("there's no tag with that name any more")?;
-    Ok(v.into_iter().filter(|p| !p.to_string_lossy().replace('/', "\\").starts_with(r"\\")).filter_map(|p| crate::labels::real_path(&p)).collect())
+    Ok(v.into_iter().filter(|p| !crate::links::elsewhere(p)).filter_map(|p| crate::labels::kept_path(&p)).collect())
 }
 
 /// The files put on it and those with its tag (for searching; on a worker).
@@ -446,6 +450,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// The tag's files on other computers stay out, also those a link leads to.
+    #[cfg(windows)]
+    #[test]
+    fn a_tag_on_a_shelf_follows_no_link_off_this_pc() {
+        let d = dir("taglink");
+        let store = d.join("labels.db");
+        let l = Labels::open_at(&store).unwrap();
+        let t = l.ensure_tag("trip").unwrap();
+        for p in [d.join("a/one.txt"), d.join("b"), PathBuf::from(format!(r"\\?\GLOBALROOT\??\{}", d.join("c").display()))] {
+            l.set_path_tag(&p, t, true).unwrap();
+        }
+        assert_eq!(tagged_in(&store, "trip").unwrap().len(), 2);
+        std::fs::rename(d.join("a/one.txt"), d.join("old.txt")).unwrap();
+        if !crate::links::tests::unsure(&d.join("a/one.txt"), &d.join("old.txt")) {
+            return;
+        }
+        assert_eq!(tagged_in(&store, "trip").unwrap(), [crate::labels::real_path(&d.join("b")).unwrap()]);
+        drop(l);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("trees-shelf-{name}-{}", std::process::id()));
