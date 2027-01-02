@@ -119,6 +119,7 @@ thumbnails there yet); Windows is the target.
 | `src/thumbs.rs` | thumbnail workers and cache |
 | `src/space/` | disk scan, categories, history, cleanup tips, their screens |
 | `src/search.rs` | parallel walk + in-memory name index behind search and libraries |
+| `src/links.rs` | where a link leads, told without going there |
 | `src/mcp.rs` | `trees --mcp`: read-only MCP server (search, folders, analyses, labels) |
 | `src/app/agent.rs` | Agent access: the commands, what asks first, the panel layout |
 | `src/agentcopy.rs` | Copy / Copy for agents formats for every analysis |

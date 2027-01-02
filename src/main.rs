@@ -29,6 +29,7 @@ mod gl_procs;
 mod icons;
 mod labels;
 mod layers;
+mod links;
 mod mcp;
 mod mpv;
 #[cfg(test)]

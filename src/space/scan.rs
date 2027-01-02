@@ -988,7 +988,7 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
     let prev_tree = job.prev.get().map(|p| &p.tree);
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
     let path_l = cat::norm(&root.to_string_lossy());
-    let in_repo = root.ancestors().any(|a| a.join(".git").exists());
+    let in_repo = root.ancestors().any(|a| a.join(".git").symlink_metadata().is_ok());
     let in_project = root.ancestors().skip(1).any(tsniff::has_marker);
     // A scan started inside a junk folder still counts it as junk.
     let mut tree = {

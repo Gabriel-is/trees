@@ -13,10 +13,15 @@ use eframe::egui;
 pub const NOTE: &str = "Online only";
 pub const NOTE_MORE: &str = "It's in the cloud, not on this PC. Opening it downloads it.";
 
+/// The same for a link to another computer.
+pub const NOTE_LINK: &str = "On another computer";
+pub const NOTE_LINK_MORE: &str = "This is a link to another computer. Opening it connects to that computer.";
+
 /// `path` is only in the cloud, going by its attributes now (one metadata
-/// read, which downloads nothing). Not on the UI thread.
+/// read, which downloads nothing), or a link to another computer, which isn't
+/// contacted. Not on the UI thread.
 pub fn online_only(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| crate::fileops::is_cloud_only(&m))
+    crate::links::is_one_away(path) || std::fs::metadata(path).is_ok_and(|m| crate::fileops::is_cloud_only(&m))
 }
 
 const PENDING: u8 = 0;

@@ -95,11 +95,6 @@ impl Shelf {
         }
     }
 
-    /// Something on it is on another computer.
-    pub fn any_path(&self, f: impl Fn(&Path) -> bool) -> bool {
-        self.folders.iter().chain(&self.files).any(|p| f(p))
-    }
-
     /// The folders without those inside another one (searching goes below
     /// each, and would find those files twice).
     pub fn search_roots(&self) -> Vec<PathBuf> {
