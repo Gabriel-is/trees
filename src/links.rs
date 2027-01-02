@@ -124,7 +124,8 @@ mod plain_tests {
         let d = std::env::temp_dir().join(format!("trees-plainlinks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("real")).unwrap();
-        symlink(r"\\nobody\share", d.join("away")).unwrap();
+        // Written so that it's a whole path here too, not a name in this folder.
+        symlink("//nobody/share", d.join("away")).unwrap();
         symlink("away", d.join("twice")).unwrap();
         symlink("../twice", d.join("real/up")).unwrap();
         symlink("real", d.join("here")).unwrap();
